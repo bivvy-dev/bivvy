@@ -23,7 +23,7 @@ Bivvy is a CLI tool that replaces ad-hoc `bin/setup` scripts with a declarative 
   <step ref="linting">Pass `cargo fmt` and `cargo clippy`</step>
   <step ref="testing">Pass all tests with >90% coverage</step>
   <step ref="build">Verify clean build</step>
-  <step ref="commit">Create atomic commit with code + tests + docs</step>
+  <step ref="commit">Create a single commit with code + tests + docs once all work is complete</step>
 </workflow-summary>
 
 <verification-commands>
@@ -57,7 +57,7 @@ Bivvy is a CLI tool that replaces ad-hoc `bin/setup` scripts with a declarative 
   <behavior>Skipping, disabling, or modifying tests to make them pass</behavior>
   <behavior>Creating commits without accompanying tests</behavior>
   <behavior>Moving on to other work when tests are failing</behavior>
-  <behavior>Large commits with multiple unrelated changes</behavior>
+  <behavior>Committing before all work is complete</behavior>
   <behavior>Straying from the implementation plan without explicit approval</behavior>
   <behavior>Filtering tests when not debugging (e.g., `cargo test config` instead of `cargo test`)</behavior>
   <behavior>Using partial strings in expect() calls instead of the actual user-facing messages</behavior>
@@ -490,6 +490,6 @@ failures. Each variant includes context for debugging.
   <anti-pattern>Committing without tests</anti-pattern>
   <anti-pattern>Committing with failing tests</anti-pattern>
   <anti-pattern>Skipping or disabling tests to make them pass</anti-pattern>
-  <anti-pattern>Large commits with multiple concerns</anti-pattern>
+  <anti-pattern>Making more than one commit for a task</anti-pattern>
   <anti-pattern>Using deprecated APIs (check dependency versions)</anti-pattern>
 </anti-patterns>
