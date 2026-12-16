@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use crate::config::BivvyConfig;
+use crate::config::{collect_reachable_step_names, BivvyConfig};
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 
 /// Detects steps that are defined but never referenced.
@@ -38,11 +38,11 @@ impl LintRule for UnusedStepRule {
         }
 
         // Walk all workflows and collect everything reachable through
-        // depends_on.
+        // direct steps, included workflows, and depends_on.
         let mut reachable: HashSet<String> = HashSet::new();
-        for workflow in config.workflows.values() {
-            for step_name in &workflow.steps {
-                walk(config, step_name, &mut reachable);
+        for (wf_name, workflow) in &config.workflows {
+            for step_name in collect_reachable_step_names(config, wf_name) {
+                walk(config, &step_name, &mut reachable);
             }
             // Also count steps used in workflow.force / workflow.overrides.
             for step_name in &workflow.force {
@@ -90,7 +90,7 @@ fn walk(config: &BivvyConfig, name: &str, seen: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig};
+    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig, WorkflowStepEntry};
     use std::collections::HashMap;
 
     fn step(command: &str, deps: &[&str]) -> StepConfig {
@@ -115,7 +115,7 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["used".to_string()],
+                steps: vec![WorkflowStepEntry::step("used")],
                 ..Default::default()
             },
         );
@@ -145,7 +145,7 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["a".to_string()],
+                steps: vec![WorkflowStepEntry::step("a")],
                 ..Default::default()
             },
         );
@@ -206,7 +206,7 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["primary".to_string()],
+                steps: vec![WorkflowStepEntry::step("primary")],
                 force: vec!["forced".to_string()],
                 ..Default::default()
             },

@@ -18,10 +18,12 @@ pub mod template_inputs;
 pub mod undefined_dependency;
 pub mod undefined_template;
 pub mod undefined_workflow_force;
+pub mod unknown_included_workflow;
 pub mod unused_step;
 pub mod unused_template_source;
 pub mod valid_environments;
 pub mod valid_requires;
+pub mod workflow_cycle;
 pub mod workflow_references_template;
 pub mod workflow_shape_shorthand;
 pub mod workflow_singular_typo;
@@ -42,6 +44,7 @@ pub use template_inputs::TemplateInputsRule;
 pub use undefined_dependency::UndefinedDependencyRule;
 pub use undefined_template::UndefinedTemplateRule;
 pub use undefined_workflow_force::UndefinedWorkflowForceRule;
+pub use unknown_included_workflow::UnknownIncludedWorkflowRule;
 pub use unused_step::UnusedStepRule;
 pub use unused_template_source::UnusedTemplateSourceRule;
 pub use valid_environments::{
@@ -53,6 +56,7 @@ pub use valid_requires::{
     CircularRequirementDepRule, InstallTemplateMissingRule, ServiceRequirementWithoutHintRule,
     UnknownRequirementRule,
 };
+pub use workflow_cycle::WorkflowCycleRule;
 pub use workflow_references_template::WorkflowReferencesTemplateNotStepRule;
 pub use workflow_shape_shorthand::WorkflowShapeShorthandRule;
 pub use workflow_singular_typo::WorkflowSingularTypoRule;

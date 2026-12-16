@@ -8,7 +8,9 @@ use tracing::warn;
 
 use crate::checks::evaluator::CheckEvaluator;
 use crate::config::interpolation::InterpolationContext;
-use crate::config::BivvyConfig;
+use crate::config::{
+    build_yaml_env_stack_for_chain, resolve_workflow, BivvyConfig, ResolvedWorkflow,
+};
 use crate::error::{BivvyError, Result};
 use crate::logging::EventBus;
 use crate::requirements::checker::GapChecker;
@@ -186,10 +188,13 @@ impl<'a> WorkflowRunner<'a> {
         let start = Instant::now();
         let workflow_name = options.workflow.as_deref().unwrap_or("default");
 
-        // Build dependency graph and execution plan
-        let graph = self.build_graph(workflow_name)?;
-        let workflow_steps = &self.config.workflows[workflow_name].steps;
-        let plan = build_execution_plan(&graph, workflow_steps, options, &self.steps)?;
+        // Expand workflow (including nested workflows) and build dependency graph
+        let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
+        let graph = self.build_graph_from_resolved(&resolved_workflow)?;
+        let workflow_steps = resolved_workflow.step_names();
+        let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
+        let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
+        let workflow_forced = resolved_workflow.forced_steps();
 
         let total = plan.steps_to_run.len();
 
@@ -261,8 +266,12 @@ impl<'a> WorkflowRunner<'a> {
                 }
             }
 
+            let step_forced = options.should_force(step_name)
+                || workflow_forced.contains(step_name)
+                || step.behavior.force;
+
             // Evaluate completed check using the new CheckEvaluator
-            if !options.should_force(step_name) && !step.behavior.force {
+            if !step_forced {
                 if let Some(check) = step.execution.effective_check() {
                     let mut evaluator =
                         CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
@@ -288,18 +297,20 @@ impl<'a> WorkflowRunner<'a> {
             });
 
             let exec_options = ExecutionOptions {
-                force: options.should_force(step_name) || step.behavior.force,
+                force: step_forced,
                 dry_run: options.dry_run,
                 capture_output: true,
                 ..Default::default()
             };
+
+            let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
 
             let step_start = Instant::now();
             let result = match execute_step(
                 step,
                 project_root,
                 context,
-                base_env,
+                step_base_env,
                 process_env,
                 &exec_options,
                 None,
@@ -359,31 +370,85 @@ impl<'a> WorkflowRunner<'a> {
         })
     }
 
-    /// Build the dependency graph for the given workflow.
+    /// Build the dependency graph for the given workflow (including any
+    /// transitively included workflows).
     pub fn build_graph(&self, workflow: &str) -> Result<DependencyGraph> {
-        let workflow_config = self.config.workflows.get(workflow).ok_or_else(|| {
-            BivvyError::ConfigValidationError {
-                message: format!("Unknown workflow: {}", workflow),
-            }
-        })?;
+        let resolved = resolve_workflow(self.config, workflow)?;
+        self.build_graph_from_resolved(&resolved)
+    }
 
+    pub(super) fn build_graph_from_resolved(
+        &self,
+        resolved: &ResolvedWorkflow,
+    ) -> Result<DependencyGraph> {
         let mut builder = DependencyGraph::builder();
 
-        for step_name in &workflow_config.steps {
+        for entry in &resolved.steps {
             let step =
                 self.steps
-                    .get(step_name)
+                    .get(&entry.name)
                     .ok_or_else(|| BivvyError::ConfigValidationError {
                         message: format!(
                             "Workflow '{}' references unknown step '{}'",
-                            workflow, step_name
+                            entry
+                                .workflow_chain
+                                .last()
+                                .map(String::as_str)
+                                .unwrap_or(&resolved.name),
+                            entry.name
                         ),
                     })?;
 
-            builder = builder.add_step(step_name.clone(), step.depends_on.clone());
+            builder = builder.add_step(entry.name.clone(), step.depends_on.clone());
         }
 
         builder.build()
+    }
+
+    /// Compute per-step YAML base environments for steps originating in
+    /// included workflows. Direct steps of the outer workflow fall back to
+    /// `RunContext::base_env`.
+    pub(super) fn resolve_step_base_envs(
+        &self,
+        resolved: &ResolvedWorkflow,
+        project_root: &Path,
+    ) -> Result<HashMap<String, HashMap<String, String>>> {
+        let has_global_env = !self.config.settings.env_vars.env.is_empty()
+            || self.config.settings.env_vars.env_file.is_some();
+
+        let mut chain_cache: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
+        let mut step_envs: HashMap<String, HashMap<String, String>> = HashMap::new();
+
+        for step in &resolved.steps {
+            if step.workflow_chain.len() <= 1 {
+                continue;
+            }
+            let chain_has_yaml_env = has_global_env
+                || step.workflow_chain.iter().any(|wf_name| {
+                    self.config
+                        .workflows
+                        .get(wf_name)
+                        .is_some_and(|w| !w.env.is_empty() || w.env_file.is_some())
+                });
+            if !chain_has_yaml_env {
+                continue;
+            }
+
+            if let Some(cached) = chain_cache.get(&step.workflow_chain) {
+                step_envs.insert(step.name.clone(), cached.clone());
+            } else {
+                let env_map = build_yaml_env_stack_for_chain(
+                    self.config,
+                    &step.workflow_chain,
+                    project_root,
+                )?
+                .resolve();
+                chain_cache.insert(step.workflow_chain.clone(), env_map.clone());
+                step_envs.insert(step.name.clone(), env_map);
+            }
+        }
+
+        Ok(step_envs)
     }
 }
 

@@ -34,6 +34,75 @@ bivvy run ci
 bivvy run reset
 ```
 
+## Including Other Workflows
+
+A workflow can include other workflows by name using `{ workflow: <name> }`
+entries in its `steps:` list. The included workflow remains runnable on its
+own, while the outer workflow composes its steps into a single run:
+
+```yaml
+workflows:
+  rust-tests:
+    description: "Run tests across all crates"
+    steps:
+      - test-core
+      - test-cli
+
+  commit-gate:
+    description: "Pre-commit verification"
+    steps:
+      - fmt
+      - workflow: rust-tests
+      - lint
+```
+
+You can also use inline flow syntax (`steps: [fmt, { workflow: rust-tests }, lint]`)
+and nest inclusions to arbitrary depth (an included workflow can include
+other workflows).
+
+### Dependency Graph and Deduplication
+
+- **Unified graph**: Steps from included workflows join the outer run's
+  dependency graph. `depends_on` edges work across outer and included
+  workflows, and completed checks, preconditions, `--skip`, `--only`,
+  `only_environments`, and `settings.parallel` / `settings.max_parallel` apply
+  across the entire expanded run.
+- **Deduplication**: If the same step is reachable through more than one
+  included workflow (for example in a diamond inclusion where both `left` and
+  `right` include `common`), or both directly and via an included workflow,
+  the step runs once at its first occurrence in declaration order. The first
+  inclusion chain determines which workflow settings, environment variables,
+  and overrides apply to that step.
+- **Validation**: Cycles between workflows (including self-inclusion and
+  multi-step cycles) and references to unknown workflow names are config
+  errors caught by `bivvy lint` (`workflow-cycle` and
+  `unknown-included-workflow`) and rejected at run time.
+
+### Precedence Between Outer and Included Workflows
+
+An included workflow's settings, environment variables, overrides, and force
+directives apply only to its own steps (and any workflows it includes) - they
+do not leak to sibling workflows or to the outer workflow's direct steps. When
+both an outer workflow and an included workflow configure the same setting,
+the outer workflow overrides the inner workflow:
+
+| Setting | Precedence (lowest to highest) | Notes |
+|---------|--------------------------------|-------|
+| `env_file` / `env` | `settings.env_file` < `settings.env` < innermost workflow `env_file` < innermost `env` < ... < outer workflow `env_file` < outer `env` < step `env_file` < step `env` < shell process env | Within each workflow, `env` overrides `env_file`. An outer workflow's `env_file` and `env` override any included workflow's values. |
+| `settings.non_interactive` | default (`false`) < innermost explicit value < ... < outermost explicit value < CLI `--non-interactive` | Omitting `non_interactive` inherits from an included workflow; setting `non_interactive: false` on the outer workflow explicitly overrides `non_interactive: true` on an included workflow. |
+| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`); unset fields inherit from the inner workflow. |
+| `force` and `force_all` | monotonic union across the step's inclusion chain, step `force: true`, and CLI `--force` / `--force-all` | `force_all: true` on an included workflow forces only that included workflow's steps, not unrelated steps in the outer workflow. |
+
+### Portable Workflow Files and Inclusion
+
+If an outer workflow (defined in `.bivvy/config.yml` or
+`.bivvy/workflows/<outer>.yml`) includes a workflow defined in
+`.bivvy/workflows/<inner>.yml`, Bivvy automatically loads the transitively
+included workflow file(s) alongside their bundled `steps:` and `vars:`. Outer
+workflow files take precedence over included workflow files if both bundle a
+step or variable with the same name. Unrelated workflow files in
+`.bivvy/workflows/` are still not parsed.
+
 ## Step Dependencies
 
 Use `depends_on` to ensure steps run in order:

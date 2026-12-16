@@ -70,6 +70,25 @@ The `Last activity` line is shown only when at least one step in the project
 has a recorded `last_run` timestamp. It reflects the most recent step
 timestamp regardless of which workflow ran it; no workflow name is printed.
 
+When targeting a workflow that includes other workflows (`bivvy status commit-gate`),
+`Steps:` renders the nested workflow hierarchy with per-step status indicators:
+
+```
+  Workflow: commit-gate
+
+  Steps:
+    ✓ fmt                  0.4s
+    workflow: rust-tests
+      ✓ test-core          1.2s
+      ◌ test-cli
+    ◌ lint
+```
+
+When running `bivvy status` without a workflow argument on a configuration
+where any workflow includes other workflows, an additional `Workflows:`
+section shows each composing workflow's nested structure alongside its step
+statuses.
+
 ## Status Indicators
 
 | Symbol | Meaning |
@@ -166,6 +185,13 @@ The top-level keys are `app_name`, `environment`, `steps`, and (only when
 the config declares any `requires:` entries) `requirements`. There is no
 top-level `last_run` field — per-step `last_run` and `duration_ms` are only
 emitted on steps that have run before.
+
+When targeting a workflow (`bivvy status <workflow> --json`), a top-level
+`workflow` object is included with `name` and nested `steps` entries (where
+included workflows appear as `{ "workflow": "<name>", "steps": [...] }`).
+When running `bivvy status --json` without a workflow argument on a config
+that uses workflow inclusion, a top-level `workflows` array is included with
+the same nested structure.
 
 Step statuses in JSON are: `"success"`, `"failed"`, `"pending"`, or
 `"skipped"`. Steps that the active environment excludes are reported with

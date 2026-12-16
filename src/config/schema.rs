@@ -692,6 +692,90 @@ pub struct StepOutputConfig {
     pub default: Option<OutputMode>,
 }
 
+/// Reference to an included workflow inside a workflow's `steps` list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowInclude {
+    /// Name of the workflow to include.
+    pub workflow: String,
+}
+
+/// An entry in a workflow's `steps` list: either a step name or an
+/// included workflow reference (`workflow: <name>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WorkflowStepEntry {
+    /// Reference to a step by name.
+    Step(String),
+    /// Include another workflow by name.
+    Workflow(WorkflowInclude),
+}
+
+impl WorkflowStepEntry {
+    /// Create a step reference entry.
+    pub fn step(name: impl Into<String>) -> Self {
+        Self::Step(name.into())
+    }
+
+    /// Create an included workflow entry.
+    pub fn workflow(name: impl Into<String>) -> Self {
+        Self::Workflow(WorkflowInclude {
+            workflow: name.into(),
+        })
+    }
+
+    /// Return the step name if this entry is a direct step reference.
+    pub fn as_step(&self) -> Option<&str> {
+        match self {
+            Self::Step(name) => Some(name.as_str()),
+            Self::Workflow(_) => None,
+        }
+    }
+
+    /// Return the included workflow name if this entry includes a workflow.
+    pub fn as_workflow(&self) -> Option<&str> {
+        match self {
+            Self::Step(_) => None,
+            Self::Workflow(inc) => Some(inc.workflow.as_str()),
+        }
+    }
+
+    /// Whether this entry includes another workflow.
+    pub fn is_workflow(&self) -> bool {
+        matches!(self, Self::Workflow(_))
+    }
+}
+
+impl From<&str> for WorkflowStepEntry {
+    fn from(s: &str) -> Self {
+        Self::Step(s.to_string())
+    }
+}
+
+impl From<String> for WorkflowStepEntry {
+    fn from(s: String) -> Self {
+        Self::Step(s)
+    }
+}
+
+impl PartialEq<&str> for WorkflowStepEntry {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(self, Self::Step(s) if s == other)
+    }
+}
+
+impl PartialEq<str> for WorkflowStepEntry {
+    fn eq(&self, other: &str) -> bool {
+        matches!(self, Self::Step(s) if s == other)
+    }
+}
+
+impl PartialEq<String> for WorkflowStepEntry {
+    fn eq(&self, other: &String) -> bool {
+        matches!(self, Self::Step(s) if s == other)
+    }
+}
+
 /// Configuration for a named workflow
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -700,9 +784,9 @@ pub struct WorkflowConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    /// Ordered list of step names to execute
+    /// Ordered list of step names and/or included workflows to execute
     #[serde(default)]
-    pub steps: Vec<String>,
+    pub steps: Vec<WorkflowStepEntry>,
 
     /// Step-specific overrides for this workflow
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -767,7 +851,7 @@ pub struct WorkflowFile {
 }
 
 /// Per-step overrides within a workflow
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct StepOverride {
     /// Skip prompts, just run
@@ -795,9 +879,18 @@ pub struct StepOverride {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkflowSettings {
-    /// Force non-interactive mode for this workflow
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub non_interactive: bool,
+    /// Force non-interactive mode for this workflow.
+    /// `None` inherits from an included workflow (or defaults to `false`).
+    /// `Some(false)` explicitly overrides an included workflow's `non_interactive: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_interactive: Option<bool>,
+}
+
+impl WorkflowSettings {
+    /// Effective `non_interactive` flag when not inheriting from another workflow.
+    pub fn is_non_interactive(&self) -> bool {
+        self.non_interactive.unwrap_or(false)
+    }
 }
 
 /// Source kind for a remote template registry.
@@ -1767,7 +1860,11 @@ workflows:
         let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
         let workflow = &config.workflows["ci"];
         assert_eq!(workflow.env.get("CI"), Some(&"true".to_string()));
-        assert!(workflow.settings.as_ref().unwrap().non_interactive);
+        assert_eq!(
+            workflow.settings.as_ref().unwrap().non_interactive,
+            Some(true)
+        );
+        assert!(workflow.settings.as_ref().unwrap().is_non_interactive());
     }
 
     #[test]
@@ -2850,5 +2947,76 @@ steps:
         assert_eq!(step.execution.checks.len(), 2);
         assert!(matches!(step.execution.checks[0], Check::Presence { .. }));
         assert!(matches!(step.execution.checks[1], Check::Change { .. }));
+    }
+
+    #[test]
+    fn parses_workflow_include_entries() {
+        let yaml = r#"
+workflows:
+  rust-tests:
+    steps: [test-core, test-cli]
+  commit-gate:
+    steps:
+      - fmt
+      - workflow: rust-tests
+      - lint
+  inline-gate:
+    steps: [fmt, { workflow: rust-tests }, lint]
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        let gate = &config.workflows["commit-gate"];
+        assert_eq!(gate.steps.len(), 3);
+        assert_eq!(gate.steps[0], WorkflowStepEntry::step("fmt"));
+        assert_eq!(gate.steps[1], WorkflowStepEntry::workflow("rust-tests"));
+        assert_eq!(gate.steps[2], WorkflowStepEntry::step("lint"));
+        assert_eq!(config.workflows["inline-gate"].steps, gate.steps);
+    }
+
+    #[test]
+    fn workflow_include_rejects_unknown_fields() {
+        let yaml = r#"
+workflows:
+  gate:
+    steps:
+      - workflow: rust-tests
+        extra: true
+"#;
+        let result: Result<BivvyConfig, _> = serde_yaml::from_str(yaml);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn workflow_settings_non_interactive_distinguishes_unset_and_false() {
+        let yaml = r#"
+workflows:
+  unset:
+    steps: []
+  explicit_false:
+    steps: []
+    settings:
+      non_interactive: false
+  explicit_true:
+    steps: []
+    settings:
+      non_interactive: true
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.workflows["unset"].settings.is_none());
+        assert_eq!(
+            config.workflows["explicit_false"]
+                .settings
+                .as_ref()
+                .unwrap()
+                .non_interactive,
+            Some(false)
+        );
+        assert_eq!(
+            config.workflows["explicit_true"]
+                .settings
+                .as_ref()
+                .unwrap()
+                .non_interactive,
+            Some(true)
+        );
     }
 }

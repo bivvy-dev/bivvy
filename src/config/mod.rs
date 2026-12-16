@@ -48,6 +48,7 @@ pub mod schema;
 pub mod trust;
 pub mod validator;
 pub mod vars;
+pub mod workflow_resolver;
 
 // Schema re-exports
 pub use schema::{
@@ -55,7 +56,15 @@ pub use schema::{
     EnvironmentProfileSettings, EnvironmentScopingConfig, EnvironmentVarsConfig, ExecutionConfig,
     ExecutionSettings, HookConfig, OutputMode, PromptConfig, PromptType, SecretConfig, Settings,
     StepConfig, StepEnvironmentOverride, StepOutputConfig, StepOutputSettings, StepOverride,
-    TemplateSource, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowSettings,
+    TemplateSource, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude, WorkflowSettings,
+    WorkflowStepEntry,
+};
+
+// Workflow resolution re-exports
+pub use workflow_resolver::{
+    any_workflow_has_includes, build_workflow_tree, collect_reachable_step_names,
+    find_workflow_cycles, resolve_workflow, ResolvedWorkflow, ResolvedWorkflowStep,
+    WorkflowTreeItem, WorkflowTreeNode,
 };
 
 // Discovery re-exports
@@ -73,10 +82,10 @@ pub use vars::evaluate_vars;
 // Loader re-exports
 pub use loader::{
     ensure_global_config, find_project_root, load_config, load_config_file, load_config_value,
-    load_for_run, load_for_run_with_resolver, load_for_run_with_trust, load_merged_config,
-    load_merged_config_with_resolver, load_merged_config_with_trust, load_project_config,
-    load_single_step_file, load_single_workflow_file, parse_config, parse_workflow_file_value,
-    ConfigPaths,
+    load_for_run, load_for_run_with_resolver, load_for_run_with_trust,
+    load_included_workflow_files, load_merged_config, load_merged_config_with_resolver,
+    load_merged_config_with_trust, load_project_config, load_single_step_file,
+    load_single_workflow_file, parse_config, parse_workflow_file_value, ConfigPaths,
 };
 
 // Merger re-exports
@@ -106,7 +115,9 @@ pub use extends::{validate_extends, ExtendsResolver};
 pub use trust::{TrustPolicy, TrustStore};
 
 // Env layer re-exports
-pub use env_layer::{build_yaml_env_stack, EnvLayer, EnvLayerStack};
+pub use env_layer::{
+    build_yaml_env_stack, build_yaml_env_stack_for_chain, EnvLayer, EnvLayerStack,
+};
 
 // Env file re-exports
 pub use env_file::EnvFileParser;

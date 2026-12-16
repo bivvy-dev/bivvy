@@ -9,7 +9,10 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::cli::args::StatusArgs;
-use crate::config::{load_config, load_for_run, load_project_config};
+use crate::config::{
+    any_workflow_has_includes, build_workflow_tree, load_config, load_for_run,
+    load_included_workflow_files, load_project_config, WorkflowTreeItem, WorkflowTreeNode,
+};
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
 use crate::requirements::checker::GapChecker;
@@ -96,53 +99,48 @@ impl StatusCommand {
 
         let steps: Vec<serde_json::Value> = step_names
             .iter()
-            .map(|name| {
-                let step_config = config.steps.get(*name);
-                let skipped = step_config
-                    .map(|s| {
-                        !s.scoping.only_environments.is_empty()
-                            && !s
-                                .scoping
-                                .only_environments
-                                .iter()
-                                .any(|e| e == &resolved_env.name)
-                    })
-                    .unwrap_or(false);
-
-                if skipped {
-                    return json!({
-                        "name": name,
-                        "status": "skipped",
-                        "reason": format!("skipped in {}", resolved_env.name),
-                    });
-                }
-
-                let step_state = state.get_step(name);
-                let status = step_state.map(|s| s.status).unwrap_or(StepStatus::NeverRun);
-                let status_str = match status {
-                    StepStatus::Success => "success",
-                    StepStatus::Failed => "failed",
-                    StepStatus::Skipped => "skipped",
-                    StepStatus::NeverRun => "pending",
-                };
-
-                let mut obj = json!({
-                    "name": name,
-                    "status": status_str,
-                });
-
-                if let Some(ss) = step_state {
-                    if let Some(ts) = ss.last_run {
-                        obj["last_run"] = json!(ts.to_rfc3339());
-                    }
-                    if let Some(ms) = ss.duration_ms {
-                        obj["duration_ms"] = json!(ms);
-                    }
-                }
-
-                obj
-            })
+            .map(|name| step_status_json(name, config, state, resolved_env))
             .collect();
+
+        let workflow_json = if self.args.step.is_none() {
+            if let Some(ref workflow_name) = self.args.workflow {
+                let Some(tree) = build_workflow_tree(config, workflow_name) else {
+                    let err = json!({ "error": format!("Unknown workflow: {}", workflow_name) });
+                    ui.message(
+                        &serde_json::to_string_pretty(&err)
+                            .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?,
+                    );
+                    return Ok(CommandResult::failure(1));
+                };
+                Some(workflow_tree_status_json(
+                    &tree,
+                    config,
+                    state,
+                    resolved_env,
+                    true,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let workflows_json = if self.args.step.is_none()
+            && self.args.workflow.is_none()
+            && any_workflow_has_includes(config)
+        {
+            let mut names: Vec<&String> = config.workflows.keys().collect();
+            names.sort();
+            let list: Vec<serde_json::Value> = names
+                .into_iter()
+                .filter_map(|name| build_workflow_tree(config, name))
+                .map(|tree| workflow_tree_status_json(&tree, config, state, resolved_env, true))
+                .collect();
+            Some(list)
+        } else {
+            None
+        };
 
         // Build requirements
         let all_reqs: HashSet<String> = config
@@ -187,6 +185,14 @@ impl StatusCommand {
             },
             "steps": steps,
         });
+
+        if let Some(wf) = workflow_json {
+            output["workflow"] = wf;
+        }
+
+        if let Some(wfs) = workflows_json {
+            output["workflows"] = json!(wfs);
+        }
 
         if !requirements.is_empty() {
             output["requirements"] = json!(requirements);
@@ -252,7 +258,10 @@ impl Command for StatusCommand {
             }
         } else {
             match load_project_config(&self.project_root) {
-                Ok(c) => c,
+                Ok(mut c) => {
+                    load_included_workflow_files(&self.project_root, &mut c)?;
+                    c
+                }
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
                     event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
@@ -324,12 +333,85 @@ impl Command for StatusCommand {
             ui.message("");
         }
 
-        // Show step status
-        ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+        // Show step status (nested when targeting a workflow, flat otherwise)
+        if self.args.step.is_none() {
+            if let Some(ref workflow_name) = self.args.workflow {
+                let Some(tree) = build_workflow_tree(&config, workflow_name) else {
+                    ui.error(&format!("Unknown workflow: {}", workflow_name));
+                    event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
+                        exit_code: 1,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    });
+                    return Ok(CommandResult::failure(1));
+                };
 
-        let step_names: Vec<&String> = if let Some(ref step_name) = self.args.step {
+                ui.message(&format!(
+                    "  {} {}",
+                    theme.key.apply_to("Workflow:"),
+                    theme.highlight.apply_to(workflow_name),
+                ));
+                ui.message("");
+                ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+                render_status_workflow_items(
+                    ui,
+                    &theme,
+                    &tree.items,
+                    &config,
+                    &state,
+                    &resolved_env,
+                    "    ",
+                );
+            } else {
+                ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+                for step_name in config.steps.keys() {
+                    render_status_step_line(
+                        ui,
+                        &theme,
+                        step_name,
+                        &config,
+                        &state,
+                        &resolved_env,
+                        "    ",
+                    );
+                }
+
+                if any_workflow_has_includes(&config) {
+                    let mut workflow_names: Vec<&String> = config.workflows.keys().collect();
+                    workflow_names.sort();
+                    ui.message("");
+                    ui.message(&format!("  {}", theme.key.apply_to("Workflows:")));
+                    for wf_name in workflow_names {
+                        let Some(tree) = build_workflow_tree(&config, wf_name) else {
+                            continue;
+                        };
+                        if !tree.has_includes() {
+                            continue;
+                        }
+                        ui.message(&format!("    {}", theme.highlight.apply_to(wf_name)));
+                        render_status_workflow_items(
+                            ui,
+                            &theme,
+                            &tree.items,
+                            &config,
+                            &state,
+                            &resolved_env,
+                            "      ",
+                        );
+                    }
+                }
+            }
+        } else if let Some(ref step_name) = self.args.step {
+            ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
             if config.steps.contains_key(step_name) {
-                vec![step_name]
+                render_status_step_line(
+                    ui,
+                    &theme,
+                    step_name,
+                    &config,
+                    &state,
+                    &resolved_env,
+                    "    ",
+                );
             } else {
                 ui.error(&format!("Unknown step: {}", step_name));
                 event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
@@ -338,68 +420,6 @@ impl Command for StatusCommand {
                 });
                 return Ok(CommandResult::failure(1));
             }
-        } else {
-            config.steps.keys().collect()
-        };
-
-        for step_name in &step_names {
-            // Check if step is skipped by only_environments
-            let step_config = config.steps.get(*step_name);
-            let skipped = step_config
-                .map(|s| {
-                    !s.scoping.only_environments.is_empty()
-                        && !s
-                            .scoping
-                            .only_environments
-                            .iter()
-                            .any(|e| e == &resolved_env.name)
-                })
-                .unwrap_or(false);
-
-            if skipped {
-                ui.message(&format!(
-                    "    {} {:<20} {}",
-                    theme.dim.apply_to("⊘"),
-                    step_name,
-                    theme
-                        .dim
-                        .apply_to(format!("(skipped in {})", resolved_env.name)),
-                ));
-                continue;
-            }
-
-            let step_state = state.get_step(step_name);
-            let status = step_state.map(|s| s.status).unwrap_or(StepStatus::NeverRun);
-            let kind = StatusKind::from(status);
-
-            // Build the right-side info (duration or relative time)
-            let right_side = step_state
-                .and_then(|s| {
-                    if status == StepStatus::NeverRun {
-                        return None;
-                    }
-                    // Show duration if available, otherwise relative timestamp
-                    if let Some(ms) = s.duration_ms {
-                        let d = Duration::from_millis(ms);
-                        Some(
-                            theme
-                                .duration
-                                .apply_to(crate::ui::format_duration(d))
-                                .to_string(),
-                        )
-                    } else {
-                        s.last_run
-                            .map(|ts| theme.dim.apply_to(format_relative_time(ts)).to_string())
-                    }
-                })
-                .unwrap_or_default();
-
-            ui.message(&format!(
-                "    {} {:<20} {}",
-                kind.styled(&theme),
-                step_name,
-                right_side,
-            ));
         }
 
         // Show requirements section
@@ -469,6 +489,220 @@ impl Command for StatusCommand {
             duration_ms: start.elapsed().as_millis() as u64,
         });
         Ok(CommandResult::success())
+    }
+}
+
+/// Build JSON status for a single step.
+fn step_status_json(
+    name: &str,
+    config: &crate::config::BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+) -> serde_json::Value {
+    let step_config = config.steps.get(name);
+    let skipped = step_config
+        .map(|s| {
+            !s.scoping.only_environments.is_empty()
+                && !s
+                    .scoping
+                    .only_environments
+                    .iter()
+                    .any(|e| e == &resolved_env.name)
+        })
+        .unwrap_or(false);
+
+    if skipped {
+        return json!({
+            "name": name,
+            "status": "skipped",
+            "reason": format!("skipped in {}", resolved_env.name),
+        });
+    }
+
+    let step_state = state.get_step(name);
+    let status = step_state.map(|s| s.status).unwrap_or(StepStatus::NeverRun);
+    let status_str = match status {
+        StepStatus::Success => "success",
+        StepStatus::Failed => "failed",
+        StepStatus::Skipped => "skipped",
+        StepStatus::NeverRun => "pending",
+    };
+
+    let mut obj = json!({
+        "name": name,
+        "status": status_str,
+    });
+
+    if let Some(ss) = step_state {
+        if let Some(ts) = ss.last_run {
+            obj["last_run"] = json!(ts.to_rfc3339());
+        }
+        if let Some(ms) = ss.duration_ms {
+            obj["duration_ms"] = json!(ms);
+        }
+    }
+
+    obj
+}
+
+/// Build nested JSON status for a workflow tree node.
+fn workflow_tree_status_json(
+    node: &WorkflowTreeNode,
+    config: &crate::config::BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+    is_root: bool,
+) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = node
+        .items
+        .iter()
+        .map(|item| match item {
+            WorkflowTreeItem::Step(step_name) => {
+                step_status_json(step_name, config, state, resolved_env)
+            }
+            WorkflowTreeItem::IncludedWorkflow(child) => {
+                workflow_tree_status_json(child, config, state, resolved_env, false)
+            }
+        })
+        .collect();
+
+    let mut obj = if is_root {
+        json!({
+            "name": node.name,
+            "steps": entries,
+        })
+    } else {
+        json!({
+            "workflow": node.name,
+            "steps": entries,
+        })
+    };
+
+    if let Some(ref desc) = node.description {
+        obj["description"] = json!(desc);
+    }
+    if node.unknown {
+        obj["unknown"] = json!(true);
+    }
+    if node.cycle {
+        obj["cycle"] = json!(true);
+    }
+
+    obj
+}
+
+/// Render a single step status row at the given indentation.
+fn render_status_step_line(
+    ui: &mut dyn UserInterface,
+    theme: &BivvyTheme,
+    step_name: &str,
+    config: &crate::config::BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+    indent: &str,
+) {
+    let step_config = config.steps.get(step_name);
+    let skipped = step_config
+        .map(|s| {
+            !s.scoping.only_environments.is_empty()
+                && !s
+                    .scoping
+                    .only_environments
+                    .iter()
+                    .any(|e| e == &resolved_env.name)
+        })
+        .unwrap_or(false);
+
+    if skipped {
+        ui.message(&format!(
+            "{}{} {:<20} {}",
+            indent,
+            theme.dim.apply_to("⊘"),
+            step_name,
+            theme
+                .dim
+                .apply_to(format!("(skipped in {})", resolved_env.name)),
+        ));
+        return;
+    }
+
+    let step_state = state.get_step(step_name);
+    let status = step_state.map(|s| s.status).unwrap_or(StepStatus::NeverRun);
+    let kind = StatusKind::from(status);
+
+    let right_side = step_state
+        .and_then(|s| {
+            if status == StepStatus::NeverRun {
+                return None;
+            }
+            if let Some(ms) = s.duration_ms {
+                let d = Duration::from_millis(ms);
+                Some(
+                    theme
+                        .duration
+                        .apply_to(crate::ui::format_duration(d))
+                        .to_string(),
+                )
+            } else {
+                s.last_run
+                    .map(|ts| theme.dim.apply_to(format_relative_time(ts)).to_string())
+            }
+        })
+        .unwrap_or_default();
+
+    ui.message(&format!(
+        "{}{} {:<20} {}",
+        indent,
+        kind.styled(theme),
+        step_name,
+        right_side,
+    ));
+}
+
+/// Recursively render nested workflow items and step statuses.
+fn render_status_workflow_items(
+    ui: &mut dyn UserInterface,
+    theme: &BivvyTheme,
+    items: &[WorkflowTreeItem],
+    config: &crate::config::BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+    indent: &str,
+) {
+    let child_indent = format!("{}  ", indent);
+    for item in items {
+        match item {
+            WorkflowTreeItem::Step(step_name) => {
+                render_status_step_line(ui, theme, step_name, config, state, resolved_env, indent);
+            }
+            WorkflowTreeItem::IncludedWorkflow(node) => {
+                let suffix = if node.cycle {
+                    format!(" {}", theme.error.apply_to("(cycle)"))
+                } else if node.unknown {
+                    format!(" {}", theme.error.apply_to("(unknown)"))
+                } else {
+                    String::new()
+                };
+                ui.message(&format!(
+                    "{}{} {}{}",
+                    indent,
+                    theme.dim.apply_to("workflow:"),
+                    theme.highlight.apply_to(&node.name),
+                    suffix,
+                ));
+                if !node.items.is_empty() {
+                    render_status_workflow_items(
+                        ui,
+                        theme,
+                        &node.items,
+                        config,
+                        state,
+                        resolved_env,
+                        &child_indent,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -958,6 +1192,106 @@ workflows:
                 .any(|m| m.contains("ci_step") && m.contains("skipped")),
             "Expected 'ci_step' NOT to be skipped, messages: {:?}",
             ui.messages()
+        );
+    }
+
+    #[test]
+    fn status_shows_nested_workflows_human_and_json() {
+        let config = r#"
+app_name: Gate
+steps:
+  fmt:
+    command: cargo fmt --check
+  test-core:
+    command: cargo test -p core
+  lint:
+    command: cargo clippy
+workflows:
+  rust-tests:
+    steps: [test-core]
+  commit-gate:
+    steps:
+      - fmt
+      - workflow: rust-tests
+      - lint
+"#;
+        let temp = setup_project(config);
+
+        // Bare status shows Workflows section with nesting
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let text = ui.messages().join("\n");
+        assert!(text.contains("Workflows:"), "got:\n{text}");
+        assert!(text.contains("commit-gate"), "got:\n{text}");
+        assert!(
+            text.contains("workflow:") && text.contains("rust-tests"),
+            "got:\n{text}"
+        );
+
+        // Targeted workflow status shows Workflow header and nested Steps
+        let mut target_ui = MockUI::new();
+        let target_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                workflow: Some("commit-gate".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(target_cmd.execute(&mut target_ui).unwrap().success);
+        let target_text = target_ui.messages().join("\n");
+        assert!(target_text.contains("Workflow:") && target_text.contains("commit-gate"));
+        assert!(target_text.contains("rust-tests"));
+        assert!(target_text.contains("test-core"));
+
+        // Bare status --json includes workflows array with nesting
+        let mut json_ui = MockUI::new();
+        let json_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(json_cmd.execute(&mut json_ui).unwrap().success);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_ui.messages().join("\n")).unwrap();
+        let workflows = parsed["workflows"].as_array().unwrap();
+        let gate = workflows
+            .iter()
+            .find(|w| w["name"] == "commit-gate")
+            .unwrap();
+        assert_eq!(gate["steps"][0]["name"], "fmt");
+        assert_eq!(gate["steps"][1]["workflow"], "rust-tests");
+        assert_eq!(gate["steps"][1]["steps"][0]["name"], "test-core");
+        assert_eq!(gate["steps"][2]["name"], "lint");
+
+        // Targeted status <workflow> --json includes workflow tree
+        let mut target_json_ui = MockUI::new();
+        let target_json_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                workflow: Some("commit-gate".to_string()),
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            target_json_cmd
+                .execute(&mut target_json_ui)
+                .unwrap()
+                .success
+        );
+        let target_parsed: serde_json::Value =
+            serde_json::from_str(&target_json_ui.messages().join("\n")).unwrap();
+        assert_eq!(target_parsed["workflow"]["name"], "commit-gate");
+        assert_eq!(
+            target_parsed["workflow"]["steps"][1]["workflow"],
+            "rust-tests"
+        );
+        assert_eq!(
+            target_parsed["workflow"]["steps"][1]["steps"][0]["name"],
+            "test-core"
         );
     }
 }

@@ -10,6 +10,7 @@ use crate::config::schema::{BivvyConfig, StepConfig, WorkflowConfig, WorkflowFil
 use crate::config::trust::{TrustPolicy, TrustStore};
 use crate::error::{BivvyError, Result};
 use crate::ui::{Prompt, PromptResult, PromptType, Prompter};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -498,6 +499,182 @@ fn load_split_workflow_files_all(paths: &[PathBuf]) -> Result<Option<serde_yaml:
     Ok(Some(merge_configs(&partials)))
 }
 
+/// Extract included workflow names from `workflows.<name>.steps` in a single YAML layer.
+///
+/// Returns `Some(includes)` if this layer explicitly declares `workflows.<name>.steps`,
+/// or `None` if this layer does not define it.
+fn extract_workflow_includes_in_layer(cfg: &serde_yaml::Value, name: &str) -> Option<Vec<String>> {
+    let seq = cfg
+        .get("workflows")
+        .and_then(|w| w.get(name))
+        .and_then(|w| w.get("steps"))
+        .and_then(|s| s.as_sequence())?;
+    Some(
+        seq.iter()
+            .filter_map(|item| {
+                item.get("workflow")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .collect(),
+    )
+}
+
+/// Post-order DFS loading of split workflow files transitively included by `name`.
+///
+/// Included workflow files are emitted before the workflow that includes them so
+/// outer workflow files override inner ones on bundled step/var name collisions.
+///
+/// Children are read strictly from the highest-precedence layer that declares
+/// `workflows.<name>.steps` (`project_local`, then the split workflow file,
+/// then the highest-precedence base layer) so stale includes replaced by a
+/// higher layer are never loaded and includes added in `config.local.yml` are
+/// discovered.
+fn collect_transitive_workflow_files(
+    name: &str,
+    split_workflows: &[PathBuf],
+    base_configs: &[serde_yaml::Value],
+    project_local: Option<&serde_yaml::Value>,
+    visited: &mut HashSet<String>,
+    out_partials: &mut Vec<serde_yaml::Value>,
+) -> Result<()> {
+    if !visited.insert(name.to_string()) {
+        return Ok(());
+    }
+
+    let split_file = split_workflows
+        .iter()
+        .find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem == name)
+        })
+        .map(|path| load_single_workflow_file(path))
+        .transpose()?;
+
+    let children = project_local
+        .and_then(|local| extract_workflow_includes_in_layer(local, name))
+        .or_else(|| {
+            split_file.as_ref().map(|file| {
+                file.workflow
+                    .steps
+                    .iter()
+                    .filter_map(|entry| entry.as_workflow().map(String::from))
+                    .collect()
+            })
+        })
+        .or_else(|| {
+            base_configs
+                .iter()
+                .rev()
+                .find_map(|cfg| extract_workflow_includes_in_layer(cfg, name))
+        })
+        .unwrap_or_default();
+
+    for child in children {
+        collect_transitive_workflow_files(
+            &child,
+            split_workflows,
+            base_configs,
+            project_local,
+            visited,
+            out_partials,
+        )?;
+    }
+
+    if let Some(file) = split_file {
+        out_partials.push(workflow_file_to_partial(&file, name)?);
+    }
+
+    Ok(())
+}
+
+/// Augment `config` with any `.bivvy/workflows/<name>.yml` files transitively
+/// included by workflows already present in `config`.
+///
+/// Uses post-order DFS to match the runtime merge precedence of
+/// `collect_config_values`: split workflow files override inline definitions in
+/// `.bivvy/config.yml`, and outer split workflow files override inner split
+/// workflow files when both bundle a step or variable with the same name.
+/// Returns the paths of any workflow files loaded.
+pub fn load_included_workflow_files(
+    project_root: &Path,
+    config: &mut BivvyConfig,
+) -> Result<Vec<PathBuf>> {
+    let discovery = Discovery::new(project_root);
+    let mut loaded_paths = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+
+    let mut root_names: Vec<String> = config.workflows.keys().cloned().collect();
+    root_names.sort();
+
+    let mut seeds: Vec<String> = Vec::new();
+    for root in root_names {
+        if let Some(wf) = config.workflows.get(&root) {
+            for entry in &wf.steps {
+                if let Some(child) = entry.as_workflow() {
+                    seeds.push(child.to_string());
+                }
+            }
+        }
+    }
+
+    for seed in seeds {
+        load_included_workflow_dfs(&discovery, &seed, config, &mut visited, &mut loaded_paths)?;
+    }
+
+    Ok(loaded_paths)
+}
+
+fn load_included_workflow_dfs(
+    discovery: &Discovery,
+    name: &str,
+    config: &mut BivvyConfig,
+    visited: &mut HashSet<String>,
+    loaded_paths: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if !visited.insert(name.to_string()) {
+        return Ok(());
+    }
+
+    if let Some(path) = discovery.workflow_path(name) {
+        let file = load_single_workflow_file(&path)?;
+        let mut workflow = file.workflow.clone();
+        if workflow.description.is_none() {
+            workflow.description = file.description.clone();
+        }
+        let children: Vec<String> = workflow
+            .steps
+            .iter()
+            .filter_map(|e| e.as_workflow().map(String::from))
+            .collect();
+
+        for child in children {
+            load_included_workflow_dfs(discovery, &child, config, visited, loaded_paths)?;
+        }
+
+        config.workflows.insert(name.to_string(), workflow);
+        for (step_name, step_cfg) in file.steps {
+            config.steps.insert(step_name, step_cfg);
+        }
+        for (var_name, var_def) in file.vars {
+            config.vars.insert(var_name, var_def);
+        }
+        loaded_paths.push(path);
+    } else if let Some(existing) = config.workflows.get(name) {
+        let children: Vec<String> = existing
+            .steps
+            .iter()
+            .filter_map(|e| e.as_workflow().map(String::from))
+            .collect();
+        for child in children {
+            load_included_workflow_dfs(discovery, &child, config, visited, loaded_paths)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Collect config values in merge order, including split files.
 ///
 /// Merge order:
@@ -534,6 +711,15 @@ fn collect_config_values(
         configs.push(v);
     }
 
+    // Pre-read local overrides so transitive workflow discovery sees includes
+    // added or replaced by `.bivvy/config.local.yml`, while still pushing it at
+    // step 6 to preserve final merge priority.
+    let project_local = paths
+        .project_local
+        .as_ref()
+        .map(|p| load_config_value(p))
+        .transpose()?;
+
     // 5. Split-file workflows (selected per request)
     match workflows {
         WorkflowSelection::All => {
@@ -542,20 +728,23 @@ fn collect_config_values(
             }
         }
         WorkflowSelection::One(name) => {
-            if let Some(path) = paths.split_workflows.iter().find(|p| {
-                p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|stem| stem == name)
-            }) {
-                let file = load_single_workflow_file(path)?;
-                configs.push(workflow_file_to_partial(&file, name)?);
-            }
+            let mut visited = HashSet::new();
+            let mut workflow_partials = Vec::new();
+            collect_transitive_workflow_files(
+                name,
+                &paths.split_workflows,
+                &configs,
+                project_local.as_ref(),
+                &mut visited,
+                &mut workflow_partials,
+            )?;
+            configs.extend(workflow_partials);
         }
     }
 
     // 6. Local overrides
-    if let Some(p) = &paths.project_local {
-        configs.push(load_config_value(p)?);
+    if let Some(v) = project_local {
+        configs.push(v);
     }
 
     Ok(configs)
@@ -2332,5 +2521,193 @@ workflow:
         assert_eq!(workflow.description, Some("Release".to_string()));
         assert_eq!(workflow.steps, vec!["fetch"]);
         assert!(config.steps.contains_key("fetch"));
+    }
+
+    #[test]
+    fn load_for_run_transitively_loads_included_workflow_files() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        let workflows_dir = bivvy.join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+
+        fs::write(bivvy.join("config.yml"), "app_name: Gate\n").unwrap();
+        fs::write(
+            workflows_dir.join("rust-tests.yml"),
+            r#"
+description: "Rust tests"
+steps:
+  test-core:
+    command: "cargo test -p core"
+workflow:
+  steps:
+    - test-core
+"#,
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("commit-gate.yml"),
+            r#"
+description: "Commit gate"
+steps:
+  fmt:
+    command: "cargo fmt --check"
+workflow:
+  steps:
+    - fmt
+    - workflow: rust-tests
+"#,
+        )
+        .unwrap();
+        // Unrelated broken sibling must not break load_for_run
+        fs::write(workflows_dir.join("broken.yml"), "not: [valid: yaml").unwrap();
+
+        let config = load_for_run(temp.path(), "commit-gate").unwrap();
+        assert!(config.workflows.contains_key("commit-gate"));
+        assert!(config.workflows.contains_key("rust-tests"));
+        assert!(config.steps.contains_key("fmt"));
+        assert!(config.steps.contains_key("test-core"));
+    }
+
+    #[test]
+    fn load_for_run_follows_local_override_includes_and_ignores_replaced_includes() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        let workflows_dir = bivvy.join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+
+        fs::write(
+            bivvy.join("config.yml"),
+            r#"
+app_name: LocalInclude
+workflows:
+  gate:
+    steps:
+      - workflow: stale-broken
+"#,
+        )
+        .unwrap();
+        // Replaced by config.local.yml; must never be parsed.
+        fs::write(workflows_dir.join("stale-broken.yml"), "not: [valid: yaml").unwrap();
+        fs::write(
+            workflows_dir.join("fresh.yml"),
+            r#"
+steps:
+  fresh-step:
+    command: "true"
+workflow:
+  steps:
+    - fresh-step
+"#,
+        )
+        .unwrap();
+        fs::write(
+            bivvy.join("config.local.yml"),
+            r#"
+workflows:
+  gate:
+    steps:
+      - workflow: fresh
+"#,
+        )
+        .unwrap();
+
+        let config = load_for_run(temp.path(), "gate").unwrap();
+        assert!(config.workflows.contains_key("fresh"));
+        assert!(config.steps.contains_key("fresh-step"));
+        assert!(!config.workflows.contains_key("stale-broken"));
+    }
+
+    #[test]
+    fn load_included_workflow_files_prefers_split_file_over_inline_workflow() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        let workflows_dir = bivvy.join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+
+        fs::write(
+            bivvy.join("config.yml"),
+            r#"
+app_name: OverrideCheck
+steps:
+  inline-step:
+    command: "true"
+workflows:
+  child:
+    steps: [inline-step]
+  gate:
+    steps:
+      - workflow: child
+"#,
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("child.yml"),
+            r#"
+steps:
+  split-step:
+    command: "true"
+workflow:
+  steps:
+    - split-step
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = load_project_config(temp.path()).unwrap();
+        load_included_workflow_files(temp.path(), &mut cfg).unwrap();
+        assert_eq!(cfg.workflows["child"].steps, vec!["split-step"]);
+        assert!(cfg.steps.contains_key("split-step"));
+    }
+
+    #[test]
+    fn load_included_workflow_files_outer_split_overrides_inner_split() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        let workflows_dir = bivvy.join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+
+        fs::write(
+            bivvy.join("config.yml"),
+            r#"
+app_name: NestedSplitPrecedence
+workflows:
+  gate:
+    steps:
+      - workflow: outer-split
+"#,
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("outer-split.yml"),
+            r#"
+steps:
+  shared:
+    command: "echo from-outer"
+workflow:
+  steps:
+    - workflow: inner-split
+    - shared
+"#,
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("inner-split.yml"),
+            r#"
+steps:
+  shared:
+    command: "echo from-inner"
+workflow:
+  steps:
+    - shared
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = load_project_config(temp.path()).unwrap();
+        load_included_workflow_files(temp.path(), &mut cfg).unwrap();
+        assert_eq!(
+            cfg.steps["shared"].execution.command.as_deref(),
+            Some("echo from-outer")
+        );
     }
 }

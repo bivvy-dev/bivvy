@@ -471,11 +471,12 @@ workflows:
     # Type: string (optional)
     description: "Full development setup"
 
-    # Ordered list of step names to execute
-    # Type: list of strings (required)
+    # Ordered list of step names and/or included workflows (`workflow: <name>`)
+    # Type: list of strings or { workflow: string } (required)
     steps:
       - install_deps
       - ruby_deps
+      # - workflow: rust-tests
 
     # Override step behavior within this workflow
     # Type: map of step name → overrides

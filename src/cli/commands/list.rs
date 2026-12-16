@@ -2,15 +2,16 @@
 //!
 //! The `bivvy list` command lists steps and workflows.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::cli::args::ListArgs;
 use crate::config::{
-    load_config, load_merged_config, load_project_config, load_single_step_file,
-    load_single_workflow_file, BivvyConfig, Discovery,
+    build_workflow_tree, load_config, load_merged_config, load_project_config,
+    load_single_step_file, load_single_workflow_file, BivvyConfig, Discovery, WorkflowStepEntry,
+    WorkflowTreeItem, WorkflowTreeNode,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -52,9 +53,129 @@ struct StepJsonEntry {
 #[derive(Debug, Serialize)]
 struct WorkflowJsonEntry {
     name: String,
-    steps: Vec<String>,
+    steps: Vec<WorkflowStepEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    includes: Vec<IncludedWorkflowJsonEntry>,
+}
+
+/// An included workflow node in JSON output, capturing recursive nesting.
+#[derive(Debug, Serialize)]
+struct IncludedWorkflowJsonEntry {
+    name: String,
+    steps: Vec<WorkflowStepEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    includes: Vec<IncludedWorkflowJsonEntry>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cycle: bool,
+}
+
+fn tree_to_included_json(node: &WorkflowTreeNode) -> IncludedWorkflowJsonEntry {
+    let mut steps = Vec::new();
+    let mut includes = Vec::new();
+    for item in &node.items {
+        match item {
+            WorkflowTreeItem::Step(name) => steps.push(WorkflowStepEntry::step(name.clone())),
+            WorkflowTreeItem::IncludedWorkflow(child) => {
+                steps.push(WorkflowStepEntry::workflow(child.name.clone()));
+                includes.push(tree_to_included_json(child));
+            }
+        }
+    }
+    IncludedWorkflowJsonEntry {
+        name: node.name.clone(),
+        steps,
+        description: node.description.clone(),
+        includes,
+        unknown: node.unknown,
+        cycle: node.cycle,
+    }
+}
+
+fn build_workflow_json_entry(
+    config: &BivvyConfig,
+    name: &str,
+    workflow: &crate::config::WorkflowConfig,
+) -> WorkflowJsonEntry {
+    let includes = build_workflow_tree(config, name)
+        .map(|tree| {
+            tree.items
+                .iter()
+                .filter_map(|item| match item {
+                    WorkflowTreeItem::IncludedWorkflow(child) => Some(tree_to_included_json(child)),
+                    WorkflowTreeItem::Step(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    WorkflowJsonEntry {
+        name: name.to_string(),
+        steps: workflow.steps.clone(),
+        description: workflow.description.clone(),
+        includes,
+    }
+}
+
+fn format_workflow_summary_entries(steps: &[WorkflowStepEntry]) -> String {
+    steps
+        .iter()
+        .map(|entry| match entry {
+            WorkflowStepEntry::Step(name) => name.clone(),
+            WorkflowStepEntry::Workflow(inc) => format!("workflow: {}", inc.workflow),
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+fn render_workflow_tree(
+    ui: &mut dyn UserInterface,
+    theme: &BivvyTheme,
+    items: &[WorkflowTreeItem],
+    prefix: &str,
+) {
+    let len = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        let is_last = idx + 1 == len;
+        let connector = if is_last { "└── " } else { "├── " };
+        let child_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
+
+        match item {
+            WorkflowTreeItem::Step(step_name) => {
+                ui.message(&format!(
+                    "{}{}{}",
+                    prefix,
+                    theme.dim.apply_to(connector),
+                    step_name
+                ));
+            }
+            WorkflowTreeItem::IncludedWorkflow(node) => {
+                let status_suffix = if node.cycle {
+                    format!(" {}", theme.error.apply_to("(cycle)"))
+                } else if node.unknown {
+                    format!(" {}", theme.error.apply_to("(unknown)"))
+                } else {
+                    String::new()
+                };
+                ui.message(&format!(
+                    "{}{}{} {}{}",
+                    prefix,
+                    theme.dim.apply_to(connector),
+                    theme.dim.apply_to("workflow:"),
+                    theme.highlight.apply_to(&node.name),
+                    status_suffix,
+                ));
+                if !node.items.is_empty() {
+                    render_workflow_tree(ui, theme, &node.items, &child_prefix);
+                }
+            }
+        }
+    }
 }
 
 /// The list command implementation.
@@ -124,29 +245,75 @@ impl ListCommand {
         };
 
         if let Some(ref name) = self.args.target {
-            // Detail view for a single workflow file. Project config gives
-            // step definitions; the workflow file overrides/adds.
-            let path =
-                discovery
-                    .workflow_path(name)
-                    .ok_or_else(|| BivvyError::ConfigValidationError {
-                        message: format!(
-                            "Unknown workflow: {name}. No file found at \
+            // Detail view for a single workflow. Supports both split workflow
+            // files and workflows defined inline in `.bivvy/config.yml`, and
+            // loads any transitively included workflows so nesting can be shown.
+            let project_workflows = std::mem::take(&mut cfg.workflows);
+            if let Some(path) = discovery.workflow_path(name) {
+                let file = load_single_workflow_file(&path)?;
+                let mut workflow = file.workflow.clone();
+                if workflow.description.is_none() {
+                    workflow.description = file.description.clone();
+                }
+                cfg.workflows.insert(name.clone(), workflow);
+                for (step_name, step) in file.steps {
+                    cfg.steps.insert(step_name, step);
+                }
+                for (var_name, var_def) in file.vars {
+                    cfg.vars.insert(var_name, var_def);
+                }
+            } else if let Some(workflow) = project_workflows.get(name) {
+                cfg.workflows.insert(name.clone(), workflow.clone());
+            } else {
+                return Err(BivvyError::ConfigValidationError {
+                    message: format!(
+                        "Unknown workflow: {name}. No file found at \
                          .bivvy/workflows/{name}.yml"
-                        ),
-                    })?;
-            let file = load_single_workflow_file(&path)?;
-            let mut workflow = file.workflow.clone();
-            if workflow.description.is_none() {
-                workflow.description = file.description.clone();
+                    ),
+                });
             }
-            cfg.workflows = HashMap::new();
-            cfg.workflows.insert(name.clone(), workflow);
-            for (step_name, step) in file.steps {
-                cfg.steps.insert(step_name, step);
-            }
-            for (var_name, var_def) in file.vars {
-                cfg.vars.insert(var_name, var_def);
+
+            // Load transitively included workflows from project config or split files.
+            let mut queue: Vec<String> = cfg
+                .workflows
+                .values()
+                .flat_map(|w| {
+                    w.steps
+                        .iter()
+                        .filter_map(|e| e.as_workflow().map(String::from))
+                })
+                .collect();
+            let mut seen: HashSet<String> = cfg.workflows.keys().cloned().collect();
+            while let Some(inc_name) = queue.pop() {
+                if !seen.insert(inc_name.clone()) {
+                    continue;
+                }
+                if let Some(inc_path) = discovery.workflow_path(&inc_name) {
+                    let inc_file = load_single_workflow_file(&inc_path)?;
+                    let mut inc_wf = inc_file.workflow.clone();
+                    if inc_wf.description.is_none() {
+                        inc_wf.description = inc_file.description.clone();
+                    }
+                    for entry in &inc_wf.steps {
+                        if let Some(child) = entry.as_workflow() {
+                            queue.push(child.to_string());
+                        }
+                    }
+                    cfg.workflows.insert(inc_name, inc_wf);
+                    for (s_name, s_cfg) in inc_file.steps {
+                        cfg.steps.entry(s_name).or_insert(s_cfg);
+                    }
+                    for (v_name, v_def) in inc_file.vars {
+                        cfg.vars.entry(v_name).or_insert(v_def);
+                    }
+                } else if let Some(proj_wf) = project_workflows.get(&inc_name) {
+                    for entry in &proj_wf.steps {
+                        if let Some(child) = entry.as_workflow() {
+                            queue.push(child.to_string());
+                        }
+                    }
+                    cfg.workflows.insert(inc_name, proj_wf.clone());
+                }
             }
             return Ok(cfg);
         }
@@ -174,7 +341,7 @@ impl ListCommand {
             };
             let workflow = crate::config::WorkflowConfig {
                 description: header.description,
-                steps: header.step_names,
+                steps: header.steps,
                 ..Default::default()
             };
             cfg.workflows.insert(name, workflow);
@@ -256,11 +423,13 @@ impl Command for ListCommand {
                 let mut entries: Vec<WorkflowJsonEntry> = config
                     .workflows
                     .iter()
-                    .map(|(name, workflow)| WorkflowJsonEntry {
-                        name: name.clone(),
-                        steps: workflow.steps.clone(),
-                        description: workflow.description.clone(),
+                    .filter(|(name, _)| {
+                        self.args
+                            .target
+                            .as_ref()
+                            .is_none_or(|target| *name == target)
                     })
+                    .map(|(name, workflow)| build_workflow_json_entry(&config, name, workflow))
                     .collect();
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
                 Some(entries)
@@ -350,8 +519,21 @@ impl Command for ListCommand {
         // Show workflows
         if !self.args.steps_only {
             ui.message(&format!("  {}", theme.key.apply_to("Workflows:")));
-            for (name, workflow) in &config.workflows {
-                let arrow_steps = workflow.steps.join(" → ");
+            let mut workflow_names: Vec<&String> = config
+                .workflows
+                .keys()
+                .filter(|name| {
+                    self.args
+                        .target
+                        .as_ref()
+                        .is_none_or(|target| *name == target)
+                })
+                .collect();
+            workflow_names.sort();
+
+            for name in workflow_names {
+                let workflow = &config.workflows[name];
+                let arrow_steps = format_workflow_summary_entries(&workflow.steps);
                 ui.message(&format!(
                     "    {}{} {}",
                     theme.highlight.apply_to(name),
@@ -361,6 +543,12 @@ impl Command for ListCommand {
 
                 if let Some(ref desc) = workflow.description {
                     ui.message(&format!("      {}", theme.dim.apply_to(desc)));
+                }
+
+                if let Some(tree) = build_workflow_tree(&config, name) {
+                    if tree.has_includes() {
+                        render_workflow_tree(ui, &theme, &tree.items, "      ");
+                    }
                 }
             }
         }
@@ -1009,5 +1197,70 @@ workflows:
         let output = ui.messages().join("\n");
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(parsed["steps"][0]["skipped"], true);
+    }
+
+    #[test]
+    fn list_shows_nested_included_workflows_human_and_json() {
+        let config = r#"
+app_name: Gate
+steps:
+  fmt:
+    command: cargo fmt --check
+  build:
+    command: cargo build
+  test-core:
+    command: cargo test -p core
+  lint:
+    command: cargo clippy
+workflows:
+  common:
+    steps: [build]
+  rust-tests:
+    description: "Crate tests"
+    steps:
+      - workflow: common
+      - test-core
+  commit-gate:
+    description: "Commit gate"
+    steps:
+      - fmt
+      - workflow: rust-tests
+      - lint
+"#;
+        let temp = setup_project(config);
+
+        let mut ui = MockUI::new();
+        let cmd = ListCommand::new(temp.path(), ListArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let text = ui.messages().join("\n");
+        assert!(text.contains("workflow: rust-tests"), "got:\n{text}");
+        assert!(text.contains("workflow: common"), "got:\n{text}");
+        assert!(text.contains("test-core"), "got:\n{text}");
+
+        let mut json_ui = MockUI::new();
+        let json_cmd = ListCommand::new(
+            temp.path(),
+            ListArgs {
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(json_cmd.execute(&mut json_ui).unwrap().success);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_ui.messages().join("\n")).unwrap();
+        let workflows = parsed["workflows"].as_array().unwrap();
+        let gate = workflows
+            .iter()
+            .find(|w| w["name"] == "commit-gate")
+            .unwrap();
+        assert_eq!(gate["steps"][0], "fmt");
+        assert_eq!(gate["steps"][1]["workflow"], "rust-tests");
+        assert_eq!(gate["steps"][2], "lint");
+        assert_eq!(gate["includes"][0]["name"], "rust-tests");
+        assert_eq!(gate["includes"][0]["includes"][0]["name"], "common");
+        assert_eq!(gate["includes"][0]["includes"][0]["steps"][0], "build");
+
+        let common = workflows.iter().find(|w| w["name"] == "common").unwrap();
+        assert!(common.get("includes").is_none());
     }
 }

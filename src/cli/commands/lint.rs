@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::args::LintArgs;
 use crate::config::{
-    load_config, load_config_file, load_merged_config, load_project_config, load_single_step_file,
-    load_single_workflow_file, BivvyConfig, ConfigPaths, Discovery, StepConfig, WorkflowFile,
+    collect_reachable_step_names, load_config, load_config_file, load_included_workflow_files,
+    load_merged_config, load_project_config, load_single_step_file, load_single_workflow_file,
+    BivvyConfig, ConfigPaths, Discovery, StepConfig, WorkflowFile,
 };
 use crate::error::{BivvyError, Result};
 use crate::lint::{
@@ -155,9 +156,11 @@ impl LintCommand {
 
         match target {
             LintTarget::ProjectConfig => {
-                let cfg = load_project_config(&self.project_root)?;
-                let path = self.project_root.join(".bivvy").join("config.yml");
-                Ok((cfg, vec![path]))
+                let mut cfg = load_project_config(&self.project_root)?;
+                let mut paths = vec![self.project_root.join(".bivvy").join("config.yml")];
+                paths.extend(load_included_workflow_files(&self.project_root, &mut cfg)?);
+                cfg.migrate_deprecated_fields();
+                Ok((cfg, paths))
             }
             LintTarget::WorkflowFile(name) => {
                 let discovery = Discovery::new(&self.project_root);
@@ -183,13 +186,14 @@ impl LintCommand {
 
                 let workflow_file = load_single_workflow_file(&workflow_path)?;
 
-                // Replace workflows with just the named one so cross-workflow
-                // rules don't fire on workflows we aren't targeting.
+                // Replace workflows with the targeted workflow plus any workflows
+                // it transitively includes (from project config or split files),
+                // so unrelated workflows don't fire diagnostics.
+                let project_workflows = std::mem::take(&mut cfg.workflows);
                 let mut workflow = workflow_file.workflow.clone();
                 if workflow.description.is_none() {
                     workflow.description = workflow_file.description.clone();
                 }
-                cfg.workflows = HashMap::new();
                 cfg.workflows.insert(name.clone(), workflow);
 
                 // Splice in steps and vars from the workflow file.
@@ -199,9 +203,53 @@ impl LintCommand {
                 for (var_name, var_def) in workflow_file.vars {
                     cfg.vars.insert(var_name, var_def);
                 }
-                cfg.migrate_deprecated_fields();
 
                 let mut paths = vec![workflow_path];
+                let mut queue: Vec<String> = cfg
+                    .workflows
+                    .values()
+                    .flat_map(|w| {
+                        w.steps
+                            .iter()
+                            .filter_map(|e| e.as_workflow().map(String::from))
+                    })
+                    .collect();
+                let mut seen: HashSet<String> = cfg.workflows.keys().cloned().collect();
+                while let Some(inc_name) = queue.pop() {
+                    if !seen.insert(inc_name.clone()) {
+                        continue;
+                    }
+                    if let Some(inc_path) = discovery.workflow_path(&inc_name) {
+                        let inc_file = load_single_workflow_file(&inc_path)?;
+                        let mut inc_wf = inc_file.workflow.clone();
+                        if inc_wf.description.is_none() {
+                            inc_wf.description = inc_file.description.clone();
+                        }
+                        for entry in &inc_wf.steps {
+                            if let Some(child) = entry.as_workflow() {
+                                queue.push(child.to_string());
+                            }
+                        }
+                        cfg.workflows.insert(inc_name, inc_wf);
+                        for (s_name, s_cfg) in inc_file.steps {
+                            cfg.steps.entry(s_name).or_insert(s_cfg);
+                        }
+                        for (v_name, v_def) in inc_file.vars {
+                            cfg.vars.entry(v_name).or_insert(v_def);
+                        }
+                        paths.push(inc_path);
+                    } else if let Some(proj_wf) = project_workflows.get(&inc_name) {
+                        for entry in &proj_wf.steps {
+                            if let Some(child) = entry.as_workflow() {
+                                queue.push(child.to_string());
+                            }
+                        }
+                        cfg.workflows.insert(inc_name, proj_wf.clone());
+                    }
+                }
+
+                cfg.migrate_deprecated_fields();
+
                 let project_path = self.project_root.join(".bivvy").join("config.yml");
                 if project_path.exists() {
                     paths.push(project_path);
@@ -500,10 +548,10 @@ fn stats_from_bivvy_config(cfg: &BivvyConfig) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
     let step_count = cfg.steps.len();
-    let referenced: HashSet<&String> = cfg
+    let referenced: HashSet<String> = cfg
         .workflows
-        .values()
-        .flat_map(|w| w.steps.iter())
+        .keys()
+        .flat_map(|wf_name| collect_reachable_step_names(cfg, wf_name))
         .collect();
     let referenced_count = referenced.len();
     if step_count > 0 {

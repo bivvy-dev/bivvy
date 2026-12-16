@@ -4709,3 +4709,306 @@ fn non_ui_run_evaluates_change_precondition_with_step_context() {
         err
     );
 }
+
+#[test]
+fn included_workflow_steps_join_dependency_graph_and_deduplicate() {
+    let temp = TempDir::new().unwrap();
+    let log_file = temp.path().join("exec.log");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+workflows:
+  common:
+    steps: [shared]
+  left:
+    steps:
+      - workflow: common
+      - left_step
+  right:
+    steps:
+      - workflow: common
+      - right_step
+  outer:
+    steps:
+      - workflow: left
+      - workflow: right
+      - final_step
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    for (name, deps) in [
+        ("shared", vec![]),
+        ("left_step", vec!["shared".to_string()]),
+        ("right_step", vec!["shared".to_string()]),
+        (
+            "final_step",
+            vec!["left_step".to_string(), "right_step".to_string()],
+        ),
+    ] {
+        let cmd = format!("printf '{name}\\n' >> {}", log_file.display());
+        steps.insert(name.to_string(), make_step(name, &cmd, deps));
+    }
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let graph = runner.build_graph("outer").unwrap();
+    let parallel_groups = graph.parallel_groups().unwrap();
+    assert_eq!(parallel_groups[0], vec!["shared"]);
+    assert_eq!(parallel_groups[1], vec!["left_step", "right_step"]);
+    assert_eq!(parallel_groups[2], vec!["final_step"]);
+
+    let options = RunOptions {
+        workflow: Some("outer".to_string()),
+        ..Default::default()
+    };
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    let lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["shared", "left_step", "right_step", "final_step"]
+    );
+}
+
+#[test]
+fn included_workflow_env_scoping_and_outer_override() {
+    let temp = TempDir::new().unwrap();
+    let outer_out = temp.path().join("outer.txt");
+    let inner_out = temp.path().join("inner.txt");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  env:
+    GLOBAL_VAR: from_global
+    OVERRIDE_ME: from_global
+workflows:
+  inner:
+    steps: [inner_step]
+    env:
+      INNER_ONLY: from_inner
+      OVERRIDE_ME: from_inner
+      OUTER_WINS: from_inner
+  outer:
+    steps:
+      - outer_step
+      - workflow: inner
+    env:
+      OUTER_WINS: from_outer
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "outer_step".to_string(),
+        make_step(
+            "outer_step",
+            &format!(
+                "printf '%s|%s|%s|%s' \"$GLOBAL_VAR\" \"$INNER_ONLY\" \"$OVERRIDE_ME\" \"$OUTER_WINS\" > {}",
+                outer_out.display()
+            ),
+            vec![],
+        ),
+    );
+    steps.insert(
+        "inner_step".to_string(),
+        make_step(
+            "inner_step",
+            &format!(
+                "printf '%s|%s|%s|%s' \"$GLOBAL_VAR\" \"$INNER_ONLY\" \"$OVERRIDE_ME\" \"$OUTER_WINS\" > {}",
+                inner_out.display()
+            ),
+            vec![],
+        ),
+    );
+
+    let base_env = crate::config::build_yaml_env_stack(&config, "outer", temp.path())
+        .unwrap()
+        .resolve();
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions {
+        workflow: Some("outer".to_string()),
+        ..Default::default()
+    };
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &base_env,
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(
+        fs::read_to_string(&outer_out).unwrap(),
+        "from_global||from_global|from_outer"
+    );
+    assert_eq!(
+        fs::read_to_string(&inner_out).unwrap(),
+        "from_global|from_inner|from_inner|from_outer"
+    );
+}
+
+#[test]
+fn run_with_ui_honors_per_step_non_interactive_and_override_precedence() {
+    let temp = TempDir::new().unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+workflows:
+  inner:
+    steps: [inner_confirm]
+    settings:
+      non_interactive: true
+    auto_run_steps: false
+  outer:
+    steps:
+      - outer_confirm
+      - workflow: inner
+"#,
+    )
+    .unwrap();
+
+    let mut outer_step = make_step("outer_confirm", "exit 0", vec![]);
+    outer_step.behavior.confirm = true;
+    let mut inner_step = make_step("inner_confirm", "exit 0", vec![]);
+    inner_step.behavior.confirm = true;
+
+    let mut steps = HashMap::new();
+    steps.insert("outer_confirm".to_string(), outer_step);
+    steps.insert("inner_confirm".to_string(), inner_step);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions {
+        workflow: Some("outer".to_string()),
+        ..Default::default()
+    };
+    let ctx = InterpolationContext::new();
+
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("confirm_outer_confirm", "true");
+
+    let mut workflow_display = MockWorkflowDisplay::new();
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut SatisfactionCache::empty(temp.path().join("sat.json")),
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut workflow_display,
+                event_bus: &mut EventBus::new(),
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(result.success);
+    // Outer step prompted (outer workflow is interactive), inner step did NOT prompt
+    // (inner workflow has settings.non_interactive: true).
+    assert!(ui
+        .prompts_shown()
+        .contains(&"confirm_outer_confirm".to_string()));
+    assert!(!ui
+        .prompts_shown()
+        .contains(&"confirm_inner_confirm".to_string()));
+}
+
+#[test]
+fn run_with_ui_outer_non_interactive_false_overrides_inner_true() {
+    let temp = TempDir::new().unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+workflows:
+  inner:
+    steps: [inner_confirm]
+    settings:
+      non_interactive: true
+  outer:
+    steps:
+      - workflow: inner
+    settings:
+      non_interactive: false
+"#,
+    )
+    .unwrap();
+
+    let mut inner_step = make_step("inner_confirm", "exit 0", vec![]);
+    inner_step.behavior.confirm = true;
+
+    let mut steps = HashMap::new();
+    steps.insert("inner_confirm".to_string(), inner_step);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions {
+        workflow: Some("outer".to_string()),
+        ..Default::default()
+    };
+    let ctx = InterpolationContext::new();
+
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("confirm_inner_confirm", "true");
+
+    let mut workflow_display = MockWorkflowDisplay::new();
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut SatisfactionCache::empty(temp.path().join("sat.json")),
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut workflow_display,
+                event_bus: &mut EventBus::new(),
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(result.success);
+    assert!(ui
+        .prompts_shown()
+        .contains(&"confirm_inner_confirm".to_string()));
+}

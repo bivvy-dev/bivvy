@@ -43,7 +43,7 @@
         },
         {
           "const": "first_run",
-          "description": "Baseline established on first evaluation, never updated.",
+          "description": "Baseline established after the first successful run, never updated.",
           "type": "string"
         }
       ]
@@ -479,21 +479,21 @@
       "type": "object"
     },
     "OnChange": {
-      "description": "What a detected change means for a change check.\n\nIn YAML:\n```yaml\non_change: proceed       # step should run when target changed\non_change: fail          # check fails when target changed\non_change: require       # flags require_step as needed when target changed\n```\n\nWhen `on_change: require`, the `require_step` field on the Change check\nspecifies which step to flag. The check itself always passes.",
+      "description": "What a detected change means for a change check.\n\nA check answers \"is this step's work already done?\", so [`CheckOutcome::Passed`]\nmeans satisfied (skip) and [`CheckOutcome::Failed`] means not satisfied (run).\n\nIn YAML:\n```yaml\non_change: proceed       # step's work is stale when the target changed\non_change: fail          # target is expected to stay stable\non_change: require       # informational: names another step in require_step\n```",
       "oneOf": [
         {
           "const": "proceed",
-          "description": "Change detected = check passes (step should run).\nNo change = check fails (step has no reason to run).",
+          "description": "The step consumes the target, so a change means its work is out of date.\n\nChange detected = check fails (the step must run).\nNo change = check passes (the step's work is still current).",
           "type": "string"
         },
         {
           "const": "fail",
-          "description": "Change detected = check fails (something unstable changed).\nNo change = check passes (stability maintained).",
+          "description": "The step keeps the target stable, so a change is unexpected drift.\n\nChange detected = check fails (drift).\nNo change = check passes (stability maintained).",
           "type": "string"
         },
         {
           "const": "require",
-          "description": "Change detected = the step named in `require_step` is flagged as required.\nThe check itself always passes regardless of change.",
+          "description": "The change is reported against the step named in `require_step`.\n\nThis makes a statement about a different step, so it contributes no\nevidence about the step that hosts it. The outcome is always\n[`CheckOutcome::Indeterminate`] and satisfaction falls through to\nexecution history.",
           "type": "string"
         }
       ]
@@ -630,7 +630,7 @@
     },
     "Settings": {
       "additionalProperties": false,
-      "description": "Global settings that apply to all workflows and steps.\n\nUses `#[serde(flatten)]` on sub-structs so the YAML surface stays flat\n(e.g., `settings.parallel` in YAML, not `settings.execution.parallel`).\n\n`deny_unknown_fields` is applied via the `schemars`-only attribute because\nserde's variant is incompatible with `#[serde(flatten)]`. The schema\ntherefore rejects unknown fields in editors, while runtime deserialization\ncontinues to silently ignore them (preserving backward compatibility).",
+      "description": "Global settings that apply to all workflows and steps.\n\nUses `#[serde(flatten)]` on sub-structs so the YAML surface stays flat\n(e.g., `settings.parallel` in YAML, not `settings.execution.parallel`).\n\n`deny_unknown_fields` is applied via the `schemars`-only attribute because\nserde's variant is incompatible with `#[serde(flatten)]`, so the schema\nrejects unknown fields in editors. At runtime the config still loads, but\nunrecognized keys are captured by the [`unknown`](Settings::unknown)\ncatch-all so [`BivvyConfig::unknown_field_warnings`] can surface typos and\nremoved fields instead of dropping them silently.",
       "properties": {
         "auto_update": {
           "default": true,
@@ -748,7 +748,7 @@
     },
     "StepConfig": {
       "additionalProperties": false,
-      "description": "Configuration for a single setup step\n\n`deny_unknown_fields` is applied via the `schemars`-only attribute because\nserde's variant is incompatible with `#[serde(flatten)]`. The schema\ntherefore rejects unknown fields in editors, while runtime deserialization\ncontinues to silently ignore them (preserving backward compatibility).",
+      "description": "Configuration for a single setup step\n\n`deny_unknown_fields` is applied via the `schemars`-only attribute because\nserde's variant is incompatible with `#[serde(flatten)]`, so the schema\nrejects unknown fields in editors. At runtime the config still loads, but\nunrecognized keys are captured by the [`unknown`](StepConfig::unknown)\ncatch-all so [`BivvyConfig::unknown_field_warnings`] can surface typos and\nremoved fields instead of dropping them silently.",
       "properties": {
         "after": {
           "description": "Commands to run after the step succeeds",
@@ -1210,6 +1210,13 @@
           ],
           "description": "Cache configuration"
         },
+        "path": {
+          "description": "Subdirectory within the git repository to walk for `*.yml` templates.\nDefaults to the repository root when omitted. Only used for git sources.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "priority": {
           "default": 100,
           "description": "Priority (lower = higher priority)",
@@ -1217,12 +1224,30 @@
           "minimum": 0,
           "type": "integer"
         },
+        "ref": {
+          "description": "Git ref (branch, tag, or commit SHA). Only used for git sources.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "timeout": {
           "default": 30,
           "description": "Network timeout in seconds",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemplateSourceKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Source kind. When omitted, auto-detected from `url`:\nSCP-style (`git@...`), `ssh://`, `git://`, or URLs ending in `.git`\nare treated as `git`; everything else as `http`."
         },
         "url": {
           "description": "URL to template repository or file",
@@ -1233,6 +1258,21 @@
         "url"
       ],
       "type": "object"
+    },
+    "TemplateSourceKind": {
+      "description": "Source kind for a remote template registry.",
+      "oneOf": [
+        {
+          "const": "http",
+          "description": "Fetch a single YAML file (or list of templates) over HTTP/HTTPS.",
+          "type": "string"
+        },
+        {
+          "const": "git",
+          "description": "Clone a git repository and walk its templates directory.",
+          "type": "string"
+        }
+      ]
     },
     "ValidationMode": {
       "description": "How to validate an execution check result.",
@@ -1339,13 +1379,27 @@
         },
         "steps": {
           "default": [],
-          "description": "Ordered list of step names to execute",
+          "description": "Ordered list of step names and/or included workflows to execute",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/WorkflowStepEntry"
           },
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "WorkflowInclude": {
+      "additionalProperties": false,
+      "description": "Reference to an included workflow inside a workflow's `steps` list.",
+      "properties": {
+        "workflow": {
+          "description": "Name of the workflow to include.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow"
+      ],
       "type": "object"
     },
     "WorkflowSettings": {
@@ -1353,11 +1407,27 @@
       "description": "Workflow-level settings overrides",
       "properties": {
         "non_interactive": {
-          "description": "Force non-interactive mode for this workflow",
-          "type": "boolean"
+          "description": "Force non-interactive mode for this workflow.\n`None` inherits from an included workflow (or defaults to `false`).\n`Some(false)` explicitly overrides an included workflow's `non_interactive: true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
+    },
+    "WorkflowStepEntry": {
+      "anyOf": [
+        {
+          "description": "Reference to a step by name.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/WorkflowInclude",
+          "description": "Include another workflow by name."
+        }
+      ],
+      "description": "An entry in a workflow's `steps` list: either a step name or an\nincluded workflow reference (`workflow: <name>`)."
     }
   },
   "$id": "https://bivvy.dev/schemas/config.json",

@@ -9,7 +9,8 @@
 //! - Var names must not collide with builtin variables
 //! - Computed vars must have non-empty commands
 
-use crate::config::schema::{BivvyConfig, VarDefinition};
+use crate::config::schema::{BivvyConfig, VarDefinition, WorkflowStepEntry};
+use crate::config::workflow_resolver::{collect_reachable_step_names, find_workflow_cycles};
 use crate::error::{BivvyError, Result};
 use std::collections::HashSet;
 
@@ -148,24 +149,40 @@ fn validate_workflows(config: &BivvyConfig) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
     for (name, workflow) in &config.workflows {
-        // Validate step references
-        for step_name in &workflow.steps {
-            if !config.steps.contains_key(step_name) {
-                errors.push(ValidationError {
-                    rule: "unknown-workflow-step".to_string(),
-                    message: format!(
-                        "Workflow '{}' references step '{}' which does not exist",
-                        name, step_name
-                    ),
-                    step: None,
-                    workflow: Some(name.clone()),
-                });
+        for entry in &workflow.steps {
+            match entry {
+                WorkflowStepEntry::Step(step_name) => {
+                    if !config.steps.contains_key(step_name) {
+                        errors.push(ValidationError {
+                            rule: "unknown-workflow-step".to_string(),
+                            message: format!(
+                                "Workflow '{}' references step '{}' which does not exist",
+                                name, step_name
+                            ),
+                            step: None,
+                            workflow: Some(name.clone()),
+                        });
+                    }
+                }
+                WorkflowStepEntry::Workflow(include) => {
+                    if !config.workflows.contains_key(&include.workflow) {
+                        errors.push(ValidationError {
+                            rule: "unknown-included-workflow".to_string(),
+                            message: format!(
+                                "Workflow '{}' includes workflow '{}' which does not exist",
+                                name, include.workflow
+                            ),
+                            step: None,
+                            workflow: Some(name.clone()),
+                        });
+                    }
+                }
             }
         }
 
-        // Validate override references
+        let reachable_steps = collect_reachable_step_names(config, name);
         for step_name in workflow.overrides.keys() {
-            if !workflow.steps.contains(step_name) {
+            if !reachable_steps.contains(step_name) {
                 errors.push(ValidationError {
                     rule: "unknown-override-step".to_string(),
                     message: format!(
@@ -177,6 +194,19 @@ fn validate_workflows(config: &BivvyConfig) -> Vec<ValidationError> {
                 });
             }
         }
+    }
+
+    for cycle in find_workflow_cycles(config) {
+        let workflow = cycle.first().cloned();
+        errors.push(ValidationError {
+            rule: "workflow-cycle".to_string(),
+            message: format!(
+                "Circular workflow inclusion detected: {}",
+                cycle.join(" -> ")
+            ),
+            step: None,
+            workflow,
+        });
     }
 
     errors
@@ -301,7 +331,7 @@ mod tests {
     fn validates_workflow_step_exists() {
         let mut config = BivvyConfig::default();
         let workflow = WorkflowConfig {
-            steps: vec!["nonexistent".to_string()],
+            steps: vec![WorkflowStepEntry::step("nonexistent")],
             ..Default::default()
         };
         config.workflows.insert("default".to_string(), workflow);
@@ -364,7 +394,7 @@ mod tests {
         config.steps.insert("b".to_string(), step_b);
 
         let workflow = WorkflowConfig {
-            steps: vec!["a".to_string(), "b".to_string()],
+            steps: vec![WorkflowStepEntry::step("a"), WorkflowStepEntry::step("b")],
             ..Default::default()
         };
         config.workflows.insert("default".to_string(), workflow);
@@ -390,7 +420,7 @@ mod tests {
         overrides.insert("other".to_string(), StepOverride::default());
 
         let workflow = WorkflowConfig {
-            steps: vec!["test".to_string()],
+            steps: vec![WorkflowStepEntry::step("test")],
             overrides,
             ..Default::default()
         };
@@ -579,5 +609,59 @@ mod tests {
         assert!(!is_valid_var_name("a b"));
         assert!(!is_valid_var_name("a-b"));
         assert!(!is_valid_var_name("a.b"));
+    }
+
+    #[test]
+    fn validates_unknown_included_workflow() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+workflows:
+  gate:
+    steps:
+      - workflow: missing
+"#,
+        )
+        .unwrap();
+        let errors = validate_config(&config);
+        assert!(errors.iter().any(|e| e.rule == "unknown-included-workflow"));
+    }
+
+    #[test]
+    fn validates_workflow_inclusion_cycle() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+workflows:
+  a:
+    steps: [{ workflow: b }]
+  b:
+    steps: [{ workflow: a }]
+"#,
+        )
+        .unwrap();
+        let errors = validate_config(&config);
+        assert!(errors.iter().any(|e| e.rule == "workflow-cycle"));
+    }
+
+    #[test]
+    fn allows_override_for_step_in_included_workflow() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+steps:
+  test-core:
+    command: cargo test
+workflows:
+  rust-tests:
+    steps: [test-core]
+  commit-gate:
+    steps:
+      - workflow: rust-tests
+    overrides:
+      test-core:
+        rerun_window: "0"
+"#,
+        )
+        .unwrap();
+        let errors = validate_config(&config);
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
     }
 }

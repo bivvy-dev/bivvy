@@ -15,9 +15,9 @@ use super::rules::{
     RerunWindowFormatRule, SecretWithoutHandlerRule, SelfDependencyRule,
     ServiceRequirementWithoutHintRule, StepNameCollisionRule, UndefinedDependencyRule,
     UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule, UnknownEnvironmentInStepRule,
-    UnknownRequirementRule, UnreachableEnvironmentOverrideRule, UnusedStepRule,
-    UnusedTemplateSourceRule, WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule,
-    WorkflowSingularTypoRule,
+    UnknownIncludedWorkflowRule, UnknownRequirementRule, UnreachableEnvironmentOverrideRule,
+    UnusedStepRule, UnusedTemplateSourceRule, WorkflowCycleRule,
+    WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
 };
 use crate::requirements::registry::RequirementRegistry;
 
@@ -50,6 +50,8 @@ impl RuleRegistry {
         registry.register(Box::new(SelfDependencyRule));
         registry.register(Box::new(UndefinedDependencyRule));
         registry.register(Box::new(UndefinedWorkflowForceRule));
+        registry.register(Box::new(UnknownIncludedWorkflowRule));
+        registry.register(Box::new(WorkflowCycleRule));
         registry.register(Box::new(UnknownEnvironmentInStepRule));
         registry.register(Box::new(UnknownEnvironmentInOnlyRule));
         registry.register(Box::new(EnvironmentDefaultWorkflowMissingRule));

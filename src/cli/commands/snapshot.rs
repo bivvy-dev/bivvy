@@ -12,7 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::checks::{change, Check};
-use crate::config::{load_config, load_for_run, load_project_config};
+use crate::config::{
+    load_config, load_for_run, load_included_workflow_files, load_project_config, resolve_workflow,
+};
 use crate::error::{BivvyError, Result};
 use crate::snapshots::{SnapshotKey, SnapshotStore};
 use crate::state::ProjectId;
@@ -107,11 +109,15 @@ impl Command for SnapshotCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        let result = if let Some(ref action) = self.args.action {
+        let cmd_result = if let Some(ref action) = self.args.action {
             match action {
-                SnapshotAction::List => self.execute_list(ui, &mut event_bus),
+                SnapshotAction::List => {
+                    self.execute_list(ui, &mut event_bus)?;
+                    CommandResult::success()
+                }
                 SnapshotAction::Delete(delete_args) => {
-                    self.execute_delete(delete_args, ui, &mut event_bus)
+                    self.execute_delete(delete_args, ui, &mut event_bus)?;
+                    CommandResult::success()
                 }
             }
         } else if let Some(ref slug) = self.args.slug {
@@ -121,7 +127,7 @@ impl Command for SnapshotCommand {
                 &self.args.workflow,
                 ui,
                 &mut event_bus,
-            )
+            )?
         } else {
             // No subcommand and no slug — show help equivalent
             ui.error(
@@ -130,14 +136,12 @@ impl Command for SnapshotCommand {
             return Ok(CommandResult::failure(2));
         };
 
-        result?;
-
         event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-            exit_code: 0,
+            exit_code: cmd_result.exit_code,
             duration_ms: start.elapsed().as_millis() as u64,
         });
 
-        Ok(CommandResult::success())
+        Ok(cmd_result)
     }
 }
 
@@ -149,19 +153,21 @@ impl SnapshotCommand {
         workflow_filter: &Option<String>,
         ui: &mut dyn UserInterface,
         event_bus: &mut crate::logging::EventBus,
-    ) -> Result<()> {
+    ) -> Result<CommandResult> {
         let project_id = ProjectId::from_path(&self.project_root)?;
         let mut store = SnapshotStore::load_for_project(&project_id);
 
         // Load only what's needed for this snapshot. With --workflow we use
         // the run-style loader so steps bundled in the named workflow file
-        // are visible. Otherwise the cheap project-only loader is enough.
+        // (and its transitively included workflow files) are visible.
+        // Without --workflow, load the project config plus any included
+        // split workflow files referenced by it.
         let config = if let Some(ref override_path) = self.config_override {
             match load_config(&self.project_root, Some(override_path)) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
-                    return Ok(());
+                    return Ok(CommandResult::failure(2));
                 }
                 Err(e) => return Err(e),
             }
@@ -170,16 +176,19 @@ impl SnapshotCommand {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
-                    return Ok(());
+                    return Ok(CommandResult::failure(2));
                 }
                 Err(e) => return Err(e),
             }
         } else {
             match load_project_config(&self.project_root) {
-                Ok(c) => c,
+                Ok(mut c) => {
+                    load_included_workflow_files(&self.project_root, &mut c)?;
+                    c
+                }
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
-                    return Ok(());
+                    return Ok(CommandResult::failure(2));
                 }
                 Err(e) => return Err(e),
             }
@@ -189,22 +198,29 @@ impl SnapshotCommand {
         let step_names: Vec<String> = if let Some(ref step_name) = step_filter {
             if !config.steps.contains_key(step_name) {
                 ui.error(&format!("Unknown step: {}", step_name));
-                return Ok(());
+                return Ok(CommandResult::failure(1));
             }
             vec![step_name.clone()]
         } else if let Some(ref workflow_name) = workflow_filter {
-            let Some(workflow) = config.workflows.get(workflow_name) else {
-                ui.error(&format!("Unknown workflow: {}", workflow_name));
-                return Ok(());
-            };
-            workflow.steps.clone()
+            match resolve_workflow(&config, workflow_name) {
+                Ok(resolved) => resolved.step_names(),
+                Err(BivvyError::ConfigValidationError { message }) => {
+                    ui.error(&message);
+                    return Ok(CommandResult::failure(1));
+                }
+                Err(e) => return Err(e),
+            }
+        } else if config.workflows.contains_key("default") {
+            match resolve_workflow(&config, "default") {
+                Ok(resolved) => resolved.step_names(),
+                Err(BivvyError::ConfigValidationError { message }) => {
+                    ui.error(&message);
+                    return Ok(CommandResult::failure(1));
+                }
+                Err(e) => return Err(e),
+            }
         } else {
-            // Default: all steps in the default workflow, or all steps if no default
-            config
-                .workflows
-                .get("default")
-                .map(|w| w.steps.clone())
-                .unwrap_or_else(|| config.steps.keys().cloned().collect())
+            config.steps.keys().cloned().collect()
         };
 
         let active_workflow = if let Some(ref wf) = workflow_filter {
@@ -279,7 +295,7 @@ impl SnapshotCommand {
             store.save()?;
         }
 
-        Ok(())
+        Ok(CommandResult::success())
     }
 
     fn execute_list(

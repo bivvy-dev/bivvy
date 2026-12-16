@@ -184,7 +184,7 @@ All conditions must pass for the step to be satisfied. When `satisfied_when` is 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `description` | string | — | Human-readable description |
-| `steps` | list | `[]` | Ordered step names to execute |
+| `steps` | list of string or `{ workflow: <name> }` | `[]` | Ordered step names and/or included workflows to execute |
 | `overrides` | map of [StepOverride](#step-override) | `{}` | Per-step behavior overrides |
 | `settings` | [WorkflowSettings](#workflow-settings) | — | Workflow-level settings |
 | `auto_run_steps` | bool | — | Override `auto_run` for all steps in this workflow. Individual step overrides take precedence. |

@@ -161,7 +161,7 @@ impl Default for EnvLayerStack {
 
 /// Build the YAML-defined env layer stack for a given workflow.
 ///
-/// Layers are pushed in priority order (lowest → highest):
+/// Layers are pushed in priority order (lowest -> highest):
 ///
 /// 1. `settings.env_vars.env_file` (loaded from disk, relative to project_root)
 /// 2. `settings.env_vars.env`
@@ -170,7 +170,7 @@ impl Default for EnvLayerStack {
 ///
 /// The returned stack is the YAML-derived "base" env. Step-level `env_file`
 /// and `env`, plus the parent process environment, are layered on top of this
-/// inside the step executor — the process env always wins.
+/// inside the step executor -- the process env always wins.
 ///
 /// If the named workflow does not exist in the config, only the global layers
 /// are included.
@@ -181,6 +181,31 @@ impl Default for EnvLayerStack {
 pub fn build_yaml_env_stack(
     config: &BivvyConfig,
     workflow_name: &str,
+    project_root: &Path,
+) -> Result<EnvLayerStack> {
+    build_yaml_env_stack_for_chain(config, &[workflow_name.to_string()], project_root)
+}
+
+/// Build the YAML-defined env layer stack for a workflow inclusion chain.
+///
+/// `workflow_chain` is ordered from outermost workflow (index 0) to innermost
+/// workflow (last). Layers are pushed in priority order (lowest -> highest):
+///
+/// 1. `settings.env_vars.env_file`
+/// 2. `settings.env_vars.env`
+/// 3. For each workflow from innermost to outermost:
+///    - `workflows.<name>.env_file`
+///    - `workflows.<name>.env`
+///
+/// This ensures an included workflow's `env` and `env_file` apply to its own
+/// steps while any outer workflow overrides them.
+///
+/// # Errors
+///
+/// Returns an error if any specified `env_file` cannot be read or parsed.
+pub fn build_yaml_env_stack_for_chain(
+    config: &BivvyConfig,
+    workflow_chain: &[String],
     project_root: &Path,
 ) -> Result<EnvLayerStack> {
     let mut stack = EnvLayerStack::new();
@@ -203,23 +228,25 @@ pub fn build_yaml_env_stack(
         stack.push(layer);
     }
 
-    if let Some(workflow) = config.workflows.get(workflow_name) {
-        if let Some(ref env_file) = workflow.env_file {
-            let resolved = project_root.join(env_file);
-            let file_env = load_env_file(&resolved)?;
-            let mut layer = EnvLayer::new(format!("workflows.{}.env_file", workflow_name));
-            for (k, v) in file_env {
-                layer.set(k, v);
+    for workflow_name in workflow_chain.iter().rev() {
+        if let Some(workflow) = config.workflows.get(workflow_name) {
+            if let Some(ref env_file) = workflow.env_file {
+                let resolved = project_root.join(env_file);
+                let file_env = load_env_file(&resolved)?;
+                let mut layer = EnvLayer::new(format!("workflows.{}.env_file", workflow_name));
+                for (k, v) in file_env {
+                    layer.set(k, v);
+                }
+                stack.push(layer);
             }
-            stack.push(layer);
-        }
 
-        if !workflow.env.is_empty() {
-            let mut layer = EnvLayer::new(format!("workflows.{}.env", workflow_name));
-            for (k, v) in &workflow.env {
-                layer.set(k, v);
+            if !workflow.env.is_empty() {
+                let mut layer = EnvLayer::new(format!("workflows.{}.env", workflow_name));
+                for (k, v) in &workflow.env {
+                    layer.set(k, v);
+                }
+                stack.push(layer);
             }
-            stack.push(layer);
         }
     }
 
@@ -521,6 +548,58 @@ workflows:
             let temp = TempDir::new().unwrap();
             let result = build_yaml_env_stack(&config, "ci", temp.path());
             assert!(result.is_err());
+        }
+
+        #[test]
+        fn chain_layers_outer_over_inner_over_settings() {
+            let temp = TempDir::new().unwrap();
+            fs::write(
+                temp.path().join(".env.inner"),
+                "FROM_INNER_FILE=1\nSHARED=inner_file\n",
+            )
+            .unwrap();
+            fs::write(
+                temp.path().join(".env.outer"),
+                "SHARED=outer_file\nOUTER_FILE=2\n",
+            )
+            .unwrap();
+
+            let config = parse(
+                r#"
+app_name: test
+settings:
+  env:
+    GLOBAL_ONLY: global
+    SHARED: global
+    INNER_WINS_GLOBAL: global
+workflows:
+  inner:
+    steps: []
+    env_file: .env.inner
+    env:
+      INNER_ONLY: inner
+      INNER_WINS_GLOBAL: inner
+      OUTER_WINS_INNER: inner
+      SHARED: inner_env
+  outer:
+    steps: [{ workflow: inner }]
+    env_file: .env.outer
+    env:
+      OUTER_WINS_INNER: outer
+"#,
+            );
+
+            let chain = vec!["outer".to_string(), "inner".to_string()];
+            let stack = build_yaml_env_stack_for_chain(&config, &chain, temp.path()).unwrap();
+
+            assert_eq!(stack.get("GLOBAL_ONLY"), Some("global"));
+            assert_eq!(stack.get("FROM_INNER_FILE"), Some("1"));
+            assert_eq!(stack.get("INNER_ONLY"), Some("inner"));
+            assert_eq!(stack.get("INNER_WINS_GLOBAL"), Some("inner"));
+            assert_eq!(stack.get("OUTER_WINS_INNER"), Some("outer"));
+            assert_eq!(stack.get("OUTER_FILE"), Some("2"));
+            assert_eq!(stack.get("SHARED"), Some("outer_file"));
+            assert_eq!(stack.source_of("SHARED"), Some("workflows.outer.env_file"));
         }
     }
 }

@@ -33,7 +33,10 @@ impl LintRule for WorkflowReferencesTemplateNotStepRule {
         let mut diagnostics = Vec::new();
 
         for (workflow_name, workflow) in &config.workflows {
-            for step_name in &workflow.steps {
+            for entry in &workflow.steps {
+                let Some(step_name) = entry.as_step() else {
+                    continue;
+                };
                 if step_name.contains('/') {
                     diagnostics.push(
                         LintDiagnostic::new(
@@ -61,7 +64,7 @@ impl LintRule for WorkflowReferencesTemplateNotStepRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig};
+    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig, WorkflowStepEntry};
     use std::collections::HashMap;
 
     fn config_with_workflow(name: &str, steps: Vec<&str>) -> BivvyConfig {
@@ -69,7 +72,7 @@ mod tests {
         workflows.insert(
             name.to_string(),
             WorkflowConfig {
-                steps: steps.into_iter().map(String::from).collect(),
+                steps: steps.into_iter().map(WorkflowStepEntry::step).collect(),
                 ..Default::default()
             },
         );

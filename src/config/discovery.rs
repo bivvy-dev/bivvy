@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::schema::WorkflowStepEntry;
 use crate::error::{BivvyError, Result};
 
 /// Lightweight discovery of bivvy config files for a project.
@@ -58,7 +59,13 @@ impl Discovery {
     }
 
     /// Return the path to `.bivvy/workflows/<name>.yml` if it exists.
+    ///
+    /// Rejects names containing path separators, traversal segments (`..`),
+    /// or absolute paths to prevent reading outside `.bivvy/workflows/`.
     pub fn workflow_path(&self, name: &str) -> Option<PathBuf> {
+        if !is_safe_stem(name) {
+            return None;
+        }
         let primary = self
             .project_root
             .join(".bivvy")
@@ -76,7 +83,13 @@ impl Discovery {
     }
 
     /// Return the path to `.bivvy/steps/<name>.yml` if it exists.
+    ///
+    /// Rejects names containing path separators, traversal segments (`..`),
+    /// or absolute paths to prevent reading outside `.bivvy/steps/`.
     pub fn step_path(&self, name: &str) -> Option<PathBuf> {
+        if !is_safe_stem(name) {
+            return None;
+        }
         let primary = self
             .project_root
             .join(".bivvy")
@@ -119,26 +132,28 @@ impl Discovery {
             .map(|s| s.to_string());
 
         // New format: workflow.steps. Legacy format: top-level steps.
-        let step_names = if let Some(seq) = value
+        let steps = if let Some(seq) = value
             .get("workflow")
             .and_then(|w| w.get("steps"))
             .and_then(|s| s.as_sequence())
         {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
+            parse_header_step_entries(seq)
         } else if let Some(seq) = value.get("steps").and_then(|s| s.as_sequence()) {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
+            parse_header_step_entries(seq)
         } else {
             Vec::new()
         };
+
+        let step_names = steps
+            .iter()
+            .filter_map(|e| e.as_step().map(String::from))
+            .collect();
 
         Ok(WorkflowHeader {
             name: name.to_string(),
             description,
             step_names,
+            steps,
         })
     }
 
@@ -181,8 +196,36 @@ pub struct WorkflowHeader {
     /// Human-readable description (`description:` in either format).
     pub description: Option<String>,
 
-    /// Step names referenced by the workflow's ordering list.
+    /// Direct step names referenced by the workflow's ordering list.
     pub step_names: Vec<String>,
+
+    /// Ordered entries (both direct step names and `{ workflow: <name> }` includes).
+    pub steps: Vec<WorkflowStepEntry>,
+}
+
+fn is_safe_stem(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn parse_header_step_entries(seq: &[serde_yaml::Value]) -> Vec<WorkflowStepEntry> {
+    seq.iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some(WorkflowStepEntry::step(s))
+            } else {
+                v.get("workflow")
+                    .and_then(|w| w.as_str())
+                    .map(WorkflowStepEntry::workflow)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -318,5 +361,31 @@ workflow:
 
         let d = Discovery::new(temp.path());
         assert!(d.workflow_path("ci").is_some());
+    }
+
+    #[test]
+    fn workflow_and_step_path_reject_traversal_and_absolute_names() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        fs::create_dir_all(bivvy.join("workflows")).unwrap();
+        fs::create_dir_all(bivvy.join("steps")).unwrap();
+        fs::write(bivvy.join("config.yml"), "app_name: secret\n").unwrap();
+        let outside = temp.path().join("outside.yml");
+        fs::write(&outside, "steps: []\n").unwrap();
+
+        let d = Discovery::new(temp.path());
+        assert!(d.workflow_path("../config").is_none());
+        assert!(d.workflow_path("../../outside").is_none());
+        assert!(d.workflow_path("sub/ci").is_none());
+        assert!(d.workflow_path("..").is_none());
+        assert!(d.workflow_path(".").is_none());
+        assert!(d.workflow_path("").is_none());
+        assert!(d
+            .workflow_path(outside.with_extension("").to_str().unwrap())
+            .is_none());
+        assert!(d.step_path("../config").is_none());
+        assert!(d
+            .step_path(outside.with_extension("").to_str().unwrap())
+            .is_none());
     }
 }

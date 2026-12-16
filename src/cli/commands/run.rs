@@ -383,11 +383,15 @@ impl Command for RunCommand {
         // Build the run header (header rendering happens through the
         // workflow display so it stays coordinated with the pinned bar).
         let app_name = config.app_name.as_deref().unwrap_or("project").to_string();
-        let step_count = config
-            .workflows
-            .get(workflow_name.as_str())
-            .map(|w| w.steps.len())
-            .unwrap_or(0);
+        let step_count = crate::config::resolve_workflow(&config, workflow_name.as_str())
+            .map(|r| r.steps.len())
+            .unwrap_or_else(|_| {
+                config
+                    .workflows
+                    .get(workflow_name.as_str())
+                    .map(|w| w.steps.len())
+                    .unwrap_or(0)
+            });
         let run_header = RunHeader {
             app_name,
             version: crate::updates::version::VERSION.to_string(),
@@ -451,39 +455,25 @@ impl Command for RunCommand {
         // Resolve steps with environment
         let steps = self.resolve_steps(&config, Some(&env_name))?;
 
-        // Check if workflow exists
-        if !config.workflows.contains_key(&workflow_name) {
-            ui.error(&format!("Unknown workflow: {}", workflow_name));
-            return Ok(CommandResult::failure(1));
-        }
-
-        // Extract workflow-level non_interactive setting
-        let workflow_non_interactive = config
-            .workflows
-            .get(&workflow_name)
-            .and_then(|w| w.settings.as_ref())
-            .is_some_and(|s| s.non_interactive);
-
-        // Extract step overrides from workflow config
-        let workflow_config = config.workflows.get(&workflow_name);
-        let mut step_overrides = workflow_config
-            .map(|w| w.overrides.clone())
-            .unwrap_or_default();
-
-        // Apply workflow-level auto_run_steps to step overrides (individual overrides take precedence)
-        if let Some(wf) = workflow_config {
-            if let Some(wf_auto_run) = wf.auto_run_steps {
-                for step_name in &wf.steps {
-                    let entry = step_overrides.entry(step_name.clone()).or_default();
-                    if entry.auto_run.is_none() {
-                        entry.auto_run = Some(wf_auto_run);
-                    }
-                }
+        // Check workflow exists and resolve any included workflows
+        let resolved_workflow = match crate::config::resolve_workflow(&config, &workflow_name) {
+            Ok(r) => r,
+            Err(BivvyError::ConfigValidationError { message }) => {
+                ui.error(&message);
+                return Ok(CommandResult::failure(1));
             }
-        }
+            Err(e) => return Err(e),
+        };
+
+        // Per-step non_interactive and overrides are resolved from the workflow
+        // inclusion chain inside `resolved_workflow` (and honored per step in
+        // `WorkflowRunner::run_with_ui`).
+        let workflow_non_interactive = false;
+        let step_overrides = resolved_workflow.step_overrides_map();
 
         // Build run options with resolved workflow and provided requirements
         let mut options = self.build_options(&config);
+        options.force.extend(resolved_workflow.forced_steps());
         options.workflow = Some(workflow_name.clone());
         options.provided_requirements = provided_requirements;
         options.active_environment = Some(env_name.clone());

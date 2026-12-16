@@ -812,6 +812,59 @@ deliberately.
 
 ---
 
+### workflow-cycle
+
+**Severity:** Error
+**Auto-fix:** No
+
+Detects circular inclusions between workflows (direct self-inclusion or
+transitive cycles through `{ workflow: <name> }` entries).
+
+**Example - Invalid:**
+```yaml
+workflows:
+  a:
+    steps:
+      - workflow: b
+  b:
+    steps:
+      - workflow: a
+```
+
+Diamond inclusions (where two workflows both include a shared workflow) are
+valid and not flagged.
+
+---
+
+### unknown-included-workflow
+
+**Severity:** Error
+**Auto-fix:** No
+
+Ensures every `{ workflow: <name> }` entry inside a workflow's `steps:` list
+references a workflow defined in the configuration (inline in
+`.bivvy/config.yml` or in `.bivvy/workflows/<name>.yml`).
+
+**Example - Invalid:**
+```yaml
+workflows:
+  commit-gate:
+    steps:
+      - workflow: rust-tests  # rust-tests is not defined
+```
+
+**Example - Valid:**
+```yaml
+workflows:
+  rust-tests:
+    steps: [test-core]
+  commit-gate:
+    steps:
+      - workflow: rust-tests
+```
+
+---
+
 ## IDE Integration
 
 ### VS Code

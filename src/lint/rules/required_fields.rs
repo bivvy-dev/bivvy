@@ -51,7 +51,7 @@ impl LintRule for RequiredFieldsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::WorkflowConfig;
+    use crate::config::{WorkflowConfig, WorkflowStepEntry};
 
     #[test]
     fn detects_missing_app_name() {
@@ -95,7 +95,7 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["test".to_string()],
+                steps: vec![WorkflowStepEntry::step("test")],
                 ..Default::default()
             },
         );

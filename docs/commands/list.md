@@ -114,12 +114,26 @@ Each step shows:
 ### Workflows
 
 Each workflow shows:
-- Workflow name followed by step names joined with Unicode arrows: `workflow_name: step1 → step2 → step3`
+- Workflow name followed by entries joined with Unicode arrows: `workflow_name: step1 → step2 → step3` (included workflows appear as `workflow: <name>`)
 - Description on an indented line below (if present)
+- When a workflow includes other workflows, a nested tree below showing direct steps and recursively expanded included workflows:
+
+```
+  Workflows:
+    commit-gate: fmt → workflow: rust-tests → lint
+      Pre-commit verification
+      ├── fmt
+      ├── workflow: rust-tests
+      │   ├── test-core
+      │   └── test-cli
+      └── lint
+```
 
 ### JSON Output
 
 When using `--json`, output is a JSON object with `environment`, `steps`, and `workflows` fields. The `--steps-only` and `--workflows-only` flags control which sections are included. Steps that are excluded by the active environment include `"skipped": true`.
+
+Workflow entries that include other workflows emit `{ "workflow": "<name>" }` items in `steps` and an `includes` array containing the recursively nested workflow structure (omitted when a workflow has no includes).
 
 ```json
 {

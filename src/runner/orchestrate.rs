@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
+use crate::config::resolve_workflow;
 use crate::config::schema::StepOverride;
 use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, StepOutcomeKind};
@@ -64,11 +65,23 @@ impl<'a> WorkflowRunner<'a> {
         let workflow_name = options.workflow.as_deref().unwrap_or("default");
         let mut context = interpolation.clone();
 
-        // Topological sort: compute execution order from the dependency graph.
-        let graph = self.build_graph(workflow_name)?;
-        let workflow_steps = &self.config.workflows[workflow_name].steps;
+        // Expand workflow (including nested workflows) and build dependency graph.
+        let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
+        let graph = self.build_graph_from_resolved(&resolved_workflow)?;
+        let workflow_steps = resolved_workflow.step_names();
         // Pre-filter: remove steps excluded by --skip flags or only_environments mismatch.
-        let plan = build_execution_plan(&graph, workflow_steps, options, &self.steps)?;
+        let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
+        let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
+
+        // Merge resolved workflow-chain overrides with any caller-supplied overrides.
+        let mut effective_overrides = resolved_workflow.step_overrides_map();
+        for (k, v) in step_overrides {
+            effective_overrides.insert(k.clone(), v.clone());
+        }
+
+        // Union CLI/outer force steps with steps forced by included workflows.
+        let mut effective_force = options.force.clone();
+        effective_force.extend(resolved_workflow.forced_steps());
 
         let total = plan.steps_to_run.len();
         let theme = BivvyTheme::new();
@@ -117,8 +130,6 @@ impl<'a> WorkflowRunner<'a> {
             ));
         }
 
-        let interactive = ui.is_interactive() && !workflow_non_interactive;
-
         let mut results = Vec::new();
         let mut all_success = true;
         let mut failed_steps: HashSet<String> = HashSet::new();
@@ -149,22 +160,27 @@ impl<'a> WorkflowRunner<'a> {
             // Create StepManager and delegate step-level execution
             let step_mgr = StepManager::new(step, step_name, index, total, &theme);
 
+            let step_non_interactive =
+                workflow_non_interactive || resolved_workflow.step_non_interactive(step_name);
+            let step_interactive = ui.is_interactive() && !step_non_interactive;
+            let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
+
             let exec_opts = StepExecutionOptions {
                 dry_run: options.dry_run,
-                interactive,
+                interactive: step_interactive,
                 diagnostic_funnel: options.diagnostic_funnel,
                 project_root,
                 workflow_name,
-                base_env,
+                base_env: step_base_env,
                 process_env,
-                force_steps: &options.force,
+                force_steps: &effective_force,
                 force_all: options.force_all,
                 provided_requirements: &options.provided_requirements,
             };
 
             let exec_state = StepExecState {
                 context: &mut context,
-                step_overrides,
+                step_overrides: &effective_overrides,
                 gap_checker: &mut gap_checker,
                 snapshot_store: &mut self.snapshot_store,
                 state: state.as_deref(),

@@ -51,7 +51,7 @@ impl LintRule for UndefinedWorkflowForceRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig};
+    use crate::config::{ExecutionConfig, StepConfig, WorkflowConfig, WorkflowStepEntry};
     use std::collections::HashMap;
 
     #[test]
@@ -73,7 +73,7 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["build".to_string()],
+                steps: vec![WorkflowStepEntry::step("build")],
                 force: vec!["nonexistent".to_string()],
                 ..Default::default()
             },
@@ -120,7 +120,10 @@ mod tests {
         workflows.insert(
             "default".to_string(),
             WorkflowConfig {
-                steps: vec!["build".to_string(), "test".to_string()],
+                steps: vec![
+                    WorkflowStepEntry::step("build"),
+                    WorkflowStepEntry::step("test"),
+                ],
                 force: vec!["build".to_string(), "test".to_string()],
                 ..Default::default()
             },
