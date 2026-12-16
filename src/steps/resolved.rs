@@ -134,6 +134,10 @@ pub struct ResolvedHooks {
 
     /// After hooks.
     pub after: Vec<String>,
+
+    /// Explicit step-level setting for running `after` hooks regardless of
+    /// step outcome (`None` inherits workflow or global default).
+    pub after_always: Option<bool>,
 }
 
 /// Resolved output settings.
@@ -262,6 +266,7 @@ impl ResolvedStep {
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
                 after: config.hooks.after.clone(),
+                after_always: config.hooks.after_always,
             },
             output: ResolvedOutput {
                 prompts: merge_template_prompts(
@@ -327,6 +332,7 @@ impl ResolvedStep {
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
                 after: config.hooks.after.clone(),
+                after_always: config.hooks.after_always,
             },
             output: ResolvedOutput {
                 prompts: config.output_settings.prompts.clone(),
@@ -419,6 +425,9 @@ impl ResolvedStep {
         }
         if let Some(ref value) = overrides.no_output_timeout {
             self.execution.no_output_timeout = resolve_timeout(Some(value));
+        }
+        if let Some(v) = overrides.after_always {
+            self.hooks.after_always = Some(v);
         }
     }
 }
@@ -1618,5 +1627,35 @@ mod tests {
         resolved.apply_environment_overrides(&override_disable);
         assert_eq!(resolved.execution.timeout, None);
         assert_eq!(resolved.execution.no_output_timeout, None);
+    }
+
+    #[test]
+    fn after_always_propagates_from_config_template_and_environment_overrides() {
+        let mut config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("true".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved_unset = ResolvedStep::from_config("unset", &config, None);
+        assert_eq!(resolved_unset.hooks.after_always, None);
+
+        config.hooks.after_always = Some(true);
+        let mut resolved = ResolvedStep::from_config("enabled", &config, None);
+        assert_eq!(resolved.hooks.after_always, Some(true));
+
+        let template = make_template();
+        let from_tpl =
+            ResolvedStep::from_template("from_tpl", &template, &config, &HashMap::new(), None);
+        assert_eq!(from_tpl.hooks.after_always, Some(true));
+
+        let disable_override = StepEnvironmentOverride {
+            after_always: Some(false),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&disable_override);
+        assert_eq!(resolved.hooks.after_always, Some(false));
     }
 }

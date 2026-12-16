@@ -66,6 +66,8 @@ pub(super) struct StepRunFlags {
     pub run_lock_override: Option<bool>,
     pub timeout_override: Option<Option<Duration>>,
     pub no_output_timeout_override: Option<Option<Duration>>,
+    pub after_always: bool,
+    pub secret_patterns: Vec<String>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -132,12 +134,13 @@ pub(super) fn execute_step_with_recovery(
             force: needs_force,
             dry_run,
             capture_output: output_callback.is_none(),
+            secret_patterns: flags.secret_patterns.clone(),
             run_lock_workflow: Some(env.workflow_name.to_string()),
             run_lock_log_path: env.log_path.map(Path::to_path_buf),
             run_lock_override: flags.run_lock_override,
             timeout_override: flags.timeout_override,
             no_output_timeout_override: flags.no_output_timeout_override,
-            ..Default::default()
+            after_always: Some(flags.after_always),
         };
         let _ = step_number;
 
@@ -186,6 +189,13 @@ pub(super) fn execute_step_with_recovery(
                     Some(result.duration),
                     detail.as_deref(),
                 );
+                report_after_hook_errors(
+                    step_name,
+                    &result.after_hook_errors,
+                    step_indent,
+                    step_display,
+                    event_bus,
+                );
                 let mut r = result;
                 r.recovery_detail = detail;
                 final_result = Some(r);
@@ -198,6 +208,13 @@ pub(super) fn execute_step_with_recovery(
             }
             StepStatus::Cancelled => {
                 step_display.finish(StepStatus::Cancelled, Some(result.duration), None);
+                report_after_hook_errors(
+                    step_name,
+                    &result.after_hook_errors,
+                    step_indent,
+                    step_display,
+                    event_bus,
+                );
                 cancelled = true;
                 final_result = Some(result);
                 break 'step_execution;
@@ -265,6 +282,14 @@ pub(super) fn execute_step_with_recovery(
                         step_indent,
                     );
                 }
+
+                report_after_hook_errors(
+                    step_name,
+                    &result.after_hook_errors,
+                    step_indent,
+                    step_display,
+                    event_bus,
+                );
 
                 if step.behavior.allow_failure {
                     final_result = Some(result);
@@ -348,6 +373,25 @@ pub(super) fn execute_step_with_recovery(
         aborted,
         cancelled,
     })
+}
+
+fn report_after_hook_errors(
+    step_name: &str,
+    errors: &[String],
+    step_indent: usize,
+    step_display: &mut dyn StepDisplay,
+    event_bus: &mut EventBus,
+) {
+    let pad = " ".repeat(step_indent);
+    for hook_err in errors {
+        warn!("After hook failed for step '{}': {}", step_name, hook_err);
+        step_display.error(&format!("{}After hook failed: {}", pad, hook_err));
+        event_bus.emit(&BivvyEvent::StepOutput {
+            name: step_name.to_string(),
+            stream: "stderr".to_string(),
+            line: format!("After hook failed: {}", hook_err),
+        });
+    }
 }
 
 /// Immutable description of a step failure, fed to the recovery menu.

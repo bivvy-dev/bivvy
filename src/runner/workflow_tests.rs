@@ -5014,3 +5014,61 @@ workflows:
         .prompts_shown()
         .contains(&"confirm_inner_confirm".to_string()));
 }
+
+#[cfg(unix)]
+#[test]
+fn workflow_run_applies_workflow_after_always_and_preserves_after_hook_errors() {
+    let temp = TempDir::new().unwrap();
+    let marker = temp.path().join("after-ran.txt");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+workflows:
+  gated:
+    steps: [failing]
+    settings:
+      after_always: true
+"#,
+    )
+    .unwrap();
+
+    let mut step = make_step("failing", "echo 'step err' >&2; exit 4", vec![]);
+    step.hooks.after = vec![
+        "echo 'after err' >&2; exit 2".to_string(),
+        format!("printf '%s' \"$BIVVY_STEP_OUTCOME\" > {}", marker.display()),
+    ];
+
+    let mut steps = HashMap::new();
+    steps.insert("failing".to_string(), step);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions {
+        workflow: Some("gated".to_string()),
+        ..Default::default()
+    };
+    let ctx = InterpolationContext::new();
+
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(!result.success);
+    assert_eq!(result.steps.len(), 1);
+    let step_res = &result.steps[0];
+    assert!(!step_res.success);
+    assert_eq!(step_res.exit_code, Some(4));
+    assert!(step_res
+        .output
+        .as_deref()
+        .unwrap_or("")
+        .contains("step err"));
+    assert_eq!(step_res.after_hook_errors.len(), 1);
+    assert!(step_res.after_hook_errors[0].contains("after err"));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "failed");
+}

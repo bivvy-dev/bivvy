@@ -385,6 +385,12 @@ pub struct DefaultsSettings {
     /// Accepts whole seconds (e.g., `300`) or duration strings (e.g., `"5m"`, `"30s"`, `"0"`/`"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_output_timeout: Option<TimeoutValue>,
+
+    /// Whether `after` hooks run regardless of step outcome (passed, failed,
+    /// stopped by a failed `before` hook, or interrupted/cancelled).
+    /// Steps and workflows can override this default. Default: false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub after_always: bool,
 }
 
 impl Default for DefaultsSettings {
@@ -396,6 +402,7 @@ impl Default for DefaultsSettings {
             rerun_window: None,
             timeout: None,
             no_output_timeout: None,
+            after_always: false,
         }
     }
 }
@@ -408,6 +415,7 @@ impl DefaultsSettings {
             && self.rerun_window.is_none()
             && self.timeout.is_none()
             && self.no_output_timeout.is_none()
+            && !self.after_always
     }
 }
 
@@ -664,9 +672,15 @@ pub struct HookConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<String>,
 
-    /// Commands to run after the step succeeds
+    /// Commands to run after the step
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+
+    /// Run `after` hooks regardless of step outcome (passed, failed,
+    /// stopped by a failed `before` hook, or interrupted/cancelled).
+    /// `None` inherits the workflow or global default (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_always: Option<bool>,
 }
 
 /// Step-specific output and prompt settings.
@@ -1040,6 +1054,10 @@ pub struct StepOverride {
     /// Override no-output watchdog limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_output_timeout: Option<TimeoutValue>,
+
+    /// Override after_always flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_always: Option<bool>,
 }
 
 /// Workflow-level settings overrides
@@ -1051,6 +1069,11 @@ pub struct WorkflowSettings {
     /// `Some(false)` explicitly overrides an included workflow's `non_interactive: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_interactive: Option<bool>,
+
+    /// Default `after_always` setting for steps in this workflow.
+    /// `None` inherits from an included workflow or `settings.defaults.after_always`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_always: Option<bool>,
 }
 
 impl WorkflowSettings {
@@ -1389,6 +1412,10 @@ pub struct StepEnvironmentOverride {
     /// Override no-output watchdog limit
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_output_timeout: Option<TimeoutValue>,
+
+    /// Override after_always
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_always: Option<bool>,
 }
 
 impl BivvyConfig {
@@ -3370,5 +3397,80 @@ workflows:
             ov.no_output_timeout,
             Some(TimeoutValue::Duration("5m".to_string()))
         );
+    }
+
+    #[test]
+    fn after_always_parses_at_global_workflow_step_and_override_levels() {
+        let yaml = r#"
+settings:
+  defaults:
+    after_always: true
+steps:
+  step_default:
+    command: "true"
+  step_true:
+    command: "true"
+    after_always: true
+  step_false:
+    command: "true"
+    after_always: false
+    environments:
+      ci:
+        after_always: true
+workflows:
+  wf_true:
+    steps: [step_default]
+    settings:
+      after_always: true
+  wf_false:
+    steps: [step_true]
+    settings:
+      after_always: false
+    overrides:
+      step_true:
+        after_always: false
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.settings.defaults.after_always);
+        assert_eq!(config.steps["step_default"].hooks.after_always, None);
+        assert_eq!(config.steps["step_true"].hooks.after_always, Some(true));
+        assert_eq!(config.steps["step_false"].hooks.after_always, Some(false));
+        assert_eq!(
+            config.steps["step_false"].scoping.environments["ci"].after_always,
+            Some(true)
+        );
+        assert_eq!(
+            config.workflows["wf_true"]
+                .settings
+                .as_ref()
+                .unwrap()
+                .after_always,
+            Some(true)
+        );
+        assert_eq!(
+            config.workflows["wf_false"]
+                .settings
+                .as_ref()
+                .unwrap()
+                .after_always,
+            Some(false)
+        );
+        assert_eq!(
+            config.workflows["wf_false"].overrides["step_true"].after_always,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn after_always_defaults_to_false_and_omits_default_serialization() {
+        let config = BivvyConfig::default();
+        assert!(!config.settings.defaults.after_always);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(!yaml.contains("after_always"));
+
+        let mut custom = BivvyConfig::default();
+        custom.settings.defaults.after_always = true;
+        let custom_yaml = serde_yaml::to_string(&custom).unwrap();
+        assert!(custom_yaml.contains("after_always: true"));
     }
 }

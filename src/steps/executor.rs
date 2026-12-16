@@ -6,7 +6,11 @@
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::error::{BivvyError, Result};
+use crate::runner::run_lock::process::{
+    begin_cancelled_teardown, is_signal_cancelled, set_active_child_pgid,
+};
 use crate::runner::run_lock::{CancelSignalGuard, RunLockGuard};
+use crate::secrets::{OutputMasker, SecretMatcher};
 use crate::shell::{
     execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
 };
@@ -15,6 +19,39 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Environment variable set on `after` hooks with the step's outcome
+/// (`"passed"`, `"failed"`, or `"cancelled"`).
+pub const STEP_OUTCOME_ENV: &str = "BIVVY_STEP_OUTCOME";
+
+/// Environment variable set on `after` hooks with the step's name.
+pub const STEP_NAME_ENV: &str = "BIVVY_STEP_NAME";
+
+/// Environment variable set on `after` hooks with the step command's exit code
+/// when available.
+pub const STEP_EXIT_CODE_ENV: &str = "BIVVY_STEP_EXIT_CODE";
+
+/// Outcome exposed to a step's `after` hooks via [`STEP_OUTCOME_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepHookOutcome {
+    /// All `before` hooks and the step command succeeded.
+    Passed,
+    /// A `before` hook or the step command failed.
+    Failed,
+    /// The step was cancelled or interrupted while running.
+    Cancelled,
+}
+
+impl StepHookOutcome {
+    /// Stable string representation exported in [`STEP_OUTCOME_ENV`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
 
 /// Status of a step in the workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +171,11 @@ pub struct StepResult {
 
     /// Reason the step was stopped early by timeout or no-output watchdog, if any.
     pub termination_reason: Option<TerminationReason>,
+
+    /// Errors reported by `after` hooks when `after_always` is enabled.
+    ///
+    /// Recorded without changing the step's own outcome or hiding its error.
+    pub after_hook_errors: Vec<String>,
 }
 
 impl StepResult {
@@ -153,6 +195,7 @@ impl StepResult {
             output: None,
             recovery_detail: None,
             termination_reason: None,
+            after_hook_errors: Vec::new(),
         }
     }
 
@@ -175,6 +218,7 @@ impl StepResult {
             output: None,
             recovery_detail: None,
             termination_reason: None,
+            after_hook_errors: Vec::new(),
         }
     }
 
@@ -199,6 +243,7 @@ impl StepResult {
             output,
             recovery_detail: None,
             termination_reason: None,
+            after_hook_errors: Vec::new(),
         }
     }
 
@@ -218,6 +263,7 @@ impl StepResult {
             output,
             recovery_detail: None,
             termination_reason: None,
+            after_hook_errors: Vec::new(),
         }
     }
 
@@ -242,6 +288,7 @@ impl StepResult {
             output: None,
             recovery_detail: detail,
             termination_reason: None,
+            after_hook_errors: Vec::new(),
         }
     }
 
@@ -253,6 +300,18 @@ impl StepResult {
 
     pub(crate) fn with_cancel_signal_guard(mut self, guard: Option<CancelSignalGuard>) -> Self {
         self.cancel_signal_guard = guard;
+        self
+    }
+
+    /// Attach the command exit code to this step result.
+    pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Self {
+        self.exit_code = exit_code;
+        self
+    }
+
+    /// Attach `after` hook failures without altering the step's own result or error.
+    pub fn with_after_hook_errors(mut self, errors: Vec<String>) -> Self {
+        self.after_hook_errors = errors;
         self
     }
 
@@ -356,6 +415,11 @@ pub struct ExecutionOptions {
     /// Optional workflow-level override for the step's no-output watchdog limit.
     /// `None` inherits the step's watchdog; `Some(None)` disables it; `Some(Some(d))` sets it.
     pub no_output_timeout_override: Option<Option<Duration>>,
+
+    /// Effective `after_always` setting resolved across workflow, step, and
+    /// global defaults. When `None`, falls back to the step's own setting
+    /// (`false` if unset).
+    pub after_always: Option<bool>,
 }
 
 /// Build the merged environment a step will run with.
@@ -454,70 +518,40 @@ pub fn execute_step(
     let effective_no_output_timeout = options
         .no_output_timeout_override
         .unwrap_or(step.execution.no_output_timeout);
-    let use_run_lock =
-        options.run_lock_override.unwrap_or(step.behavior.run_lock) && !options.dry_run;
-    let isolate_process_group =
-        use_run_lock || effective_timeout.is_some() || effective_no_output_timeout.is_some();
-    let lock_guard = if use_run_lock {
-        let workflow_name = options.run_lock_workflow.as_deref().unwrap_or("default");
-        let guard = RunLockGuard::acquire(
-            project_root,
-            workflow_name,
-            &step.name,
-            options.run_lock_log_path.clone(),
-        )?;
-        Some(Arc::new(Mutex::new(guard)))
-    } else {
-        None
+    let after_always = options
+        .after_always
+        .or(step.hooks.after_always)
+        .unwrap_or(false);
+    let mut cancel_state = StepCancellationState::setup(
+        step,
+        project_root,
+        options,
+        after_always,
+        effective_timeout.is_some() || effective_no_output_timeout.is_some(),
+    )?;
+    let hook_ctx = HookExecutionContext {
+        step,
+        project_root,
+        context,
+        env: &env,
+        options,
+        effective_timeout,
+        effective_no_output_timeout,
     };
 
-    let spawn_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let spawn_hook = lock_guard
-        .as_ref()
-        .map(|guard| make_spawn_hook(guard, &spawn_error));
-
-    for hook in &step.hooks.before {
-        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-            return Ok(cancelled);
-        }
-        let Some(hook_timeout) = remaining_step_timeout(effective_timeout, step_start) else {
-            let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
-            return Ok(StepResult::failure(
-                &step.name,
-                step_start.elapsed(),
-                format!("Command {}", reason.description()),
-                None,
-            )
-            .with_termination_reason(reason));
-        };
-        let hook_cmd = resolve_string(hook, context)?;
-        let hook_result = execute_hook(
-            &hook_cmd,
-            project_root,
-            &env,
-            isolate_process_group,
-            spawn_hook.clone(),
-            hook_timeout,
-            effective_no_output_timeout,
-        );
-        clear_guard_child(&lock_guard);
-        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-            return Ok(cancelled);
-        }
-        take_spawn_error(&spawn_error, &step.name)?;
-        if let Some(terminated) = hook_termination_result(
-            hook_result?,
-            &step.name,
-            &hook_cmd,
-            step_start,
-            effective_timeout,
-        ) {
-            return Ok(terminated);
-        }
+    if let Some(early_result) =
+        run_before_hooks(&hook_ctx, &mut cancel_state, after_always, step_start)?
+    {
+        return Ok(early_result);
     }
 
-    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-        return Ok(cancelled);
+    if cancel_state.is_cancelled() {
+        return Ok(finish_cancelled(
+            &hook_ctx,
+            &mut cancel_state,
+            after_always,
+            step_start,
+        ));
     }
 
     let command_timeout = if step.hooks.before.is_empty() {
@@ -525,13 +559,20 @@ pub fn execute_step(
     } else {
         let Some(remaining) = remaining_step_timeout(effective_timeout, step_start) else {
             let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
-            return Ok(StepResult::failure(
+            let timeout_result = StepResult::failure(
                 &step.name,
                 step_start.elapsed(),
                 format!("Command {}", reason.description()),
                 None,
             )
-            .with_termination_reason(reason));
+            .with_termination_reason(reason);
+            return Ok(finish_failure(
+                &hook_ctx,
+                &mut cancel_state,
+                after_always,
+                step_start,
+                timeout_result,
+            ));
         };
         remaining
     };
@@ -544,8 +585,8 @@ pub fn execute_step(
         stdin_null: true,
         timeout: command_timeout,
         no_output_timeout: effective_no_output_timeout,
-        isolate_process_group,
-        on_spawn: spawn_hook.clone(),
+        isolate_process_group: cancel_state.isolate_children,
+        on_spawn: cancel_state.spawn_hook.clone(),
     };
 
     let cmd_result = if let Some(callback) = output_callback {
@@ -553,14 +594,26 @@ pub fn execute_step(
     } else {
         execute(&command, &cmd_options)
     };
-    clear_guard_child(&lock_guard);
+    cancel_state.clear_active_child();
 
-    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-        return Ok(cancelled);
+    if cancel_state.is_cancelled() {
+        return Ok(finish_cancelled(
+            &hook_ctx,
+            &mut cancel_state,
+            after_always,
+            step_start,
+        ));
     }
-    take_spawn_error(&spawn_error, &step.name)?;
+    if let Err(err) = cancel_state.take_spawn_error(&step.name) {
+        return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
+    }
 
-    let result = cmd_result?;
+    let result = match cmd_result {
+        Ok(res) => res,
+        Err(err) => {
+            return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
+        }
+    };
 
     if let Some(raw_reason) = result.termination_reason {
         let reason = match (raw_reason, effective_timeout) {
@@ -570,66 +623,72 @@ pub fn execute_step(
             _ => raw_reason,
         };
         let captured_stderr = (!result.stderr.is_empty()).then_some(result.stderr);
-        return Ok(StepResult::failure(
+        let timeout_result = StepResult::failure(
             &step.name,
             step_start.elapsed(),
             format!("Command {}", reason.description()),
             captured_stderr,
         )
-        .with_termination_reason(reason));
+        .with_termination_reason(reason);
+        return Ok(finish_failure(
+            &hook_ctx,
+            &mut cancel_state,
+            after_always,
+            step_start,
+            timeout_result,
+        ));
     }
 
     if !result.success {
-        return Ok(StepResult::failure(
+        let failure_result = StepResult::failure(
             &step.name,
             result.duration,
             format!("Command failed with exit code {:?}", result.exit_code),
             Some(result.stderr),
+        )
+        .with_exit_code(result.exit_code);
+        return Ok(finish_failure(
+            &hook_ctx,
+            &mut cancel_state,
+            after_always,
+            step_start,
+            failure_result,
         ));
     }
 
-    for hook in &step.hooks.after {
-        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-            return Ok(cancelled);
-        }
-        let Some(hook_timeout) = remaining_step_timeout(effective_timeout, step_start) else {
-            let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
-            return Ok(StepResult::failure(
-                &step.name,
-                step_start.elapsed(),
-                format!("Command {}", reason.description()),
-                None,
-            )
-            .with_termination_reason(reason));
-        };
-        let hook_cmd = resolve_string(hook, context)?;
-        let hook_result = execute_hook(
-            &hook_cmd,
-            project_root,
-            &env,
-            isolate_process_group,
-            spawn_hook.clone(),
-            hook_timeout,
-            effective_no_output_timeout,
-        );
-        clear_guard_child(&lock_guard);
-        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-            return Ok(cancelled);
-        }
-        take_spawn_error(&spawn_error, &step.name)?;
-        if let Some(terminated) = hook_termination_result(
-            hook_result?,
-            &step.name,
-            &hook_cmd,
+    if after_always {
+        let after_errors = run_after_hooks_always(
+            &hook_ctx,
+            &cancel_state,
+            StepHookOutcome::Passed,
+            result.exit_code,
             step_start,
-            effective_timeout,
-        ) {
-            return Ok(terminated);
+        );
+        if cancel_state.is_cancelled() {
+            return Ok(build_cancelled_result(
+                &step.name,
+                &mut cancel_state,
+                step_start,
+                after_errors,
+            ));
         }
+        return Ok(StepResult::success(
+            &step.name,
+            result.duration,
+            result.exit_code,
+            if options.capture_output {
+                Some(result.stdout)
+            } else {
+                None
+            },
+        )
+        .with_after_hook_errors(after_errors));
     }
 
-    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
-        return Ok(cancelled);
+    if let Some(early_result) =
+        run_after_hooks_default(&hook_ctx, &mut cancel_state, step_start, result.exit_code)?
+    {
+        return Ok(early_result);
     }
 
     Ok(StepResult::success(
@@ -642,6 +701,724 @@ pub fn execute_step(
             None
         },
     ))
+}
+
+struct HookExecutionContext<'a> {
+    step: &'a ResolvedStep,
+    project_root: &'a Path,
+    context: &'a InterpolationContext,
+    env: &'a HashMap<String, String>,
+    options: &'a ExecutionOptions,
+    effective_timeout: Option<Duration>,
+    effective_no_output_timeout: Option<Duration>,
+}
+
+struct StepCancellationState {
+    lock_guard: Option<Arc<Mutex<RunLockGuard>>>,
+    interrupt_guard: Option<CancelSignalGuard>,
+    spawn_hook: Option<SpawnHook>,
+    spawn_error: Arc<Mutex<Option<String>>>,
+    isolate_children: bool,
+}
+
+impl StepCancellationState {
+    fn setup(
+        step: &ResolvedStep,
+        project_root: &Path,
+        options: &ExecutionOptions,
+        after_always: bool,
+        has_timeouts: bool,
+    ) -> Result<Self> {
+        let use_run_lock =
+            options.run_lock_override.unwrap_or(step.behavior.run_lock) && !options.dry_run;
+        let needs_interrupt_guard =
+            !use_run_lock && after_always && !step.hooks.after.is_empty() && !options.dry_run;
+        let isolate_children = use_run_lock || needs_interrupt_guard || has_timeouts;
+
+        let lock_guard = if use_run_lock {
+            let workflow_name = options.run_lock_workflow.as_deref().unwrap_or("default");
+            let guard = RunLockGuard::acquire(
+                project_root,
+                workflow_name,
+                &step.name,
+                options.run_lock_log_path.clone(),
+            )?;
+            Some(Arc::new(Mutex::new(guard)))
+        } else {
+            None
+        };
+
+        let interrupt_guard = needs_interrupt_guard.then(CancelSignalGuard::install);
+        let spawn_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let spawn_hook = if let Some(ref guard) = lock_guard {
+            Some(make_spawn_hook(guard, &spawn_error))
+        } else if interrupt_guard.is_some() {
+            Some(make_interrupt_spawn_hook())
+        } else {
+            None
+        };
+
+        Ok(Self {
+            lock_guard,
+            interrupt_guard,
+            spawn_hook,
+            spawn_error,
+            isolate_children,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        if let Some(ref guard) = self.lock_guard {
+            match guard.lock() {
+                Ok(locked) => locked.is_cancelled(),
+                Err(err) => {
+                    tracing::warn!("Run lock guard mutex poisoned while checking cancel: {err}");
+                    false
+                }
+            }
+        } else if self.interrupt_guard.is_some() {
+            is_signal_cancelled()
+        } else {
+            false
+        }
+    }
+
+    fn clear_active_child(&self) {
+        if self.lock_guard.is_some() {
+            clear_guard_child(&self.lock_guard);
+        } else if self.interrupt_guard.is_some() {
+            set_active_child_pgid(None);
+        }
+    }
+
+    fn enter_teardown(&mut self) -> bool {
+        self.spawn_hook = None;
+        if let Some(ref guard) = self.lock_guard {
+            match guard.lock() {
+                Ok(mut locked) => {
+                    if let Err(err) = locked.enter_teardown() {
+                        tracing::warn!(
+                            "Failed to mark run lock {} as tearing down: {err}",
+                            locked.path().display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Run lock guard mutex poisoned while entering teardown: {err}");
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_teardown_cancelled(&self) -> bool {
+        if let Some(ref guard) = self.lock_guard {
+            match guard.lock() {
+                Ok(locked) => locked.is_teardown_cancelled(),
+                Err(err) => {
+                    tracing::warn!(
+                        "Run lock guard mutex poisoned while checking teardown cancel: {err}"
+                    );
+                    is_signal_cancelled()
+                }
+            }
+        } else {
+            is_signal_cancelled()
+        }
+    }
+
+    fn make_teardown_spawn_hook(&self) -> SpawnHook {
+        if let Some(ref guard) = self.lock_guard {
+            make_teardown_lock_spawn_hook(guard)
+        } else {
+            make_interrupt_spawn_hook()
+        }
+    }
+
+    fn clear_teardown_child(&self) {
+        if let Some(ref guard) = self.lock_guard {
+            match guard.lock() {
+                Ok(mut locked) => locked.clear_teardown_child(),
+                Err(err) => {
+                    tracing::warn!(
+                        "Run lock guard mutex poisoned while clearing teardown child: {err}"
+                    );
+                }
+            }
+        } else {
+            set_active_child_pgid(None);
+        }
+    }
+
+    fn take_spawn_error(&self, step_name: &str) -> Result<()> {
+        take_spawn_error(&self.spawn_error, step_name)
+    }
+
+    fn release_for_cancelled_teardown(&mut self) -> (Option<String>, Option<CancelSignalGuard>) {
+        self.spawn_hook = None;
+        if let Some(guard_arc) = self.lock_guard.take() {
+            let extracted = match guard_arc.lock() {
+                Ok(mut locked) => (
+                    Some(locked.lock_id().to_string()),
+                    locked.take_signal_guard(),
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        "Run lock guard mutex poisoned while releasing cancelled lock: {err}"
+                    );
+                    (None, None)
+                }
+            };
+            drop(guard_arc);
+            extracted
+        } else {
+            (None, self.interrupt_guard.take())
+        }
+    }
+}
+
+fn build_cancelled_result(
+    step_name: &str,
+    cancel_state: &mut StepCancellationState,
+    step_start: Instant,
+    after_errors: Vec<String>,
+) -> StepResult {
+    let (cancel_lock_id, signal_guard) = cancel_state.release_for_cancelled_teardown();
+    StepResult::cancelled(
+        step_name,
+        step_start.elapsed(),
+        Some("Cancelled".to_string()),
+        cancel_lock_id,
+    )
+    .with_cancel_signal_guard(signal_guard)
+    .with_after_hook_errors(after_errors)
+}
+
+fn finish_cancelled(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    after_always: bool,
+    step_start: Instant,
+) -> StepResult {
+    let after_errors = if after_always && !hook_ctx.step.hooks.after.is_empty() {
+        let signal_already_received = is_signal_cancelled();
+        let has_lock = cancel_state.enter_teardown();
+        let expect_companion_sigterm = has_lock && !signal_already_received;
+        begin_cancelled_teardown(expect_companion_sigterm);
+        run_after_hooks_post_cancel(hook_ctx, cancel_state)
+    } else {
+        Vec::new()
+    };
+    let (cancel_lock_id, signal_guard) = cancel_state.release_for_cancelled_teardown();
+    StepResult::cancelled(
+        &hook_ctx.step.name,
+        step_start.elapsed(),
+        Some("Cancelled".to_string()),
+        cancel_lock_id,
+    )
+    .with_cancel_signal_guard(signal_guard)
+    .with_after_hook_errors(after_errors)
+}
+
+fn finish_failure(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    after_always: bool,
+    step_start: Instant,
+    result: StepResult,
+) -> StepResult {
+    if !after_always {
+        return result;
+    }
+    let after_errors = run_after_hooks_always(
+        hook_ctx,
+        cancel_state,
+        StepHookOutcome::Failed,
+        result.exit_code,
+        step_start,
+    );
+    if cancel_state.is_cancelled() {
+        return build_cancelled_result(&hook_ctx.step.name, cancel_state, step_start, after_errors);
+    }
+    result.with_after_hook_errors(after_errors)
+}
+
+fn finish_or_err(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    after_always: bool,
+    step_start: Instant,
+    err: BivvyError,
+) -> Result<StepResult> {
+    if after_always {
+        let after_errors = run_after_hooks_always(
+            hook_ctx,
+            cancel_state,
+            StepHookOutcome::Failed,
+            None,
+            step_start,
+        );
+        if cancel_state.is_cancelled() {
+            return Ok(build_cancelled_result(
+                &hook_ctx.step.name,
+                cancel_state,
+                step_start,
+                after_errors,
+            ));
+        }
+        Ok(StepResult::failure(
+            &hook_ctx.step.name,
+            step_start.elapsed(),
+            err.to_string(),
+            None,
+        )
+        .with_after_hook_errors(after_errors))
+    } else {
+        Err(err)
+    }
+}
+
+fn run_before_hooks(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    after_always: bool,
+    step_start: Instant,
+) -> Result<Option<StepResult>> {
+    let masker = build_hook_masker(hook_ctx.env, &hook_ctx.options.secret_patterns);
+    for hook in &hook_ctx.step.hooks.before {
+        if cancel_state.is_cancelled() {
+            return Ok(Some(finish_cancelled(
+                hook_ctx,
+                cancel_state,
+                after_always,
+                step_start,
+            )));
+        }
+        let Some(hook_timeout) = remaining_step_timeout(hook_ctx.effective_timeout, step_start)
+        else {
+            let reason =
+                TerminationReason::Timeout(hook_ctx.effective_timeout.unwrap_or(Duration::ZERO));
+            let timeout_result = StepResult::failure(
+                &hook_ctx.step.name,
+                step_start.elapsed(),
+                format!("Command {}", reason.description()),
+                None,
+            )
+            .with_termination_reason(reason);
+            return Ok(Some(finish_failure(
+                hook_ctx,
+                cancel_state,
+                after_always,
+                step_start,
+                timeout_result,
+            )));
+        };
+        let hook_cmd = match resolve_string(hook, hook_ctx.context) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                return finish_or_err(hook_ctx, cancel_state, after_always, step_start, err)
+                    .map(Some);
+            }
+        };
+        let hook_result = execute_hook(
+            &hook_cmd,
+            HookCommandParams {
+                cwd: hook_ctx.project_root,
+                env: hook_ctx.env,
+                isolate_process_group: cancel_state.isolate_children,
+                on_spawn: cancel_state.spawn_hook.clone(),
+                timeout: hook_timeout,
+                no_output_timeout: hook_ctx.effective_no_output_timeout,
+                sensitive: hook_ctx.step.behavior.sensitive,
+                masker: &masker,
+            },
+        );
+        cancel_state.clear_active_child();
+        if cancel_state.is_cancelled() {
+            return Ok(Some(finish_cancelled(
+                hook_ctx,
+                cancel_state,
+                after_always,
+                step_start,
+            )));
+        }
+        if let Err(err) = cancel_state.take_spawn_error(&hook_ctx.step.name) {
+            return finish_or_err(hook_ctx, cancel_state, after_always, step_start, err).map(Some);
+        }
+        match hook_result {
+            Ok(termination) => {
+                if let Some(terminated) = hook_termination_result(
+                    termination,
+                    &hook_ctx.step.name,
+                    &hook_cmd,
+                    step_start,
+                    hook_ctx.effective_timeout,
+                    hook_ctx.step.behavior.sensitive,
+                    &masker,
+                ) {
+                    return Ok(Some(finish_failure(
+                        hook_ctx,
+                        cancel_state,
+                        after_always,
+                        step_start,
+                        terminated,
+                    )));
+                }
+            }
+            Err(err) => {
+                return finish_or_err(hook_ctx, cancel_state, after_always, step_start, err)
+                    .map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn run_after_hooks_default(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    step_start: Instant,
+    exit_code: Option<i32>,
+) -> Result<Option<StepResult>> {
+    if hook_ctx.step.hooks.after.is_empty() {
+        if cancel_state.is_cancelled() {
+            return Ok(Some(finish_cancelled(
+                hook_ctx,
+                cancel_state,
+                false,
+                step_start,
+            )));
+        }
+        return Ok(None);
+    }
+
+    let after_env = build_after_hook_env(
+        hook_ctx.env,
+        &hook_ctx.step.name,
+        StepHookOutcome::Passed,
+        exit_code,
+    );
+    let mut after_context = hook_ctx.context.clone();
+    after_context.env = after_env.clone();
+    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+
+    for hook in &hook_ctx.step.hooks.after {
+        if cancel_state.is_cancelled() {
+            return Ok(Some(finish_cancelled(
+                hook_ctx,
+                cancel_state,
+                false,
+                step_start,
+            )));
+        }
+        let Some(hook_timeout) = remaining_step_timeout(hook_ctx.effective_timeout, step_start)
+        else {
+            let reason =
+                TerminationReason::Timeout(hook_ctx.effective_timeout.unwrap_or(Duration::ZERO));
+            return Ok(Some(
+                StepResult::failure(
+                    &hook_ctx.step.name,
+                    step_start.elapsed(),
+                    format!("Command {}", reason.description()),
+                    None,
+                )
+                .with_termination_reason(reason),
+            ));
+        };
+        let hook_cmd = resolve_string(hook, &after_context)?;
+        let hook_result = execute_hook(
+            &hook_cmd,
+            HookCommandParams {
+                cwd: hook_ctx.project_root,
+                env: &after_env,
+                isolate_process_group: cancel_state.isolate_children,
+                on_spawn: cancel_state.spawn_hook.clone(),
+                timeout: hook_timeout,
+                no_output_timeout: hook_ctx.effective_no_output_timeout,
+                sensitive: hook_ctx.step.behavior.sensitive,
+                masker: &masker,
+            },
+        );
+        cancel_state.clear_active_child();
+        if cancel_state.is_cancelled() {
+            return Ok(Some(finish_cancelled(
+                hook_ctx,
+                cancel_state,
+                false,
+                step_start,
+            )));
+        }
+        cancel_state.take_spawn_error(&hook_ctx.step.name)?;
+        if let Some(terminated) = hook_termination_result(
+            hook_result?,
+            &hook_ctx.step.name,
+            &hook_cmd,
+            step_start,
+            hook_ctx.effective_timeout,
+            hook_ctx.step.behavior.sensitive,
+            &masker,
+        ) {
+            return Ok(Some(terminated));
+        }
+    }
+
+    if cancel_state.is_cancelled() {
+        return Ok(Some(finish_cancelled(
+            hook_ctx,
+            cancel_state,
+            false,
+            step_start,
+        )));
+    }
+    Ok(None)
+}
+
+fn run_after_hooks_always(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &StepCancellationState,
+    outcome: StepHookOutcome,
+    exit_code: Option<i32>,
+    step_start: Instant,
+) -> Vec<String> {
+    if hook_ctx.step.hooks.after.is_empty() {
+        return Vec::new();
+    }
+
+    let after_env = build_after_hook_env(hook_ctx.env, &hook_ctx.step.name, outcome, exit_code);
+    let mut after_context = hook_ctx.context.clone();
+    after_context.env = after_env.clone();
+    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+    let mut errors = Vec::new();
+    let enforce_step_timeout = outcome == StepHookOutcome::Passed;
+
+    for hook in &hook_ctx.step.hooks.after {
+        if cancel_state.is_cancelled() {
+            break;
+        }
+        let hook_timeout = if enforce_step_timeout {
+            match remaining_step_timeout(hook_ctx.effective_timeout, step_start) {
+                Some(remaining) => remaining,
+                None => {
+                    let reason = TerminationReason::Timeout(
+                        hook_ctx.effective_timeout.unwrap_or(Duration::ZERO),
+                    );
+                    errors.push(format!("After hook {}", reason.description()));
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        let hook_cmd = match resolve_string(hook, &after_context) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                let message = if hook_ctx.step.behavior.sensitive {
+                    "After hook failed ([SENSITIVE])".to_string()
+                } else {
+                    masker.mask(&err.to_string())
+                };
+                errors.push(message);
+                continue;
+            }
+        };
+
+        let hook_result = execute_hook(
+            &hook_cmd,
+            HookCommandParams {
+                cwd: hook_ctx.project_root,
+                env: &after_env,
+                isolate_process_group: cancel_state.isolate_children,
+                on_spawn: cancel_state.spawn_hook.clone(),
+                timeout: hook_timeout,
+                no_output_timeout: hook_ctx.effective_no_output_timeout,
+                sensitive: hook_ctx.step.behavior.sensitive,
+                masker: &masker,
+            },
+        );
+        cancel_state.clear_active_child();
+        if cancel_state.is_cancelled() {
+            break;
+        }
+        match hook_result {
+            Ok(Some((raw_reason, _))) => {
+                let reason = normalize_termination_reason(raw_reason, hook_ctx.effective_timeout);
+                errors.push(format_hook_termination_message(
+                    &hook_cmd,
+                    reason,
+                    hook_ctx.step.behavior.sensitive,
+                    &masker,
+                ));
+                if enforce_step_timeout && matches!(reason, TerminationReason::Timeout(_)) {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                errors.push(extract_hook_error_message(
+                    err,
+                    hook_ctx.step.behavior.sensitive,
+                    &masker,
+                ));
+            }
+        }
+    }
+
+    errors
+}
+
+fn run_after_hooks_post_cancel(
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &StepCancellationState,
+) -> Vec<String> {
+    if hook_ctx.step.hooks.after.is_empty() {
+        return Vec::new();
+    }
+
+    let after_env = build_after_hook_env(
+        hook_ctx.env,
+        &hook_ctx.step.name,
+        StepHookOutcome::Cancelled,
+        None,
+    );
+    let mut after_context = hook_ctx.context.clone();
+    after_context.env = after_env.clone();
+    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+    let spawn_hook = cancel_state.make_teardown_spawn_hook();
+    let mut errors = Vec::new();
+
+    for hook in &hook_ctx.step.hooks.after {
+        if cancel_state.is_teardown_cancelled() {
+            break;
+        }
+        let hook_cmd = match resolve_string(hook, &after_context) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                let message = if hook_ctx.step.behavior.sensitive {
+                    "After hook failed ([SENSITIVE])".to_string()
+                } else {
+                    masker.mask(&err.to_string())
+                };
+                errors.push(message);
+                continue;
+            }
+        };
+
+        let hook_result = execute_hook(
+            &hook_cmd,
+            HookCommandParams {
+                cwd: hook_ctx.project_root,
+                env: &after_env,
+                isolate_process_group: true,
+                on_spawn: Some(spawn_hook.clone()),
+                timeout: None,
+                no_output_timeout: hook_ctx.effective_no_output_timeout,
+                sensitive: hook_ctx.step.behavior.sensitive,
+                masker: &masker,
+            },
+        );
+        cancel_state.clear_teardown_child();
+        if cancel_state.is_teardown_cancelled() {
+            break;
+        }
+        match hook_result {
+            Ok(Some((raw_reason, _))) => {
+                let reason = normalize_termination_reason(raw_reason, hook_ctx.effective_timeout);
+                errors.push(format_hook_termination_message(
+                    &hook_cmd,
+                    reason,
+                    hook_ctx.step.behavior.sensitive,
+                    &masker,
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                errors.push(extract_hook_error_message(
+                    err,
+                    hook_ctx.step.behavior.sensitive,
+                    &masker,
+                ));
+            }
+        }
+    }
+
+    errors
+}
+
+fn extract_hook_error_message(err: BivvyError, sensitive: bool, masker: &OutputMasker) -> String {
+    if sensitive {
+        return "Hook failed ([SENSITIVE])".to_string();
+    }
+    match err {
+        BivvyError::StepExecutionError { message, .. } => masker.mask(&message),
+        other => masker.mask(&other.to_string()),
+    }
+}
+
+fn build_after_hook_env(
+    base_env: &HashMap<String, String>,
+    step_name: &str,
+    outcome: StepHookOutcome,
+    exit_code: Option<i32>,
+) -> HashMap<String, String> {
+    let mut env = base_env.clone();
+    env.insert(STEP_OUTCOME_ENV.to_string(), outcome.as_str().to_string());
+    env.insert(STEP_NAME_ENV.to_string(), step_name.to_string());
+    match exit_code {
+        Some(code) => {
+            env.insert(STEP_EXIT_CODE_ENV.to_string(), code.to_string());
+        }
+        None => {
+            env.remove(STEP_EXIT_CODE_ENV);
+        }
+    }
+    env
+}
+
+fn build_hook_masker(env: &HashMap<String, String>, custom_patterns: &[String]) -> OutputMasker {
+    let matcher = SecretMatcher::with_builtins_and_custom(custom_patterns);
+    let mut masker = OutputMasker::new();
+    for (key, value) in env {
+        if key != "PWD" && key != "OLDPWD" && matcher.is_secret(key) {
+            masker.add_secret(value);
+        }
+    }
+    masker
+}
+
+fn make_interrupt_spawn_hook() -> SpawnHook {
+    SpawnHook::new(move |child_pid: u32| {
+        let pgid = cfg!(unix).then_some(child_pid);
+        set_active_child_pgid(pgid);
+        !is_signal_cancelled()
+    })
+}
+
+fn make_teardown_lock_spawn_hook(guard: &Arc<Mutex<RunLockGuard>>) -> SpawnHook {
+    let guard = Arc::clone(guard);
+    SpawnHook::new(move |child_pid: u32| {
+        let pgid = cfg!(unix).then_some(child_pid);
+        match guard.lock() {
+            Ok(mut locked) => {
+                if let Err(err) = locked.register_teardown_child(child_pid, pgid) {
+                    tracing::warn!(
+                        "Failed to record teardown child pid {child_pid} in run lock {}: {err}",
+                        locked.path().display()
+                    );
+                    set_active_child_pgid(pgid);
+                }
+                !locked.is_teardown_cancelled()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Run lock guard mutex poisoned while tracking teardown child {child_pid}: {err}"
+                );
+                set_active_child_pgid(pgid);
+                !is_signal_cancelled()
+            }
+        }
+    })
 }
 
 fn make_spawn_hook(
@@ -705,37 +1482,6 @@ fn clear_guard_child(guard: &Option<Arc<Mutex<RunLockGuard>>>) {
     }
 }
 
-fn check_cancelled(
-    guard: &Option<Arc<Mutex<RunLockGuard>>>,
-    step_name: &str,
-    step_start: Instant,
-) -> Option<StepResult> {
-    let g = guard.as_ref()?;
-    let mut locked = match g.lock() {
-        Ok(locked) => locked,
-        Err(err) => {
-            tracing::warn!(
-                "Run lock guard mutex poisoned while checking cancellation for step '{step_name}': {err}"
-            );
-            return None;
-        }
-    };
-    if locked.is_cancelled() {
-        let signal_guard = locked.take_signal_guard();
-        Some(
-            StepResult::cancelled(
-                step_name,
-                step_start.elapsed(),
-                Some("Cancelled".to_string()),
-                Some(locked.lock_id().to_string()),
-            )
-            .with_cancel_signal_guard(signal_guard),
-        )
-    } else {
-        None
-    }
-}
-
 fn remaining_step_timeout(
     effective_timeout: Option<Duration>,
     step_start: Instant,
@@ -753,49 +1499,77 @@ fn remaining_step_timeout(
     }
 }
 
+fn normalize_termination_reason(
+    raw_reason: TerminationReason,
+    effective_timeout: Option<Duration>,
+) -> TerminationReason {
+    match (raw_reason, effective_timeout) {
+        (TerminationReason::Timeout(_), Some(configured)) => TerminationReason::Timeout(configured),
+        _ => raw_reason,
+    }
+}
+
+fn format_hook_termination_message(
+    hook_cmd: &str,
+    reason: TerminationReason,
+    sensitive: bool,
+    masker: &OutputMasker,
+) -> String {
+    if sensitive {
+        format!("Hook ([SENSITIVE]) {}", reason.description())
+    } else {
+        masker.mask(&format!("Hook '{}' {}", hook_cmd, reason.description()))
+    }
+}
+
 fn hook_termination_result(
     termination: Option<(TerminationReason, String)>,
     step_name: &str,
     hook_cmd: &str,
     step_start: Instant,
     effective_timeout: Option<Duration>,
+    sensitive: bool,
+    masker: &OutputMasker,
 ) -> Option<StepResult> {
     let (raw_reason, stderr) = termination?;
-    let reason = match (raw_reason, effective_timeout) {
-        (TerminationReason::Timeout(_), Some(configured)) => TerminationReason::Timeout(configured),
-        _ => raw_reason,
+    let reason = normalize_termination_reason(raw_reason, effective_timeout);
+    let message = format_hook_termination_message(hook_cmd, reason, sensitive, masker);
+    let output = if sensitive || stderr.is_empty() {
+        None
+    } else {
+        Some(masker.mask(&stderr))
     };
-    let output = (!stderr.is_empty()).then_some(stderr);
     Some(
-        StepResult::failure(
-            step_name,
-            step_start.elapsed(),
-            format!("Hook '{}' {}", hook_cmd, reason.description()),
-            output,
-        )
-        .with_termination_reason(reason),
+        StepResult::failure(step_name, step_start.elapsed(), message, output)
+            .with_termination_reason(reason),
     )
 }
 
-fn execute_hook(
-    command: &str,
-    cwd: &Path,
-    env: &HashMap<String, String>,
+struct HookCommandParams<'a> {
+    cwd: &'a Path,
+    env: &'a HashMap<String, String>,
     isolate_process_group: bool,
     on_spawn: Option<SpawnHook>,
     timeout: Option<Duration>,
     no_output_timeout: Option<Duration>,
+    sensitive: bool,
+    masker: &'a OutputMasker,
+}
+
+fn execute_hook(
+    command: &str,
+    params: HookCommandParams<'_>,
 ) -> Result<Option<(TerminationReason, String)>> {
     let options = CommandOptions {
-        cwd: Some(cwd.to_path_buf()),
-        env: env.clone(),
+        cwd: Some(params.cwd.to_path_buf()),
+        env: params.env.clone(),
         capture_stdout: true,
         capture_stderr: true,
         stdin_null: true,
-        timeout,
-        no_output_timeout,
-        isolate_process_group,
-        on_spawn,
+        timeout: params.timeout,
+        no_output_timeout: params.no_output_timeout,
+        isolate_process_group: params.isolate_process_group,
+        on_spawn: params.on_spawn,
     };
 
     let result = execute(command, &options)?;
@@ -805,9 +1579,23 @@ fn execute_hook(
     }
 
     if !result.success {
+        let message = if params.sensitive {
+            "Hook failed ([SENSITIVE])".to_string()
+        } else {
+            let trimmed_stderr = result.stderr.trim();
+            let raw = if trimmed_stderr.is_empty() {
+                format!(
+                    "Hook '{}' failed with exit code {:?}",
+                    command, result.exit_code
+                )
+            } else {
+                format!("Hook '{}' failed: {}", command, result.stderr)
+            };
+            params.masker.mask(&raw)
+        };
         return Err(BivvyError::StepExecutionError {
             step: "hook".to_string(),
-            message: format!("Hook '{}' failed: {}", command, result.stderr),
+            message,
         });
     }
 
@@ -870,11 +1658,6 @@ mod tests {
         assert!(!result.skipped);
         assert!(result.output.unwrap().contains("hello"));
     }
-
-    // Note: Tests for check-based skipping and force behavior
-    // have been removed from the executor because check evaluation is now
-    // handled by the orchestrator (Phase 5 of the system redesign).
-    // See orchestrate.rs and workflow.rs tests for check evaluation coverage.
 
     #[test]
     fn execute_step_dry_run() {
@@ -1336,7 +2119,6 @@ mod tests {
         let check_result = crate::checks::CheckResult::passed("done");
         assert!(StepResult::check_passed("a", check_result.clone()).was_check_passed());
 
-        // Actually-ran results are not "check passed"
         assert!(
             !StepResult::success("a", Duration::from_secs(1), Some(0), None).was_check_passed()
         );
@@ -1344,7 +2126,6 @@ mod tests {
             !StepResult::failure("a", Duration::from_secs(1), "boom".into(), None)
                 .was_check_passed()
         );
-        // User-skipped results are not "check passed"
         assert!(!StepResult::skipped("a", check_result).was_check_passed());
     }
 
@@ -1352,7 +2133,6 @@ mod tests {
     fn actually_executed_only_for_real_runs() {
         let check_result = crate::checks::CheckResult::passed("done");
 
-        // Real executions count
         assert!(
             StepResult::success("a", Duration::from_secs(1), Some(0), None).actually_executed()
         );
@@ -1361,7 +2141,6 @@ mod tests {
                 .actually_executed()
         );
 
-        // Non-runs do not
         assert!(!StepResult::check_passed("a", check_result.clone()).actually_executed());
         assert!(!StepResult::skipped("a", check_result).actually_executed());
     }
@@ -1405,10 +2184,6 @@ mod tests {
         let skipped = StepResult::skipped("test", check_result);
         assert!(skipped.recovery_detail.is_none());
     }
-
-    // Note: Precondition tests have been removed from the executor because
-    // precondition evaluation is now handled by the orchestrator (Phase 5).
-    // See orchestrate.rs and workflow.rs tests for precondition coverage.
 
     #[test]
     fn format_duration_formats_correctly() {
@@ -1756,5 +2531,565 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("timed out after 250ms"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_runs_after_hooks_on_command_timeout_preserving_termination_reason() {
+        let temp = TempDir::new().unwrap();
+        let out_file = temp.path().join("timeout-after.txt");
+
+        let mut step = make_step("sleep 30");
+        step.execution.timeout = Some(Duration::from_millis(200));
+        step.hooks.after = vec![format!(
+            "printf '%s|%s|%s' \"$BIVVY_STEP_OUTCOME\" \"$BIVVY_STEP_NAME\" \"$BIVVY_STEP_EXIT_CODE\" > {}",
+            out_file.display()
+        )];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status(), StepStatus::Failed);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(200)))
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Command timed out after 200ms")
+        );
+        assert!(result.after_hook_errors.is_empty());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "failed|test|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_stops_hanging_after_hook_on_pass_with_timeout_and_no_output_timeout() {
+        let temp = TempDir::new().unwrap();
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let mut timeout_step = make_step("true");
+        timeout_step.execution.timeout = Some(Duration::from_millis(250));
+        timeout_step.hooks.after = vec!["sleep 30".to_string()];
+        timeout_step.hooks.after_always = Some(true);
+
+        let timeout_result = execute_step(
+            &timeout_step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(timeout_result.success);
+        assert_eq!(timeout_result.status(), StepStatus::Completed);
+        assert_eq!(timeout_result.after_hook_errors.len(), 1);
+        assert!(
+            timeout_result.after_hook_errors[0].contains("timed out after 250ms"),
+            "expected timeout message in after_hook_errors: {:?}",
+            timeout_result.after_hook_errors
+        );
+
+        let second_marker = temp.path().join("second-after-ran.txt");
+        let mut watchdog_step = make_step("true");
+        watchdog_step.execution.no_output_timeout = Some(Duration::from_millis(250));
+        watchdog_step.hooks.after = vec![
+            "echo started; sleep 30".to_string(),
+            format!("touch {}", second_marker.display()),
+        ];
+        watchdog_step.hooks.after_always = Some(true);
+
+        let watchdog_result = execute_step(
+            &watchdog_step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(watchdog_result.success);
+        assert_eq!(watchdog_result.status(), StepStatus::Completed);
+        assert_eq!(watchdog_result.after_hook_errors.len(), 1);
+        assert!(
+            watchdog_result.after_hook_errors[0].contains("stopped after 250ms with no output"),
+            "expected no-output message in after_hook_errors: {:?}",
+            watchdog_result.after_hook_errors
+        );
+        assert!(second_marker.exists());
+
+        let mut failed_watchdog_step = make_step("exit 4");
+        failed_watchdog_step.execution.no_output_timeout = Some(Duration::from_millis(250));
+        failed_watchdog_step.hooks.after = vec!["sleep 30".to_string()];
+        failed_watchdog_step.hooks.after_always = Some(true);
+
+        let failed_result = execute_step(
+            &failed_watchdog_step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(!failed_result.success);
+        assert_eq!(failed_result.exit_code, Some(4));
+        assert_eq!(failed_result.after_hook_errors.len(), 1);
+        assert!(
+            failed_result.after_hook_errors[0].contains("stopped after 250ms with no output"),
+            "expected no-output message on failed step teardown: {:?}",
+            failed_result.after_hook_errors
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_runs_after_hooks_on_pass_with_outcome_env() {
+        let temp = TempDir::new().unwrap();
+        let out_file = temp.path().join("outcome.txt");
+
+        let mut step = make_step("true");
+        step.hooks.after = vec![format!(
+            "printf '%s|%s|%s' \"$BIVVY_STEP_OUTCOME\" \"$BIVVY_STEP_NAME\" \"$BIVVY_STEP_EXIT_CODE\" > {}",
+            out_file.display()
+        )];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(result.after_hook_errors.is_empty());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "passed|test|0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_runs_after_hooks_on_command_failure_with_outcome_env() {
+        let temp = TempDir::new().unwrap();
+        let out_file = temp.path().join("outcome.txt");
+
+        let mut step = make_step("echo 'step boom' >&2; exit 7");
+        step.hooks.after = vec![format!(
+            "printf '%s|%s|%s' \"$BIVVY_STEP_OUTCOME\" \"$BIVVY_STEP_NAME\" \"$BIVVY_STEP_EXIT_CODE\" > {}",
+            out_file.display()
+        )];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(result.exit_code, Some(7));
+        assert!(result.output.as_deref().unwrap_or("").contains("step boom"));
+        assert!(result.after_hook_errors.is_empty());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "failed|test|7");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_runs_after_hooks_on_before_hook_failure() {
+        let temp = TempDir::new().unwrap();
+        let main_marker = temp.path().join("main-ran.txt");
+        let after_file = temp.path().join("after-ran.txt");
+
+        let mut step = make_step(&format!("touch {}", main_marker.display()));
+        step.hooks.before = vec!["echo 'before boom' >&2; exit 3".to_string()];
+        step.hooks.after = vec![format!(
+            "printf '%s|%s|%s' \"$BIVVY_STEP_OUTCOME\" \"$BIVVY_STEP_NAME\" \"$BIVVY_STEP_EXIT_CODE\" > {}",
+            after_file.display()
+        )];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(!result.success);
+        assert!(!main_marker.exists());
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("before boom"));
+        assert!(result.after_hook_errors.is_empty());
+        assert_eq!(fs::read_to_string(&after_file).unwrap(), "failed|test|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_hooks_skipped_on_before_hook_failure_by_default() {
+        let temp = TempDir::new().unwrap();
+        let after_marker = temp.path().join("after-ran.txt");
+
+        let mut step = make_step("true");
+        step.hooks.before = vec!["exit 1".to_string()];
+        step.hooks.after = vec![format!("touch {}", after_marker.display())];
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        );
+
+        assert!(result.is_err());
+        assert!(!after_marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_reports_after_hook_failure_without_changing_failed_step_or_hiding_error() {
+        let temp = TempDir::new().unwrap();
+        let second_marker = temp.path().join("second-after.txt");
+
+        let mut step = make_step("echo 'primary step error' >&2; exit 5");
+        step.hooks.after = vec![
+            "echo 'teardown broke' >&2; exit 2".to_string(),
+            format!("touch {}", second_marker.display()),
+        ];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(result.status(), StepStatus::Failed);
+        assert_eq!(result.exit_code, Some(5));
+        assert!(result
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("primary step error"));
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("exit code Some(5)"));
+        assert_eq!(result.after_hook_errors.len(), 1);
+        assert!(result.after_hook_errors[0].contains("teardown broke"));
+        assert!(second_marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_reports_after_hook_failure_without_changing_passed_step() {
+        let temp = TempDir::new().unwrap();
+        let second_marker = temp.path().join("second-after.txt");
+
+        let mut step = make_step("echo ok");
+        step.hooks.after = vec![
+            "echo 'cleanup warning' >&2; exit 1".to_string(),
+            format!("touch {}", second_marker.display()),
+        ];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            capture_output: true,
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.status(), StepStatus::Completed);
+        assert!(result.error.is_none());
+        assert_eq!(result.after_hook_errors.len(), 1);
+        assert!(result.after_hook_errors[0].contains("cleanup warning"));
+        assert!(second_marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_overrides_stale_outer_outcome_env_vars_and_supports_interpolation() {
+        let temp = TempDir::new().unwrap();
+        let out_file = temp.path().join("outcome.txt");
+
+        let mut step = make_step("exit 1");
+        step.hooks.after = vec![format!(
+            "printf '%s|%s' \"$BIVVY_STEP_OUTCOME\" \"${{BIVVY_STEP_OUTCOME}}\" > {}",
+            out_file.display()
+        )];
+        step.hooks.after_always = Some(true);
+
+        let mut process_env = HashMap::new();
+        process_env.insert(STEP_OUTCOME_ENV.to_string(), "passed".to_string());
+        process_env.insert(STEP_EXIT_CODE_ENV.to_string(), "0".to_string());
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &process_env,
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "failed|failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_masks_secret_values_and_redacts_sensitive_hook_errors() {
+        let temp = TempDir::new().unwrap();
+
+        let mut step = make_step("true");
+        step.env_vars
+            .env
+            .insert("API_TOKEN".to_string(), "fake-secret-token-123".to_string());
+        step.hooks.after = vec!["echo \"leaked $API_TOKEN\" >&2; exit 1".to_string()];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.after_hook_errors.len(), 1);
+        assert!(!result.after_hook_errors[0].contains("fake-secret-token-123"));
+        assert!(result.after_hook_errors[0].contains("[REDACTED]"));
+
+        let mut sensitive_step = make_step("true");
+        sensitive_step.behavior.sensitive = true;
+        sensitive_step.hooks.after = vec!["echo 'raw secret detail' >&2; exit 1".to_string()];
+        sensitive_step.hooks.after_always = Some(true);
+
+        let sensitive_result = execute_step(
+            &sensitive_step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(sensitive_result.success);
+        assert_eq!(sensitive_result.after_hook_errors.len(), 1);
+        assert!(!sensitive_result.after_hook_errors[0].contains("raw secret detail"));
+        assert!(sensitive_result.after_hook_errors[0].contains("[SENSITIVE]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_after_hooks_receive_passed_outcome_env() {
+        let temp = TempDir::new().unwrap();
+        let out_file = temp.path().join("outcome.txt");
+
+        let mut step = make_step("true");
+        step.hooks.after = vec![format!(
+            "printf '%s|%s|%s' \"$BIVVY_STEP_OUTCOME\" \"$BIVVY_STEP_NAME\" \"$BIVVY_STEP_EXIT_CODE\" > {}",
+            out_file.display()
+        )];
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "passed|test|0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_failure_with_empty_stderr_reports_exit_code_and_masks_command_secrets() {
+        let temp = TempDir::new().unwrap();
+
+        let mut step = make_step("true");
+        step.env_vars.env.insert(
+            "API_TOKEN".to_string(),
+            "fake-empty-stderr-secret".to_string(),
+        );
+        step.hooks.after = vec![
+            "exit 3".to_string(),
+            "test \"${API_TOKEN}\" = wrong || exit 4".to_string(),
+        ];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.after_hook_errors.len(), 2);
+        assert_eq!(
+            result.after_hook_errors[0],
+            "Hook 'exit 3' failed with exit code Some(3)"
+        );
+        assert!(
+            result.after_hook_errors[1].contains("failed with exit code Some(4)"),
+            "expected exit code 4 in error: {}",
+            result.after_hook_errors[1]
+        );
+        assert!(
+            !result.after_hook_errors[1].contains("fake-empty-stderr-secret"),
+            "secret value must be masked in error: {}",
+            result.after_hook_errors[1]
+        );
+        assert!(
+            result.after_hook_errors[1].contains("[REDACTED]"),
+            "expected [REDACTED] placeholder in error: {}",
+            result.after_hook_errors[1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_always_masks_custom_secret_env_patterns() {
+        let temp = TempDir::new().unwrap();
+
+        let mut step = make_step("true");
+        step.env_vars.env.insert(
+            "MY_CUSTOM_CRED".to_string(),
+            "fake-custom-cred-987".to_string(),
+        );
+        step.hooks.after = vec!["echo \"leaked $MY_CUSTOM_CRED\" >&2; exit 1".to_string()];
+        step.hooks.after_always = Some(true);
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            secret_patterns: vec!["MY_CUSTOM_CRED".to_string()],
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.after_hook_errors.len(), 1);
+        assert!(
+            !result.after_hook_errors[0].contains("fake-custom-cred-987"),
+            "custom secret value must be masked: {}",
+            result.after_hook_errors[0]
+        );
+        assert!(
+            result.after_hook_errors[0].contains("[REDACTED]"),
+            "expected [REDACTED] in error: {}",
+            result.after_hook_errors[0]
+        );
     }
 }

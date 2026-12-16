@@ -191,6 +191,7 @@ mod tests {
             child_pgid: None,
             log_path: None,
             lock_id: "fallback01".to_string(),
+            tearing_down: false,
         }
     }
 

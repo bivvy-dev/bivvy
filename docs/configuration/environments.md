@@ -165,6 +165,7 @@ Overridable fields:
 | `auto_run` | Auto-run override (`true`/`false`) |
 | `before` | Pre-step hooks |
 | `after` | Post-step hooks |
+| `after_always` | Run `after` hooks even on failure or cancellation |
 | `depends_on` | Step dependencies |
 | `tools` | System requirements (alias `requires`) |
 | `retry` | Retry attempts |

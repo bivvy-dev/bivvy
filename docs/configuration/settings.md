@@ -190,6 +190,7 @@ settings:
     rerun_window: "4h"      # How long a successful run counts as satisfied (default: "4h")
     timeout: "30m"          # Default wall-clock step timeout (optional)
     no_output_timeout: "5m" # Default no-output watchdog limit (optional)
+    after_always: false     # Run after hooks on failure, before-hook failure, and cancellation (default: false)
 ```
 
 Steps can override `timeout` and `no_output_timeout` individually, or set them to `0` or `"none"` to opt out of the project default.

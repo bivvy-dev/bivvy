@@ -49,7 +49,10 @@ pub mod executor;
 pub mod resolved;
 pub mod sensitive;
 
-pub use executor::{build_step_env, execute_step, ExecutionOptions, StepResult, StepStatus};
+pub use executor::{
+    build_step_env, execute_step, ExecutionOptions, StepHookOutcome, StepResult, StepStatus,
+    STEP_EXIT_CODE_ENV, STEP_NAME_ENV, STEP_OUTCOME_ENV,
+};
 pub use resolved::{
     ResolvedBehavior, ResolvedEnvironmentVars, ResolvedExecution, ResolvedHooks, ResolvedOutput,
     ResolvedScoping, ResolvedStep,

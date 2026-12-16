@@ -139,6 +139,28 @@ pub fn effective_prompt_on_rerun(
         .unwrap_or(step.behavior.prompt_on_rerun)
 }
 
+/// Resolve the effective `after_always` value for a step.
+///
+/// Precedence from highest to lowest:
+/// 1. Workflow per-step override (`workflows.<name>.overrides.<step>.after_always`)
+/// 2. Step-level setting (`steps.<name>.after_always`, including active environment override)
+/// 3. Workflow default (`workflows.<name>.settings.after_always`, outermost explicit value)
+/// 4. Global default (`settings.defaults.after_always`, default `false`)
+pub fn effective_after_always(
+    step: &ResolvedStep,
+    step_name: &str,
+    step_overrides: &std::collections::HashMap<String, StepOverride>,
+    workflow_default: Option<bool>,
+    global_default: bool,
+) -> bool {
+    step_overrides
+        .get(step_name)
+        .and_then(|o| o.after_always)
+        .or(step.hooks.after_always)
+        .or(workflow_default)
+        .unwrap_or(global_default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +405,65 @@ mod tests {
             },
         };
         assert!(matches!(block, StepDecision::Block { .. }));
+    }
+
+    #[test]
+    fn effective_after_always_respects_precedence_chain() {
+        let mut step = make_step("build", vec![]);
+        let mut overrides = HashMap::new();
+
+        assert!(!effective_after_always(
+            &step, "build", &overrides, None, false
+        ));
+        assert!(effective_after_always(
+            &step, "build", &overrides, None, true
+        ));
+        assert!(effective_after_always(
+            &step,
+            "build",
+            &overrides,
+            Some(true),
+            false
+        ));
+        assert!(!effective_after_always(
+            &step,
+            "build",
+            &overrides,
+            Some(false),
+            true
+        ));
+
+        step.hooks.after_always = Some(false);
+        assert!(!effective_after_always(
+            &step,
+            "build",
+            &overrides,
+            Some(true),
+            true
+        ));
+
+        step.hooks.after_always = Some(true);
+        assert!(effective_after_always(
+            &step,
+            "build",
+            &overrides,
+            Some(false),
+            false
+        ));
+
+        overrides.insert(
+            "build".to_string(),
+            StepOverride {
+                after_always: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!effective_after_always(
+            &step,
+            "build",
+            &overrides,
+            Some(true),
+            true
+        ));
     }
 }

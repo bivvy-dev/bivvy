@@ -24,6 +24,8 @@ pub struct ResolvedWorkflowStep {
     pub step_override: Option<StepOverride>,
     /// Effective `non_interactive` setting resolved along `workflow_chain`.
     pub non_interactive: bool,
+    /// Effective workflow default `after_always` setting resolved along `workflow_chain`.
+    pub after_always_default: Option<bool>,
     /// Whether any workflow in `workflow_chain` forces this step.
     pub forced: bool,
 }
@@ -57,6 +59,15 @@ impl ResolvedWorkflow {
             .iter()
             .find(|s| s.name == step_name)
             .is_some_and(|s| s.non_interactive)
+    }
+
+    /// Workflow-level default `after_always` setting for the named step, if set
+    /// by any workflow in its inclusion chain (outermost explicit value wins).
+    pub fn step_after_always_default(&self, step_name: &str) -> Option<bool> {
+        self.steps
+            .iter()
+            .find(|s| s.name == step_name)
+            .and_then(|s| s.after_always_default)
     }
 
     /// Workflow inclusion chain (outermost to innermost) for the named step.
@@ -229,9 +240,9 @@ fn resolve_step_for_chain(
 ) -> ResolvedWorkflowStep {
     let mut merged_override = StepOverride::default();
     let mut non_interactive: Option<bool> = None;
+    let mut after_always_default: Option<bool> = None;
     let mut forced = false;
 
-    // Layer overrides from innermost to outermost so outer workflows win.
     for wf_name in chain.iter().rev() {
         if let Some(wf) = config.workflows.get(wf_name) {
             let level_override = workflow_step_override(wf, step_name);
@@ -242,16 +253,21 @@ fn resolve_step_for_chain(
         }
     }
 
-    // Resolve non_interactive from outermost to innermost (first explicit setting wins).
     for wf_name in chain {
-        if let Some(val) = config
+        if let Some(settings) = config
             .workflows
             .get(wf_name)
             .and_then(|wf| wf.settings.as_ref())
-            .and_then(|s| s.non_interactive)
         {
-            non_interactive = Some(val);
-            break;
+            if non_interactive.is_none() {
+                non_interactive = settings.non_interactive;
+            }
+            if after_always_default.is_none() {
+                after_always_default = settings.after_always;
+            }
+            if non_interactive.is_some() && after_always_default.is_some() {
+                break;
+            }
         }
     }
 
@@ -266,6 +282,7 @@ fn resolve_step_for_chain(
         workflow_chain: chain.to_vec(),
         step_override,
         non_interactive: non_interactive.unwrap_or(false),
+        after_always_default,
         forced,
     }
 }
@@ -288,6 +305,7 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         run_lock: overlay.run_lock.or(base.run_lock),
         timeout: overlay.timeout.or(base.timeout),
         no_output_timeout: overlay.no_output_timeout.or(base.no_output_timeout),
+        after_always: overlay.after_always.or(base.after_always),
     }
 }
 
@@ -300,6 +318,7 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.run_lock.is_none()
         && ov.timeout.is_none()
         && ov.no_output_timeout.is_none()
+        && ov.after_always.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -963,6 +982,77 @@ workflows:
         assert_eq!(
             overrides["step-b"].no_output_timeout,
             Some(TimeoutValue::Duration("none".to_string()))
+        );
+    }
+
+    #[test]
+    fn step_override_after_always_merges_and_is_not_empty() {
+        let always_true = StepOverride {
+            after_always: Some(true),
+            ..Default::default()
+        };
+        let always_false = StepOverride {
+            after_always: Some(false),
+            ..Default::default()
+        };
+        let empty = StepOverride::default();
+
+        assert!(!is_empty_override(&always_true));
+        assert!(!is_empty_override(&always_false));
+        assert!(is_empty_override(&empty));
+
+        let merged_override = merge_step_override(always_true.clone(), always_false);
+        assert_eq!(merged_override.after_always, Some(false));
+
+        let merged_preserved = merge_step_override(always_true, empty);
+        assert_eq!(merged_preserved.after_always, Some(true));
+    }
+
+    #[test]
+    fn resolve_workflow_propagates_after_always_defaults_and_overrides_across_includes() {
+        let config = parse(
+            r#"
+steps:
+  step-a: { command: "true" }
+  step-b: { command: "true" }
+  step-c: { command: "true" }
+workflows:
+  inner:
+    steps: [step-a, step-b]
+    settings:
+      after_always: true
+    overrides:
+      step-b:
+        after_always: true
+  outer_inherits:
+    steps:
+      - workflow: inner
+      - step-c
+  outer_overrides:
+    steps:
+      - workflow: inner
+    settings:
+      after_always: false
+    overrides:
+      step-b:
+        after_always: false
+"#,
+        );
+
+        let inherited = resolve_workflow(&config, "outer_inherits").unwrap();
+        assert_eq!(inherited.step_after_always_default("step-a"), Some(true));
+        assert_eq!(inherited.step_after_always_default("step-b"), Some(true));
+        assert_eq!(inherited.step_after_always_default("step-c"), None);
+        assert_eq!(
+            inherited.step_overrides_map()["step-b"].after_always,
+            Some(true)
+        );
+
+        let overridden = resolve_workflow(&config, "outer_overrides").unwrap();
+        assert_eq!(overridden.step_after_always_default("step-a"), Some(false));
+        assert_eq!(
+            overridden.step_overrides_map()["step-b"].after_always,
+            Some(false)
         );
     }
 }

@@ -355,6 +355,35 @@ steps:
       - echo "Database ready!"
 ```
 
+By default, `after` commands run only when the step succeeds.
+
+### Run After Commands on Any Outcome
+
+Set `after_always: true` to run a step's `after` commands whether the step passes, fails, stops in a `before` hook, or is interrupted with Ctrl-C or `bivvy cancel`:
+
+```yaml
+steps:
+  test-suite:
+    command: cargo test
+    after:
+      - rm -rf tmp/test-logs
+    after_always: true
+```
+
+You can also set `after_always` as a global default under `settings.defaults.after_always`, as a workflow default under `workflows.<name>.settings.after_always`, or per step inside `workflows.<name>.overrides.<step>.after_always`.
+
+Each `after` command receives the step outcome in environment variables:
+
+| Variable | Value |
+|----------|-------|
+| `BIVVY_STEP_OUTCOME` | `passed`, `failed`, or `cancelled` |
+| `BIVVY_STEP_NAME` | Name of the step |
+| `BIVVY_STEP_EXIT_CODE` | Step command exit code when available (unset if a `before` hook failed or the step was interrupted) |
+
+When `after_always: true` is enabled, a failing `after` command is reported in stderr and logs without changing the step's own result or hiding the step's own error, and any remaining `after` commands still run.
+
+When a step passes with `after_always: true`, its `after` commands share the time left in the step's `timeout` and are covered by `no_output_timeout`; if a limit is hit, the command is stopped and reported as an `after` command error without changing the step result. When a step fails or is cancelled, `after` commands still run even if the step's `timeout` already expired, while `no_output_timeout` still stops hung teardown commands.
+
 ## Requirements
 
 Declare system-level prerequisites that must be available before a

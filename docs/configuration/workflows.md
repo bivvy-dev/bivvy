@@ -90,7 +90,8 @@ the outer workflow overrides the inner workflow:
 |---------|--------------------------------|-------|
 | `env_file` / `env` | `settings.env_file` < `settings.env` < innermost workflow `env_file` < innermost `env` < ... < outer workflow `env_file` < outer `env` < step `env_file` < step `env` < shell process env | Within each workflow, `env` overrides `env_file`. An outer workflow's `env_file` and `env` override any included workflow's values. |
 | `settings.non_interactive` | default (`false`) < innermost explicit value < ... < outermost explicit value < CLI `--non-interactive` | Omitting `non_interactive` inherits from an included workflow; setting `non_interactive: false` on the outer workflow explicitly overrides `non_interactive: true` on an included workflow. |
-| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`, `timeout`, `no_output_timeout`); unset fields inherit from the inner workflow. |
+| `settings.after_always` | global `settings.defaults.after_always` (`false`) < innermost workflow < ... < outermost workflow < step `after_always` < workflow `overrides.<step>.after_always` | Omitting `after_always` inherits from an included workflow or the global default. A step's own `after_always` overrides the workflow default unless `overrides.<step>.after_always` overrides the step. |
+| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`, `timeout`, `no_output_timeout`, `after_always`); unset fields inherit from the inner workflow. |
 | `force` and `force_all` | monotonic union across the step's inclusion chain, step `force: true`, and CLI `--force` / `--force-all` | `force_all: true` on an included workflow forces only that included workflow's steps, not unrelated steps in the outer workflow. |
 
 ### Portable Workflow Files and Inclusion
@@ -202,8 +203,7 @@ see [Environment Variable Precedence](steps.md#environment-variable-precedence).
 
 ## Workflow Settings
 
-Override interactive behavior for a specific workflow with the
-`settings:` block. The only supported field is `non_interactive`:
+Configure workflow-wide defaults with the `settings:` block:
 
 ```yaml
 workflows:
@@ -211,12 +211,11 @@ workflows:
     steps: [deps, test]
     settings:
       non_interactive: true
+      after_always: true
 ```
 
-Setting `non_interactive: true` forces the workflow into the same
-mode as `bivvy run --non-interactive` — no prompts, all interactive
-choices use their defaults. This is useful for workflows that should
-never prompt, even when run from a developer's machine.
+- `non_interactive: true` forces the workflow into the same mode as `bivvy run --non-interactive` - no prompts, all interactive choices use their defaults.
+- `after_always: true` sets the default for steps in this workflow to run their `after` commands even when a step fails, stops in a `before` hook, or is cancelled. Individual steps can still set `after_always` to override this default.
 
 ## Workflow-Level Auto-Run
 
@@ -260,6 +259,7 @@ Supported override fields:
 | `prompt_on_rerun` | Override whether re-runs prompt |
 | `rerun_window` | Override the step's rerun window |
 | `run_lock` | Override whether the step holds the worktree run lock |
+| `after_always` | Override whether the step runs `after` hooks on failure or cancellation |
 
 ## Forcing Steps in a Workflow
 

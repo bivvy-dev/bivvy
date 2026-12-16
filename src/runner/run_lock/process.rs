@@ -19,7 +19,46 @@ const CHILD_TERM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-static CANCEL_SIGNALLED: AtomicBool = AtomicBool::new(false);
+struct SignalCancelState {
+    cancelled: AtomicBool,
+    ignore_next_sigterm: AtomicBool,
+}
+
+#[cfg(unix)]
+impl SignalCancelState {
+    const fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            ignore_next_sigterm: AtomicBool::new(false),
+        }
+    }
+
+    fn on_signal(&self, sig: libc::c_int) -> bool {
+        if sig == libc::SIGTERM && self.ignore_next_sigterm.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        true
+    }
+
+    fn begin_teardown(&self, expect_companion_sigterm: bool) {
+        self.ignore_next_sigterm
+            .store(expect_companion_sigterm, Ordering::SeqCst);
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.ignore_next_sigterm.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+static SIGNAL_STATE: SignalCancelState = SignalCancelState::new();
 
 #[cfg(unix)]
 static SIGNAL_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -34,8 +73,10 @@ struct SavedSignals {
 static SAVED_SIGNALS: Mutex<Option<SavedSignals>> = Mutex::new(None);
 
 #[cfg(unix)]
-extern "C" fn handle_cancel_signal(_sig: libc::c_int) {
-    CANCEL_SIGNALLED.store(true, Ordering::SeqCst);
+extern "C" fn handle_cancel_signal(sig: libc::c_int) {
+    if !SIGNAL_STATE.on_signal(sig) {
+        return;
+    }
     let pgid = ACTIVE_CHILD_PGID.load(Ordering::SeqCst);
     if pgid > 1 {
         unsafe {
@@ -64,7 +105,7 @@ impl CancelSignalGuard {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev_count = SIGNAL_GUARD_COUNT.fetch_add(1, Ordering::SeqCst);
             if prev_count == 0 {
-                CANCEL_SIGNALLED.store(false, Ordering::SeqCst);
+                SIGNAL_STATE.reset();
                 ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
                 let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
                 action.sa_sigaction = handle_cancel_signal as *const () as usize;
@@ -102,7 +143,7 @@ impl Drop for CancelSignalGuard {
                         libc::sigaction(libc::SIGINT, &prev.sigint, std::ptr::null_mut());
                     }
                 }
-                CANCEL_SIGNALLED.store(false, Ordering::SeqCst);
+                SIGNAL_STATE.reset();
             }
         }
     }
@@ -128,11 +169,28 @@ pub(crate) fn set_active_child_pgid(pgid: Option<u32>) {
 pub(crate) fn is_signal_cancelled() -> bool {
     #[cfg(unix)]
     {
-        CANCEL_SIGNALLED.load(Ordering::SeqCst)
+        SIGNAL_STATE.is_cancelled()
     }
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+/// Reset signal cancellation state before running post-cancel teardown hooks so
+/// a subsequent `SIGINT` or `SIGTERM` can terminate a hung teardown command.
+///
+/// When `expect_companion_sigterm` is true, one pending `SIGTERM` from
+/// `bivvy cancel` is ignored so it does not kill the teardown hook that just
+/// started after the main command was terminated via process-tree kill.
+pub(crate) fn begin_cancelled_teardown(expect_companion_sigterm: bool) {
+    #[cfg(unix)]
+    {
+        SIGNAL_STATE.begin_teardown(expect_companion_sigterm);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expect_companion_sigterm;
     }
 }
 
@@ -626,10 +684,14 @@ mod tests {
 
     #[test]
     fn cancel_signal_guard_installs_and_restores() {
-        let _guard1 = CancelSignalGuard::install();
-        let _guard2 = CancelSignalGuard::install();
+        let guard1 = CancelSignalGuard::install();
+        let guard2 = CancelSignalGuard::install();
         set_active_child_pgid(Some(99999));
         set_active_child_pgid(None);
+        begin_cancelled_teardown(true);
+        assert!(!is_signal_cancelled());
+        drop(guard2);
+        drop(guard1);
         assert!(!is_signal_cancelled());
     }
 
@@ -705,5 +767,40 @@ mod tests {
 
         let _ = sibling.kill();
         let _ = sibling.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_cancel_state_ignores_single_companion_sigterm_only() {
+        let state = SignalCancelState::new();
+        assert!(state.on_signal(libc::SIGTERM));
+        assert!(state.is_cancelled());
+
+        state.begin_teardown(true);
+        assert!(!state.is_cancelled());
+        assert!(!state.on_signal(libc::SIGTERM));
+        assert!(!state.is_cancelled());
+        assert!(state.on_signal(libc::SIGTERM));
+        assert!(state.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_cancel_state_never_ignores_sigint_and_respects_false_flag() {
+        let state = SignalCancelState::new();
+        state.begin_teardown(true);
+        assert!(state.on_signal(libc::SIGINT));
+        assert!(state.is_cancelled());
+
+        state.begin_teardown(false);
+        assert!(!state.is_cancelled());
+        assert!(state.on_signal(libc::SIGTERM));
+        assert!(state.is_cancelled());
+
+        state.begin_teardown(true);
+        state.reset();
+        assert!(!state.is_cancelled());
+        assert!(state.on_signal(libc::SIGTERM));
+        assert!(state.is_cancelled());
     }
 }

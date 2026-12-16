@@ -392,6 +392,10 @@
       "additionalProperties": false,
       "description": "Default values for step behavior flags.\n\nThese serve as project-wide (or system-wide) defaults. Step-level settings\noverride these, and workflow `step_overrides` override step-level settings.",
       "properties": {
+        "after_always": {
+          "description": "Whether `after` hooks run regardless of step outcome (passed, failed,\nstopped by a failed `before` hook, or interrupted/cancelled).\nSteps and workflows can override this default. Default: false.",
+          "type": "boolean"
+        },
         "auto_run": {
           "description": "Whether steps auto-run when the pipeline determines they need to run.\nWhen false, the user is prompted before each step executes.\nDefault: true.",
           "type": "boolean"
@@ -773,11 +777,18 @@
       "description": "Configuration for a single setup step\n\n`deny_unknown_fields` is applied via the `schemars`-only attribute because\nserde's variant is incompatible with `#[serde(flatten)]`, so the schema\nrejects unknown fields in editors. At runtime the config still loads, but\nunrecognized keys are captured by the [`unknown`](StepConfig::unknown)\ncatch-all so [`BivvyConfig::unknown_field_warnings`] can surface typos and\nremoved fields instead of dropping them silently.",
       "properties": {
         "after": {
-          "description": "Commands to run after the step succeeds",
+          "description": "Commands to run after the step",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "after_always": {
+          "description": "Run `after` hooks regardless of step outcome (passed, failed,\nstopped by a failed `before` hook, or interrupted/cancelled).\n`None` inherits the workflow or global default (`false`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "allow_failure": {
           "description": "Continue workflow if this step fails",
@@ -1031,6 +1042,13 @@
             "null"
           ]
         },
+        "after_always": {
+          "description": "Override after_always",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "allow_failure": {
           "description": "Override allow_failure",
           "type": [
@@ -1226,6 +1244,13 @@
       "additionalProperties": false,
       "description": "Per-step overrides within a workflow",
       "properties": {
+        "after_always": {
+          "description": "Override after_always flag.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "auto_run": {
           "description": "Override auto_run flag.",
           "type": [
@@ -1527,6 +1552,13 @@
       "additionalProperties": false,
       "description": "Workflow-level settings overrides",
       "properties": {
+        "after_always": {
+          "description": "Default `after_always` setting for steps in this workflow.\n`None` inherits from an included workflow or `settings.defaults.after_always`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "non_interactive": {
           "description": "Force non-interactive mode for this workflow.\n`None` inherits from an included workflow (or defaults to `false`).\n`Some(false)` explicitly overrides an included workflow's `non_interactive: true`.",
           "type": [

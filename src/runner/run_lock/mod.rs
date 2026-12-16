@@ -65,6 +65,14 @@ pub struct RunLockInfo {
     pub log_path: Option<PathBuf>,
     /// Unique identifier for this lock acquisition.
     pub lock_id: String,
+    /// True once a cancelled run has stopped its main command and is executing
+    /// post-cancel `after` hooks while still holding the worktree lock.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tearing_down: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// RAII guard that owns a worktree run lock for the duration of a gated step.
@@ -117,6 +125,7 @@ impl RunLockGuard {
             child_pgid: None,
             log_path,
             lock_id,
+            tearing_down: false,
         };
 
         for attempt in 0..LOCK_ACQUIRE_ATTEMPTS {
@@ -226,9 +235,48 @@ impl RunLockGuard {
         }
     }
 
+    /// Transition this lock into post-cancel teardown mode while keeping the
+    /// worktree lock held until `after` hooks finish.
+    pub fn enter_teardown(&mut self) -> Result<()> {
+        self.info.tearing_down = true;
+        self.info.child_pid = None;
+        self.info.child_pgid = None;
+        set_active_child_pgid(None);
+        write_lock_info_atomic(&self.path, &self.info)
+    }
+
+    /// Record the spawned post-cancel teardown hook PID and Unix process group ID.
+    pub fn register_teardown_child(&mut self, pid: u32, pgid: Option<u32>) -> Result<()> {
+        self.info.child_pid = Some(pid);
+        self.info.child_pgid = pgid;
+        set_active_child_pgid(pgid);
+        write_lock_info_atomic(&self.path, &self.info)
+    }
+
+    /// Clear the active post-cancel teardown child tracking after a hook finishes.
+    pub fn clear_teardown_child(&mut self) {
+        set_active_child_pgid(None);
+        if self.info.child_pid.is_some() || self.info.child_pgid.is_some() {
+            self.info.child_pid = None;
+            self.info.child_pgid = None;
+            if let Err(err) = write_lock_info_atomic(&self.path, &self.info) {
+                tracing::warn!(
+                    "Failed to clear teardown child PID in run lock {}: {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
     /// Return whether cancellation has been requested for this locked run.
     pub fn is_cancelled(&self) -> bool {
         is_signal_cancelled() || cancel_marker_path(&self.path, &self.info.lock_id).exists()
+    }
+
+    /// Return whether post-cancel teardown has been force-stopped by a second
+    /// `bivvy cancel` or an interrupt signal.
+    pub fn is_teardown_cancelled(&self) -> bool {
+        is_signal_cancelled() || teardown_stop_marker_path(&self.path, &self.info.lock_id).exists()
     }
 
     /// Transfer ownership of the cancellation signal guard out of this lock guard
@@ -294,12 +342,14 @@ pub fn inspect_active_run(project_root: &Path) -> Result<Option<RunLockInfo>> {
     }
 }
 
-/// Remove the cancellation marker after the running process has recorded the
+/// Remove the cancellation markers after the running process has recorded the
 /// cancelled outcome into persistent state and the event log.
 pub fn acknowledge_cancellation(project_root: &Path, lock_id: &str) {
     let path = run_lock_path(project_root);
     let marker = cancel_marker_path(&path, lock_id);
+    let teardown_marker = teardown_stop_marker_path(&path, lock_id);
     remove_file_logged(&marker, "cancel marker");
+    remove_file_logged(&teardown_marker, "teardown stop marker");
 }
 
 /// Cancel the active locked run in `project_root`, optionally filtered by
@@ -335,20 +385,49 @@ pub fn cancel_active_run(
         }
     }
 
+    let force_stop_teardown = info.tearing_down;
     let marker_path = cancel_marker_path(&path, &info.lock_id);
+    let teardown_marker_path = teardown_stop_marker_path(&path, &info.lock_id);
     if !create_cancel_marker_if_lock_matches(&path, &marker_path, &info)? {
         return Ok(CancelOutcome::NoActiveRun);
     }
-
-    if info.pid != std::process::id() {
-        signal_process_term(info.pid)?;
+    if force_stop_teardown
+        && !create_cancel_marker_if_lock_matches(&path, &teardown_marker_path, &info)?
+    {
+        remove_file_logged(&teardown_marker_path, "teardown stop marker");
+        return Ok(CancelOutcome::NoActiveRun);
     }
-    kill_process_tree(info.pid, info.child_pid, info.child_pgid);
+
+    if force_stop_teardown {
+        if info.pid != std::process::id() {
+            signal_process_term(info.pid)?;
+        }
+        kill_process_tree(info.pid, info.child_pid, info.child_pgid);
+    } else {
+        kill_process_tree(info.pid, info.child_pid, info.child_pgid);
+        if info.pid != std::process::id() {
+            signal_process_term(info.pid)?;
+        }
+    }
 
     let mut latest = info.clone();
-    let response = wait_for_cancel_response(&path, &mut latest, CANCEL_GRACE_PERIOD);
-    if response == CancelWaitState::LockReleased {
-        wait_for_cleanup_completion(&path, &latest, CANCEL_CLEANUP_ALLOWANCE);
+    let response = wait_for_cancel_response(
+        &path,
+        &mut latest,
+        CANCEL_GRACE_PERIOD,
+        !force_stop_teardown,
+    );
+    match response {
+        CancelWaitState::TearingDown => {
+            wait_for_teardown_completion(&path, &latest);
+            if latest.pid != std::process::id() && is_process_alive(latest.pid) {
+                wait_for_cleanup_completion(&path, &latest, CANCEL_CLEANUP_ALLOWANCE);
+            }
+        }
+        CancelWaitState::LockReleased => {
+            wait_for_cleanup_completion(&path, &latest, CANCEL_CLEANUP_ALLOWANCE);
+        }
+        CancelWaitState::Finished | CancelWaitState::StillLocked => {}
     }
 
     let needs_force_kill = response == CancelWaitState::StillLocked
@@ -364,10 +443,13 @@ pub fn cancel_active_run(
 
     match fs::remove_file(&marker_path) {
         Ok(()) => {
+            remove_file_logged(&teardown_marker_path, "teardown stop marker");
             record_cancelled_fallback(project_root, &latest)?;
             remove_lock_matching_id(&path, &latest.lock_id);
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            remove_file_logged(&teardown_marker_path, "teardown stop marker");
+        }
         Err(err) => {
             tracing::warn!(
                 "Failed to remove cancel marker {}: {err}",
@@ -459,6 +541,7 @@ fn inspect_lock_file(path: &Path) -> Result<LockInspection> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CancelWaitState {
     Finished,
+    TearingDown,
     LockReleased,
     StillLocked,
 }
@@ -467,19 +550,24 @@ fn wait_for_cancel_response(
     lock_path: &Path,
     latest: &mut RunLockInfo,
     timeout: Duration,
+    allow_teardown: bool,
 ) -> CancelWaitState {
     let deadline = Instant::now() + timeout;
     let marker_path = cancel_marker_path(lock_path, &latest.lock_id);
 
     loop {
         if let Some(updated) = read_lock_info_from_path(lock_path) {
-            if updated.lock_id == latest.lock_id
-                && (updated.child_pid != latest.child_pid
-                    || updated.child_pgid != latest.child_pgid)
-            {
-                latest.child_pid = updated.child_pid;
-                latest.child_pgid = updated.child_pgid;
-                kill_process_tree(latest.pid, latest.child_pid, latest.child_pgid);
+            if updated.lock_id == latest.lock_id {
+                if allow_teardown && updated.tearing_down {
+                    *latest = updated;
+                    return CancelWaitState::TearingDown;
+                }
+                if updated.child_pid != latest.child_pid || updated.child_pgid != latest.child_pgid
+                {
+                    latest.child_pid = updated.child_pid;
+                    latest.child_pgid = updated.child_pgid;
+                    kill_process_tree(latest.pid, latest.child_pid, latest.child_pgid);
+                }
             }
         }
 
@@ -503,6 +591,18 @@ fn wait_for_cancel_response(
     }
 }
 
+fn wait_for_teardown_completion(lock_path: &Path, latest: &RunLockInfo) {
+    loop {
+        let still_tearing_down = read_lock_info_from_path(lock_path)
+            .is_some_and(|current| current.lock_id == latest.lock_id && current.tearing_down);
+        let process_alive = latest.pid != std::process::id() && is_process_alive(latest.pid);
+        if !still_tearing_down || !process_alive {
+            return;
+        }
+        std::thread::sleep(CANCEL_POLL_INTERVAL);
+    }
+}
+
 fn wait_for_cleanup_completion(lock_path: &Path, latest: &RunLockInfo, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     let marker_path = cancel_marker_path(lock_path, &latest.lock_id);
@@ -520,6 +620,11 @@ fn wait_for_cleanup_completion(lock_path: &Path, latest: &RunLockInfo, timeout: 
 fn cancel_marker_path(lock_path: &Path, lock_id: &str) -> PathBuf {
     let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!("cancel.{lock_id}"))
+}
+
+fn teardown_stop_marker_path(lock_path: &Path, lock_id: &str) -> PathBuf {
+    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!("teardown-stop.{lock_id}"))
 }
 
 fn create_cancel_marker_if_lock_matches(
@@ -822,6 +927,7 @@ mod tests {
             child_pgid: None,
             log_path: None,
             lock_id: "stale001".to_string(),
+            tearing_down: false,
         };
         fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
 
@@ -849,6 +955,7 @@ mod tests {
             child_pgid: None,
             log_path: None,
             lock_id: "forged001".to_string(),
+            tearing_down: false,
         };
         fs::write(&path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
 
@@ -940,6 +1047,7 @@ mod tests {
             child_pgid: None,
             log_path: None,
             lock_id: "crashed-sidecar".to_string(),
+            tearing_down: false,
         };
         fs::write(&meta_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
         fs::write(&sidecar_path, b"").unwrap();
@@ -950,5 +1058,153 @@ mod tests {
         assert_eq!(outcome, CancelOutcome::NoActiveRun);
         assert!(!meta_path.exists());
         assert!(!sidecar_path.exists());
+    }
+
+    #[test]
+    fn run_lock_info_tearing_down_defaults_false_and_omits_when_false() {
+        let raw_without_field = serde_json::json!({
+            "pid": 1234,
+            "workflow": "commit-check",
+            "step": "test",
+            "tree": null,
+            "started_at": Utc::now(),
+            "worktree": "/tmp/demo",
+            "lock_id": "legacy01"
+        });
+        let parsed: RunLockInfo = serde_json::from_value(raw_without_field).unwrap();
+        assert!(!parsed.tearing_down);
+
+        let serialized_false = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_false.contains("tearing_down"));
+
+        let mut tearing = parsed;
+        tearing.tearing_down = true;
+        let serialized_true = serde_json::to_string(&tearing).unwrap();
+        assert!(serialized_true.contains("\"tearing_down\":true"));
+    }
+
+    #[test]
+    fn enter_teardown_and_teardown_child_update_lock_file_on_disk() {
+        let temp = TempDir::new().unwrap();
+        let mut guard = RunLockGuard::acquire(temp.path(), "commit-check", "test", None).unwrap();
+        guard.register_child(4242, Some(4242)).unwrap();
+
+        guard.enter_teardown().unwrap();
+        let entered = inspect_active_run(temp.path()).unwrap().unwrap();
+        assert!(entered.tearing_down);
+        assert!(entered.child_pid.is_none());
+        assert!(entered.child_pgid.is_none());
+
+        guard.register_teardown_child(5353, Some(5353)).unwrap();
+        let running = inspect_active_run(temp.path()).unwrap().unwrap();
+        assert!(running.tearing_down);
+        assert_eq!(running.child_pid, Some(5353));
+        assert_eq!(running.child_pgid, Some(5353));
+
+        guard.clear_teardown_child();
+        let cleared = inspect_active_run(temp.path()).unwrap().unwrap();
+        assert!(cleared.tearing_down);
+        assert!(cleared.child_pid.is_none());
+        assert!(cleared.child_pgid.is_none());
+    }
+
+    #[test]
+    fn teardown_stop_marker_sets_is_teardown_cancelled_and_acknowledge_removes_both_markers() {
+        let temp = TempDir::new().unwrap();
+        let guard = RunLockGuard::acquire(temp.path(), "commit-check", "test", None).unwrap();
+        let lock_path = guard.path().to_path_buf();
+        let lock_id = guard.lock_id().to_string();
+        let cancel_marker = cancel_marker_path(&lock_path, &lock_id);
+        let teardown_marker = teardown_stop_marker_path(&lock_path, &lock_id);
+
+        assert!(!guard.is_cancelled());
+        assert!(!guard.is_teardown_cancelled());
+
+        fs::write(&cancel_marker, "{}").unwrap();
+        assert!(guard.is_cancelled());
+        assert!(!guard.is_teardown_cancelled());
+
+        fs::write(&teardown_marker, "{}").unwrap();
+        assert!(guard.is_teardown_cancelled());
+
+        acknowledge_cancellation(temp.path(), &lock_id);
+        assert!(!cancel_marker.exists());
+        assert!(!teardown_marker.exists());
+        assert!(!guard.is_cancelled());
+        assert!(!guard.is_teardown_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_cancel_response_and_wait_for_teardown_completion_honor_tearing_down() {
+        let temp = TempDir::new().unwrap();
+        let lock_path = run_lock_path(temp.path());
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+        let mut helper = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .unwrap();
+        let helper_pid = helper.id();
+
+        let mut info = RunLockInfo {
+            pid: helper_pid,
+            workflow: "commit-check".to_string(),
+            step: "test".to_string(),
+            tree: None,
+            started_at: Utc::now(),
+            worktree: temp.path().to_path_buf(),
+            child_pid: None,
+            child_pgid: None,
+            log_path: None,
+            lock_id: "teardown01".to_string(),
+            tearing_down: true,
+        };
+        write_lock_info_atomic(&lock_path, &info).unwrap();
+
+        let mut latest_allow = info.clone();
+        latest_allow.tearing_down = false;
+        let state_allow = wait_for_cancel_response(
+            &lock_path,
+            &mut latest_allow,
+            Duration::from_millis(80),
+            true,
+        );
+        assert_eq!(state_allow, CancelWaitState::TearingDown);
+        assert!(latest_allow.tearing_down);
+
+        let mut latest_disallow = info.clone();
+        let state_disallow = wait_for_cancel_response(
+            &lock_path,
+            &mut latest_disallow,
+            Duration::from_millis(40),
+            false,
+        );
+        assert_eq!(state_disallow, CancelWaitState::StillLocked);
+
+        let lock_path_for_thread = lock_path.clone();
+        let mut updated = info.clone();
+        updated.tearing_down = false;
+        let updater = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            write_lock_info_atomic(&lock_path_for_thread, &updated).unwrap();
+        });
+        wait_for_teardown_completion(&lock_path, &info);
+        updater.join().unwrap();
+
+        info.tearing_down = true;
+        write_lock_info_atomic(&lock_path, &info).unwrap();
+        let lock_path_for_id_change = lock_path.clone();
+        let mut replaced = info.clone();
+        replaced.lock_id = "other-lock".to_string();
+        let id_updater = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            write_lock_info_atomic(&lock_path_for_id_change, &replaced).unwrap();
+        });
+        wait_for_teardown_completion(&lock_path, &info);
+        id_updater.join().unwrap();
+
+        let _ = helper.kill();
+        let _ = helper.wait();
     }
 }

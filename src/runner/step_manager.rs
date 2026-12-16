@@ -49,6 +49,8 @@ pub(super) struct StepExecutionOptions<'a> {
     pub force_steps: &'a HashSet<String>,
     pub force_all: bool,
     pub provided_requirements: &'a HashSet<String>,
+    pub after_always: bool,
+    pub secret_patterns: &'a [String],
 }
 
 impl StepExecutionOptions<'_> {
@@ -500,6 +502,8 @@ impl<'a> StepManager<'a> {
             no_output_timeout_override: step_override
                 .and_then(|o| o.no_output_timeout.as_ref())
                 .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+            after_always: opts.after_always,
+            secret_patterns: opts.secret_patterns.to_vec(),
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,

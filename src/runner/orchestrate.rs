@@ -19,6 +19,7 @@ use crate::logging::{BivvyEvent, StepOutcomeKind};
 use crate::state::satisfaction::SatisfactionRecord;
 use crate::ui::theme::BivvyTheme;
 
+use super::decision::effective_after_always;
 use super::plan::build_execution_plan;
 use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
@@ -155,6 +156,13 @@ impl<'a> WorkflowRunner<'a> {
                 workflow_non_interactive || resolved_workflow.step_non_interactive(step_name);
             let step_interactive = ui.is_interactive() && !step_non_interactive;
             let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
+            let step_after_always = effective_after_always(
+                step,
+                step_name,
+                &effective_overrides,
+                resolved_workflow.step_after_always_default(step_name),
+                self.config.settings.defaults.after_always,
+            );
 
             let exec_opts = StepExecutionOptions {
                 dry_run: options.dry_run,
@@ -168,6 +176,8 @@ impl<'a> WorkflowRunner<'a> {
                 force_steps: &effective_force,
                 force_all: options.force_all,
                 provided_requirements: &options.provided_requirements,
+                after_always: step_after_always,
+                secret_patterns: &self.config.settings.env_vars.secret_env,
             };
 
             let exec_state = StepExecState {

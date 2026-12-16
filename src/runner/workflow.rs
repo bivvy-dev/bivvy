@@ -300,10 +300,18 @@ impl<'a> WorkflowRunner<'a> {
             });
 
             let step_override = step_overrides.get(step_name);
+            let step_after_always = decision::effective_after_always(
+                step,
+                step_name,
+                &step_overrides,
+                resolved_workflow.step_after_always_default(step_name),
+                self.config.settings.defaults.after_always,
+            );
             let exec_options = ExecutionOptions {
                 force: step_forced,
                 dry_run: options.dry_run,
                 capture_output: true,
+                secret_patterns: self.config.settings.env_vars.secret_env.clone(),
                 run_lock_workflow: Some(workflow_name.to_string()),
                 run_lock_log_path: options.log_path.clone(),
                 run_lock_override: step_override.and_then(|o| o.run_lock),
@@ -313,7 +321,7 @@ impl<'a> WorkflowRunner<'a> {
                 no_output_timeout_override: step_override
                     .and_then(|o| o.no_output_timeout.as_ref())
                     .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
-                ..Default::default()
+                after_always: Some(step_after_always),
             };
 
             let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
@@ -335,6 +343,10 @@ impl<'a> WorkflowRunner<'a> {
                     StepResult::failure(step_name, step_start.elapsed(), e.to_string(), None)
                 }
             };
+
+            for hook_err in &result.after_hook_errors {
+                warn!("After hook failed for step '{}': {}", step_name, hook_err);
+            }
 
             on_progress(RunProgress::StepFinished {
                 name: step_name,

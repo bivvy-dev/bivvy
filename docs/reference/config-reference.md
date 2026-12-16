@@ -58,6 +58,7 @@ Project-wide (or system-wide) defaults for step behavior. Step-level settings ov
 | `rerun_window` | string | `"4h"` | Default rerun window for all steps. Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`. |
 | `timeout` | int \| string | - | Default wall-clock timeout for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
 | `no_output_timeout` | int \| string | - | Default no-output watchdog limit for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
+| `after_always` | bool | `false` | Run step `after` hooks even when a step fails, stops in a `before` hook, or is cancelled |
 
 ### Step
 
@@ -97,6 +98,7 @@ At minimum, a step needs either `command` or `template`.
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |
+| `after_always` | bool | - | Run `after` hooks regardless of step outcome (`None` inherits workflow or global default `false`) |
 | `tools` | list | `[]` | System-level prerequisites (alias: `requires`) |
 | `only_environments` | list | `[]` | Limit step to these environments (empty = all) |
 | `environments` | map of [StepEnvironmentOverride](#step-environment-override) | `{}` | Per-environment field overrides |
@@ -210,6 +212,7 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `run_lock` | bool | - | Override step's `run_lock` flag |
 | `timeout` | int \| string | - | Override step's `timeout` limit (`0` or `"none"` disables it) |
 | `no_output_timeout` | int \| string | - | Override step's `no_output_timeout` watchdog (`0` or `"none"` disables it) |
+| `after_always` | bool | - | Override step's `after_always` flag |
 
 > **Note:** The schema also accepts `skip_prompt` (bool) and `required` (bool)
 > for backward compatibility, but these fields are not read by the runner —
@@ -222,6 +225,7 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `non_interactive` | bool | `false` | Force non-interactive mode |
+| `after_always` | bool | - | Default `after_always` setting for steps in this workflow |
 
 ### Template Source
 
@@ -289,6 +293,7 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional — only 
 | `sensitive` | bool | Override sensitive flag |
 | `before` | list | Override pre-step hooks |
 | `after` | list | Override post-step hooks |
+| `after_always` | bool | Override `after_always` flag |
 | `depends_on` | list | Override dependencies |
 | `tools` | list | Override system requirements (alias: `requires`) |
 | `retry` | int | Override retry attempts |
