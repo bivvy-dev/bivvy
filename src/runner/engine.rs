@@ -61,6 +61,8 @@ pub struct EngineContext<'a> {
     pub user_skipped_steps: &'a HashSet<String>,
     /// Steps confirmed as satisfied.
     pub satisfied_steps: &'a HashSet<String>,
+    /// Workflow name for workflow-scoped snapshot keys.
+    pub workflow_name: Option<&'a str>,
     /// Steps with unresolved requirement gaps (after install attempts).
     /// The orchestrator populates this after attempting installation.
     pub unresolved_gaps: &'a HashSet<String>,
@@ -139,7 +141,11 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
     // Hard block — precondition fails
     if let Some(precondition) = step.execution.effective_precondition() {
         let mut evaluator =
-            CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store);
+            CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
+                .with_step(step_name);
+        if let Some(workflow_name) = ctx.workflow_name {
+            evaluator = evaluator.with_workflow(workflow_name);
+        }
         let precond_result = evaluator.evaluate(&precondition);
         if !precond_result.passed_check() {
             let result = EvaluationResult {
@@ -192,7 +198,11 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
     });
 
     let mut evaluator =
-        CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store);
+        CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
+            .with_step(step_name);
+    if let Some(workflow_name) = ctx.workflow_name {
+        evaluator = evaluator.with_workflow(workflow_name);
+    }
 
     let computed = satisfaction::compute_satisfaction(
         step,
@@ -379,6 +389,7 @@ mod tests {
             failed_steps,
             user_skipped_steps,
             satisfied_steps,
+            workflow_name: None,
             unresolved_gaps: &EMPTY_GAPS,
         }
     }
@@ -641,6 +652,7 @@ mod tests {
             failed_steps: &failed,
             user_skipped_steps: &skipped,
             satisfied_steps: &satisfied,
+            workflow_name: None,
             unresolved_gaps: &HashSet::new(),
         };
 
@@ -1139,5 +1151,388 @@ mod tests {
             "expected AutoSatisfied skip, got {:?}",
             result.decision
         );
+    }
+
+    #[test]
+    fn change_precondition_passes_when_target_matches_baseline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("lock.txt"), "v1").unwrap();
+
+        let precondition = crate::checks::Check::Change {
+            name: None,
+            target: "lock.txt".to_string(),
+            kind: crate::checks::ChangeKind::File,
+            on_change: crate::checks::OnChange::Fail,
+            require_step: None,
+            baseline: crate::checks::BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: crate::checks::SizeLimit::default(),
+            scope: crate::checks::SnapshotScope::Project,
+        };
+
+        let mut snapshots = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let context = InterpolationContext::new();
+        {
+            let mut recorder =
+                CheckEvaluator::new(dir.path(), &context, &mut snapshots).with_step("deploy");
+            recorder.record_run_baselines(&precondition);
+        }
+
+        let mut step = make_step("deploy", vec![]);
+        step.execution.precondition = Some(precondition);
+        let mut steps = HashMap::new();
+        steps.insert("deploy".to_string(), step);
+
+        let mut cache = SatisfactionCache::empty(snap_dir.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        let mut ctx = make_context(
+            &steps,
+            &mut snapshots,
+            &context,
+            &mut cache,
+            &failed,
+            &skipped,
+            &satisfied,
+        );
+        ctx.project_root = dir.path();
+
+        let result = evaluate_step("deploy", &mut ctx);
+        assert_eq!(
+            result.decision,
+            StepDecision::AutoRun,
+            "unchanged change-type precondition should pass, got {:?} ({})",
+            result.decision,
+            result.reason
+        );
+    }
+
+    #[test]
+    fn change_precondition_blocks_when_target_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("lock.txt"), "v1").unwrap();
+
+        let precondition = crate::checks::Check::Change {
+            name: None,
+            target: "lock.txt".to_string(),
+            kind: crate::checks::ChangeKind::File,
+            on_change: crate::checks::OnChange::Fail,
+            require_step: None,
+            baseline: crate::checks::BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: crate::checks::SizeLimit::default(),
+            scope: crate::checks::SnapshotScope::Project,
+        };
+
+        let mut snapshots = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let context = InterpolationContext::new();
+        {
+            let mut recorder =
+                CheckEvaluator::new(dir.path(), &context, &mut snapshots).with_step("deploy");
+            recorder.record_run_baselines(&precondition);
+        }
+
+        std::fs::write(dir.path().join("lock.txt"), "v2").unwrap();
+
+        let mut step = make_step("deploy", vec![]);
+        step.execution.precondition = Some(precondition);
+        let mut steps = HashMap::new();
+        steps.insert("deploy".to_string(), step);
+
+        let mut cache = SatisfactionCache::empty(snap_dir.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        let mut ctx = make_context(
+            &steps,
+            &mut snapshots,
+            &context,
+            &mut cache,
+            &failed,
+            &skipped,
+            &satisfied,
+        );
+        ctx.project_root = dir.path();
+
+        let result = evaluate_step("deploy", &mut ctx);
+        assert!(matches!(
+            result.decision,
+            StepDecision::Block {
+                reason: BlockReason::PreconditionFailed { .. }
+            }
+        ));
+        assert!(
+            result.reason.contains("changed"),
+            "expected changed failure reason rather than missing baseline, got: {}",
+            result.reason
+        );
+    }
+
+    #[test]
+    fn change_precondition_with_named_snapshot_passes_and_blocks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("schema.sql"), "CREATE TABLE a (id INT);").unwrap();
+
+        let precondition = crate::checks::Check::Change {
+            name: None,
+            target: "schema.sql".to_string(),
+            kind: crate::checks::ChangeKind::File,
+            on_change: crate::checks::OnChange::Fail,
+            require_step: None,
+            baseline: crate::checks::BaselineConfig::EachRun,
+            baseline_snapshot: Some("approved".to_string()),
+            baseline_git: None,
+            size_limit: crate::checks::SizeLimit::default(),
+            scope: crate::checks::SnapshotScope::Project,
+        };
+
+        let initial_hash = crate::checks::change::hash_target(
+            "schema.sql",
+            &crate::checks::ChangeKind::File,
+            dir.path(),
+        )
+        .unwrap();
+        let mut snapshots = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let key = crate::snapshots::SnapshotKey::project("migrate", precondition.config_hash());
+        snapshots.capture_named(&key, "approved", initial_hash, "schema.sql".to_string());
+
+        let mut step = make_step("migrate", vec![]);
+        step.execution.precondition = Some(precondition);
+        let mut steps = HashMap::new();
+        steps.insert("migrate".to_string(), step);
+
+        let context = InterpolationContext::new();
+        let mut cache = SatisfactionCache::empty(snap_dir.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("migrate", &mut ctx);
+            assert_eq!(result.decision, StepDecision::AutoRun);
+        }
+
+        std::fs::write(dir.path().join("schema.sql"), "DROP TABLE a;").unwrap();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("migrate", &mut ctx);
+            assert!(matches!(
+                result.decision,
+                StepDecision::Block {
+                    reason: BlockReason::PreconditionFailed { .. }
+                }
+            ));
+            assert!(result.reason.contains("changed"));
+        }
+    }
+
+    #[test]
+    fn change_check_each_run_baseline_passes_unchanged_and_fails_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 1").unwrap();
+
+        let check = crate::checks::Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: crate::checks::ChangeKind::File,
+            on_change: crate::checks::OnChange::Proceed,
+            require_step: None,
+            baseline: crate::checks::BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: crate::checks::SizeLimit::default(),
+            scope: crate::checks::SnapshotScope::Project,
+        };
+
+        let mut snapshots = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let context = InterpolationContext::new();
+        {
+            let mut recorder =
+                CheckEvaluator::new(dir.path(), &context, &mut snapshots).with_step("test");
+            recorder.record_run_baselines(&check);
+        }
+
+        let mut step = make_step("test", vec![]);
+        step.execution.check = Some(check);
+        step.behavior.rerun_window = "0".parse().unwrap();
+        let mut steps = HashMap::new();
+        steps.insert("test".to_string(), step);
+
+        let mut cache = SatisfactionCache::empty(snap_dir.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("test", &mut ctx);
+            assert!(
+                matches!(
+                    result.decision,
+                    StepDecision::Skip {
+                        reason: SkipReason::AutoSatisfied
+                    }
+                ),
+                "expected AutoSatisfied skip when target is unchanged, got {:?}",
+                result.decision
+            );
+            assert_eq!(
+                result.satisfaction.as_ref().unwrap().source,
+                crate::state::satisfaction::SatisfactionSource::ChangeCheck
+            );
+        }
+
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 2").unwrap();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("test", &mut ctx);
+            assert_eq!(result.decision, StepDecision::AutoRun);
+            assert_eq!(
+                result.satisfaction.as_ref().unwrap().source,
+                crate::state::satisfaction::SatisfactionSource::ChangeCheck
+            );
+        }
+    }
+
+    #[test]
+    fn change_check_first_run_baseline_passes_unchanged_and_fails_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 1").unwrap();
+
+        let check = crate::checks::Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: crate::checks::ChangeKind::File,
+            on_change: crate::checks::OnChange::Proceed,
+            require_step: None,
+            baseline: crate::checks::BaselineConfig::FirstRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: crate::checks::SizeLimit::default(),
+            scope: crate::checks::SnapshotScope::Project,
+        };
+
+        let mut snapshots = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let context = InterpolationContext::new();
+        {
+            let mut recorder =
+                CheckEvaluator::new(dir.path(), &context, &mut snapshots).with_step("test");
+            recorder.record_run_baselines(&check);
+        }
+
+        let mut step = make_step("test", vec![]);
+        step.execution.check = Some(check);
+        step.behavior.rerun_window = "0".parse().unwrap();
+        let mut steps = HashMap::new();
+        steps.insert("test".to_string(), step);
+
+        let mut cache = SatisfactionCache::empty(snap_dir.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("test", &mut ctx);
+            assert!(
+                matches!(
+                    result.decision,
+                    StepDecision::Skip {
+                        reason: SkipReason::AutoSatisfied
+                    }
+                ),
+                "expected AutoSatisfied skip when target matches first_run baseline, got {:?}",
+                result.decision
+            );
+            assert_eq!(
+                result.satisfaction.as_ref().unwrap().source,
+                crate::state::satisfaction::SatisfactionSource::ChangeCheck
+            );
+        }
+
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 2").unwrap();
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &skipped,
+                &satisfied,
+            );
+            ctx.project_root = dir.path();
+
+            let result = evaluate_step("test", &mut ctx);
+            assert_eq!(result.decision, StepDecision::AutoRun);
+            assert_eq!(
+                result.satisfaction.as_ref().unwrap().source,
+                crate::state::satisfaction::SatisfactionSource::ChangeCheck
+            );
+        }
     }
 }

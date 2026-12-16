@@ -4,7 +4,7 @@
 //! saved user choices like prompt answers and skip behaviors.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -28,6 +28,15 @@ pub struct Preferences {
     /// Other arbitrary preferences.
     #[serde(default)]
     pub other: HashMap<String, String>,
+
+    #[serde(skip)]
+    dirty_prompts: HashSet<String>,
+
+    #[serde(skip)]
+    dirty_skip_behavior: HashSet<String>,
+
+    #[serde(skip)]
+    dirty_template_sources: HashSet<String>,
 }
 
 impl Preferences {
@@ -55,24 +64,60 @@ impl Preferences {
         Ok(prefs)
     }
 
-    /// Save preferences to disk using atomic write.
-    ///
-    /// Uses the write-to-temp-then-rename pattern to prevent corruption.
-    pub fn save(&self, project_id: &ProjectId) -> crate::error::Result<()> {
+    /// Save preferences to disk using an exclusive file lock and atomic write.
+    pub fn save(&mut self, project_id: &ProjectId) -> crate::error::Result<()> {
         let dir = StateStore::state_dir(project_id);
         fs::create_dir_all(&dir)?;
+        let _lock = crate::sys::FileLock::lock_exclusive(&dir.join("preferences.lock"))?;
 
         let path = Self::file_path(project_id);
-        let content = serde_yaml::to_string(self).map_err(|e| {
+        let merged = if path.exists() {
+            match fs::read_to_string(&path)
+                .ok()
+                .and_then(|c| serde_yaml::from_str::<Self>(&c).ok())
+            {
+                Some(mut disk) => {
+                    for key in &self.dirty_prompts {
+                        if let Some(val) = self.prompts.get(key) {
+                            disk.prompts.insert(key.clone(), val.clone());
+                        }
+                    }
+                    for key in &self.dirty_skip_behavior {
+                        if let Some(val) = self.skip_behavior.get(key) {
+                            disk.skip_behavior.insert(key.clone(), val.clone());
+                        }
+                    }
+                    for key in &self.dirty_template_sources {
+                        if let Some(val) = self.template_sources.get(key) {
+                            disk.template_sources.insert(key.clone(), val.clone());
+                        }
+                    }
+                    for (key, val) in &self.other {
+                        disk.other.entry(key.clone()).or_insert_with(|| val.clone());
+                    }
+                    disk
+                }
+                None => self.clone(),
+            }
+        } else {
+            self.clone()
+        };
+
+        let content = serde_yaml::to_string(&merged).map_err(|e| {
             crate::error::BivvyError::ConfigValidationError {
                 message: format!("Failed to serialize preferences: {}", e),
             }
         })?;
 
-        // Atomic write: write to temp file, then rename
-        let temp_path = path.with_extension("yml.tmp");
-        fs::write(&temp_path, &content)?;
-        fs::rename(&temp_path, &path)?;
+        crate::sys::write_atomic(&path, content.as_bytes())?;
+
+        self.prompts = merged.prompts;
+        self.skip_behavior = merged.skip_behavior;
+        self.template_sources = merged.template_sources;
+        self.other = merged.other;
+        self.dirty_prompts.clear();
+        self.dirty_skip_behavior.clear();
+        self.dirty_template_sources.clear();
 
         Ok(())
     }
@@ -84,6 +129,7 @@ impl Preferences {
 
     /// Save a prompt value.
     pub fn set_prompt(&mut self, key: &str, value: &str) {
+        self.dirty_prompts.insert(key.to_string());
         self.prompts.insert(key.to_string(), value.to_string());
     }
 
@@ -94,6 +140,7 @@ impl Preferences {
 
     /// Save skip behavior for a step.
     pub fn set_skip_behavior(&mut self, step: &str, behavior: &str) {
+        self.dirty_skip_behavior.insert(step.to_string());
         self.skip_behavior
             .insert(step.to_string(), behavior.to_string());
     }
@@ -105,6 +152,7 @@ impl Preferences {
 
     /// Save template source preference.
     pub fn set_template_source(&mut self, template: &str, source: &str) {
+        self.dirty_template_sources.insert(template.to_string());
         self.template_sources
             .insert(template.to_string(), source.to_string());
     }
@@ -186,5 +234,24 @@ mod tests {
         // Verify the file was actually saved
         let loaded = Preferences::load(&project).unwrap();
         assert_eq!(loaded.get_prompt("test"), Some("value"));
+    }
+
+    #[test]
+    fn concurrent_preferences_saves_preserve_all_keys() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut prefs_a = Preferences::load(&project).unwrap();
+        let mut prefs_b = Preferences::load(&project).unwrap();
+
+        prefs_a.set_prompt("mode", "fast");
+        prefs_a.save(&project).unwrap();
+
+        prefs_b.set_skip_behavior("seeds", "skip_only");
+        prefs_b.save(&project).unwrap();
+
+        let loaded = Preferences::load(&project).unwrap();
+        assert_eq!(loaded.get_prompt("mode"), Some("fast"));
+        assert_eq!(loaded.get_skip_behavior("seeds"), Some("skip_only"));
     }
 }

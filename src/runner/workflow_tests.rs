@@ -4318,3 +4318,394 @@ fn dry_run_does_not_record_change_check_baseline() {
     let baseline = runner.snapshot_store_mut().get_baseline(&key, "_last_run");
     assert!(baseline.is_none(), "dry-run must not record baselines");
 }
+
+#[test]
+fn run_with_ui_each_run_change_check_skips_unchanged_and_reruns_after_change() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::SnapshotStore;
+
+    let project_dir = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let lockfile = project_dir.path().join("Cargo.lock");
+    let run_log = project_dir.path().join("runs.log");
+    fs::write(&lockfile, "version = 1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+            workflows:
+              default:
+                steps: [test]
+        "#,
+    )
+    .unwrap();
+
+    let check = Check::Change {
+        name: None,
+        target: "Cargo.lock".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+
+    let mut step = make_step(
+        "test",
+        &format!("echo ran >> {}", run_log.display()),
+        vec![],
+    );
+    step.execution.check = Some(check);
+    step.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("test".to_string(), step);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let sat_path = snap_dir.path().join("satisfaction.json");
+
+    let run_once = |runner: &mut WorkflowRunner<'_>| {
+        let mut ui = MockUI::new();
+        let mut display = MockWorkflowDisplay::new();
+        let mut cache = SatisfactionCache::empty(sat_path.clone());
+        let mut events = EventBus::new();
+        runner
+            .run_with_ui(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: project_dir.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                RunInputs {
+                    gap_checker: None,
+                    state: None,
+                    satisfaction_cache: &mut cache,
+                },
+                RunChannels {
+                    ui: &mut ui,
+                    workflow_display: &mut display,
+                    event_bus: &mut events,
+                },
+                true,
+                &HashMap::new(),
+            )
+            .unwrap()
+    };
+
+    let first = run_once(&mut runner);
+    assert!(first.success);
+    assert!(first.steps[0].actually_executed());
+    assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 1);
+
+    let second = run_once(&mut runner);
+    assert!(second.success);
+    assert!(
+        second.steps[0].was_check_passed(),
+        "second run with unchanged file must pass change check and skip"
+    );
+    assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 1);
+
+    fs::write(&lockfile, "version = 2").unwrap();
+    let third = run_once(&mut runner);
+    assert!(third.success);
+    assert!(
+        third.steps[0].actually_executed(),
+        "third run after file change must execute"
+    );
+    assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 2);
+
+    let fourth = run_once(&mut runner);
+    assert!(fourth.success);
+    assert!(
+        fourth.steps[0].was_check_passed(),
+        "fourth run after updated each_run baseline must skip again"
+    );
+    assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn run_with_ui_first_run_change_check_skips_unchanged_and_reruns_after_change() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::SnapshotStore;
+
+    let project_dir = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let lockfile = project_dir.path().join("Cargo.lock");
+    let run_log = project_dir.path().join("runs.log");
+    fs::write(&lockfile, "version = 1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+            workflows:
+              default:
+                steps: [test]
+        "#,
+    )
+    .unwrap();
+
+    let check = Check::Change {
+        name: None,
+        target: "Cargo.lock".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::FirstRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+
+    let mut step = make_step(
+        "test",
+        &format!("echo ran >> {}", run_log.display()),
+        vec![],
+    );
+    step.execution.check = Some(check);
+    step.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("test".to_string(), step);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let sat_path = snap_dir.path().join("satisfaction.json");
+
+    let run_once = |runner: &mut WorkflowRunner<'_>| {
+        let mut ui = MockUI::new();
+        let mut display = MockWorkflowDisplay::new();
+        let mut cache = SatisfactionCache::empty(sat_path.clone());
+        let mut events = EventBus::new();
+        runner
+            .run_with_ui(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: project_dir.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                RunInputs {
+                    gap_checker: None,
+                    state: None,
+                    satisfaction_cache: &mut cache,
+                },
+                RunChannels {
+                    ui: &mut ui,
+                    workflow_display: &mut display,
+                    event_bus: &mut events,
+                },
+                true,
+                &HashMap::new(),
+            )
+            .unwrap()
+    };
+
+    let first = run_once(&mut runner);
+    assert!(first.success);
+    assert!(first.steps[0].actually_executed());
+
+    let second = run_once(&mut runner);
+    assert!(second.success);
+    assert!(
+        second.steps[0].was_check_passed(),
+        "second run matching first_run baseline must skip"
+    );
+
+    fs::write(&lockfile, "version = 2").unwrap();
+    let third = run_once(&mut runner);
+    assert!(third.success);
+    assert!(
+        third.steps[0].actually_executed(),
+        "third run diverging from first_run baseline must execute"
+    );
+
+    let fourth = run_once(&mut runner);
+    assert!(fourth.success);
+    assert!(
+        fourth.steps[0].actually_executed(),
+        "fourth run still diverging from first_run baseline must still execute"
+    );
+
+    fs::write(&lockfile, "version = 1").unwrap();
+    let fifth = run_once(&mut runner);
+    assert!(fifth.success);
+    assert!(
+        fifth.steps[0].was_check_passed(),
+        "fifth run matching original first_run baseline must skip"
+    );
+}
+
+#[test]
+fn run_with_ui_workflow_scoped_change_check_skips_unchanged() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::SnapshotStore;
+
+    let project_dir = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let lockfile = project_dir.path().join("Cargo.lock");
+    fs::write(&lockfile, "version = 1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+            workflows:
+              ci:
+                steps: [test]
+        "#,
+    )
+    .unwrap();
+
+    let check = Check::Change {
+        name: None,
+        target: "Cargo.lock".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Workflow,
+    };
+
+    let mut step = make_step("test", "exit 0", vec![]);
+    step.execution.check = Some(check);
+    step.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("test".to_string(), step);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let options = RunOptions {
+        workflow: Some("ci".to_string()),
+        ..RunOptions::default()
+    };
+    let ctx = InterpolationContext::new();
+    let sat_path = snap_dir.path().join("satisfaction.json");
+
+    let run_once = |runner: &mut WorkflowRunner<'_>| {
+        let mut ui = MockUI::new();
+        let mut display = MockWorkflowDisplay::new();
+        let mut cache = SatisfactionCache::empty(sat_path.clone());
+        let mut events = EventBus::new();
+        runner
+            .run_with_ui(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: project_dir.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                RunInputs {
+                    gap_checker: None,
+                    state: None,
+                    satisfaction_cache: &mut cache,
+                },
+                RunChannels {
+                    ui: &mut ui,
+                    workflow_display: &mut display,
+                    event_bus: &mut events,
+                },
+                true,
+                &HashMap::new(),
+            )
+            .unwrap()
+    };
+
+    let first = run_once(&mut runner);
+    assert!(first.success);
+    assert!(first.steps[0].actually_executed());
+
+    let second = run_once(&mut runner);
+    assert!(second.success);
+    assert!(
+        second.steps[0].was_check_passed(),
+        "workflow-scoped change check must find workflow baseline recorded after first run"
+    );
+}
+
+#[test]
+fn non_ui_run_evaluates_change_precondition_with_step_context() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::{SnapshotKey, SnapshotStore};
+
+    let project_dir = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    fs::write(project_dir.path().join("lock.txt"), "v1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+            workflows:
+              default:
+                steps: [deploy]
+        "#,
+    )
+    .unwrap();
+
+    let precondition = Check::Change {
+        name: None,
+        target: "lock.txt".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Fail,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+
+    let initial_hash =
+        crate::checks::change::hash_target("lock.txt", &ChangeKind::File, project_dir.path())
+            .unwrap();
+    let mut snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let key = SnapshotKey::project("deploy", precondition.config_hash());
+    snapshot_store.record_baseline(&key, "_last_run", initial_hash, "lock.txt".to_string());
+
+    let mut step = make_step("deploy", "exit 0", vec![]);
+    step.execution.precondition = Some(precondition);
+    let mut steps = HashMap::new();
+    steps.insert("deploy".to_string(), step);
+
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: project_dir.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(result.success);
+
+    fs::write(project_dir.path().join("lock.txt"), "v2").unwrap();
+    let err = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: project_dir.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("changed"),
+        "expected precondition error mentioning change, got: {}",
+        err
+    );
+}

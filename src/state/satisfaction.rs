@@ -13,7 +13,7 @@
 //! The runtime layer is seeded from the persisted layer on startup, updated as
 //! steps are evaluated, and flushed back to disk at the end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -180,6 +180,9 @@ pub struct SatisfactionCache {
     persisted: HashMap<String, SatisfactionRecord>,
     /// Path to the satisfaction.json file.
     path: PathBuf,
+    dirty_runtime: HashSet<String>,
+    invalidated: HashSet<String>,
+    invalidated_all: bool,
 }
 
 impl SatisfactionCache {
@@ -189,6 +192,9 @@ impl SatisfactionCache {
             runtime: HashMap::new(),
             persisted: HashMap::new(),
             path,
+            dirty_runtime: HashSet::new(),
+            invalidated: HashSet::new(),
+            invalidated_all: false,
         }
     }
 
@@ -226,6 +232,9 @@ impl SatisfactionCache {
             runtime: HashMap::new(),
             persisted,
             path,
+            dirty_runtime: HashSet::new(),
+            invalidated: HashSet::new(),
+            invalidated_all: false,
         }
     }
 
@@ -306,6 +315,8 @@ impl SatisfactionCache {
 
     /// Store a satisfaction record in the runtime layer.
     pub fn store(&mut self, step: &str, record: SatisfactionRecord) {
+        self.invalidated.remove(step);
+        self.dirty_runtime.insert(step.to_string());
         self.runtime.insert(step.to_string(), record);
     }
 
@@ -317,36 +328,67 @@ impl SatisfactionCache {
     /// Invalidate a specific step's records from both layers.
     pub fn invalidate(&mut self, step: &str) {
         self.runtime.remove(step);
+        self.dirty_runtime.remove(step);
         self.persisted.remove(step);
+        self.invalidated.insert(step.to_string());
     }
 
     /// Invalidate all records (for `--fresh` mode).
     pub fn invalidate_all(&mut self) {
         self.runtime.clear();
+        self.dirty_runtime.clear();
         self.persisted.clear();
+        self.invalidated.clear();
+        self.invalidated_all = true;
     }
 
     /// Flush the runtime cache to disk as `satisfaction.json`.
     ///
-    /// Merges runtime records into persisted records (runtime wins on conflict),
-    /// then writes the combined result to disk using atomic write.
+    /// Acquires an exclusive file lock, reloads the persisted file to preserve
+    /// concurrent updates, merges runtime records (runtime wins on conflict),
+    /// and writes the combined result atomically.
     pub fn flush(&mut self) -> std::io::Result<()> {
-        // Merge runtime into persisted
-        for (step, record) in &self.runtime {
-            self.persisted.insert(step.clone(), record.clone());
-        }
-
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Atomic write: temp file then rename
+        let lock_name = self
+            .path
+            .file_name()
+            .map(|n| format!(".{}.lock", n.to_string_lossy()))
+            .unwrap_or_else(|| ".satisfaction.json.lock".to_string());
+        let _lock = crate::sys::FileLock::lock_exclusive(&parent.join(lock_name))?;
+
+        let mut merged = if self.invalidated_all {
+            HashMap::new()
+        } else if self.path.exists() {
+            std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|c| serde_json::from_str::<HashMap<String, SatisfactionRecord>>(&c).ok())
+                .unwrap_or_else(|| self.persisted.clone())
+        } else {
+            self.persisted.clone()
+        };
+
+        for step in &self.invalidated {
+            merged.remove(step);
+        }
+        for step in &self.dirty_runtime {
+            if let Some(record) = self.runtime.get(step) {
+                merged.insert(step.clone(), record.clone());
+            }
+        }
+
+        self.persisted = merged;
+
         let content =
             serde_json::to_string_pretty(&self.persisted).map_err(std::io::Error::other)?;
-        let temp_path = self.path.with_extension("json.tmp");
-        std::fs::write(&temp_path, &content)?;
-        std::fs::rename(&temp_path, &self.path)?;
+        crate::sys::write_atomic(&self.path, content.as_bytes())?;
+
+        self.dirty_runtime.clear();
+        self.invalidated.clear();
+        self.invalidated_all = false;
 
         Ok(())
     }
@@ -937,5 +979,84 @@ mod cache_tests {
         // get() with no hash checks should find runtime record
         let result = cache.get("step_a", temp.path(), None, None);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn concurrent_satisfaction_flushes_preserve_all_steps() {
+        use std::sync::{Arc, Barrier};
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("satisfaction.json");
+
+        let mut cache_a = SatisfactionCache::load(path.clone());
+        let mut cache_b = SatisfactionCache::load(path.clone());
+
+        cache_a.store("lint", make_record(true, SatisfactionSource::ChangeCheck));
+        cache_a.flush().unwrap();
+
+        cache_b.store("test", make_record(true, SatisfactionSource::ChangeCheck));
+        cache_b.flush().unwrap();
+
+        let reloaded = SatisfactionCache::load(path.clone());
+        assert!(reloaded.has_record("lint"));
+        assert!(reloaded.has_record("test"));
+
+        let thread_count = 6;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::new();
+        for tid in 0..thread_count {
+            let p = path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut cache = SatisfactionCache::load(p);
+                cache.store(
+                    &format!("step_{}", tid),
+                    make_record(true, SatisfactionSource::ChangeCheck),
+                );
+                cache.flush().unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_cache = SatisfactionCache::load(path);
+        for tid in 0..thread_count {
+            assert!(
+                final_cache.has_record(&format!("step_{}", tid)),
+                "missing concurrent satisfaction record step_{}",
+                tid
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_flush_does_not_overwrite_newer_concurrent_records() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("satisfaction.json");
+
+        let mut cache_a = SatisfactionCache::load(path.clone());
+        cache_a.store("step_1", make_record(true, SatisfactionSource::ChangeCheck));
+        cache_a.flush().unwrap();
+
+        let mut cache_b = SatisfactionCache::load(path.clone());
+        cache_b.store(
+            "step_1",
+            make_record(false, SatisfactionSource::ExecutionCheck),
+        );
+        cache_b.flush().unwrap();
+
+        cache_a.store(
+            "step_2",
+            make_record(true, SatisfactionSource::PresenceCheck),
+        );
+        cache_a.flush().unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let on_disk: HashMap<String, SatisfactionRecord> = serde_json::from_str(&content).unwrap();
+        assert_eq!(on_disk["step_1"].source, SatisfactionSource::ExecutionCheck);
+        assert!(!on_disk["step_1"].satisfied);
+        assert_eq!(on_disk["step_2"].source, SatisfactionSource::PresenceCheck);
     }
 }

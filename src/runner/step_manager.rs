@@ -39,6 +39,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub interactive: bool,
     pub diagnostic_funnel: bool,
     pub project_root: &'a Path,
+    pub workflow_name: &'a str,
     /// YAML-defined env (settings + workflow), pre-merged in priority order.
     /// Step-level env layers and `process_env` are applied on top.
     pub base_env: &'a HashMap<String, String>,
@@ -274,7 +275,9 @@ impl<'a> StepManager<'a> {
             if let Some(check) = self.step.execution.effective_check() {
                 if check.has_named_checks() {
                     let mut evaluator =
-                        CheckEvaluator::new(opts.project_root, context, snapshot_store);
+                        CheckEvaluator::new(opts.project_root, context, snapshot_store)
+                            .with_step(self.step_name)
+                            .with_workflow(opts.workflow_name);
                     let step_named = satisfaction::collect_named_check_results(
                         self.step_name,
                         &check,
@@ -308,6 +311,7 @@ impl<'a> StepManager<'a> {
                 failed_steps,
                 user_skipped_steps,
                 satisfied_steps,
+                workflow_name: Some(opts.workflow_name),
                 unresolved_gaps: &unresolved_gaps,
             };
             engine::evaluate_step(self.step_name, &mut engine_ctx)

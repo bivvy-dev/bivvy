@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -15,6 +15,12 @@ use super::ProjectId;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectIndex {
     pub projects: HashMap<String, ProjectEntry>,
+
+    #[serde(skip)]
+    dirty_projects: HashSet<String>,
+
+    #[serde(skip)]
+    removed_projects: HashSet<String>,
 }
 
 /// Entry for a project in the index.
@@ -55,39 +61,65 @@ impl ProjectIndex {
         Ok(index)
     }
 
-    /// Save the project index using atomic write.
-    ///
-    /// Uses the write-to-temp-then-rename pattern to prevent corruption.
-    pub fn save(&self) -> crate::error::Result<()> {
-        let path = Self::file_path();
+    /// Save the project index using an exclusive file lock and atomic write.
+    pub fn save(&mut self) -> crate::error::Result<()> {
+        self.save_to(&Self::file_path())
+    }
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+    fn save_to(&mut self, path: &std::path::Path) -> crate::error::Result<()> {
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        fs::create_dir_all(parent)?;
+        let _lock = crate::sys::FileLock::lock_exclusive(&parent.join("index.lock"))?;
 
-        let content = serde_yaml::to_string(self).map_err(|e| {
+        let merged = if path.exists() {
+            match fs::read_to_string(path)
+                .ok()
+                .and_then(|c| serde_yaml::from_str::<Self>(&c).ok())
+            {
+                Some(mut disk) => {
+                    for hash in &self.removed_projects {
+                        disk.projects.remove(hash);
+                    }
+                    for hash in &self.dirty_projects {
+                        if let Some(entry) = self.projects.get(hash) {
+                            disk.projects.insert(hash.clone(), entry.clone());
+                        }
+                    }
+                    disk
+                }
+                None => self.clone(),
+            }
+        } else {
+            self.clone()
+        };
+
+        let content = serde_yaml::to_string(&merged).map_err(|e| {
             crate::error::BivvyError::ConfigValidationError {
                 message: format!("Failed to serialize index: {}", e),
             }
         })?;
 
-        // Atomic write: write to temp file, then rename
-        let temp_path = path.with_extension("yml.tmp");
-        fs::write(&temp_path, &content)?;
-        fs::rename(&temp_path, &path)?;
+        crate::sys::write_atomic(path, content.as_bytes())?;
+
+        self.projects = merged.projects;
+        self.dirty_projects.clear();
+        self.removed_projects.clear();
 
         Ok(())
     }
 
     /// Update or add a project to the index.
     pub fn update(&mut self, project_id: &ProjectId) {
+        let hash = project_id.hash().to_string();
         let entry = ProjectEntry {
             path: project_id.path().to_string_lossy().to_string(),
             git_remote: project_id.git_remote().map(String::from),
             name: project_id.name().to_string(),
             last_accessed: Utc::now(),
         };
-        self.projects.insert(project_id.hash().to_string(), entry);
+        self.removed_projects.remove(&hash);
+        self.dirty_projects.insert(hash.clone());
+        self.projects.insert(hash, entry);
     }
 
     /// Remove projects that no longer exist on disk.
@@ -101,6 +133,11 @@ impl ProjectIndex {
             }
             exists
         });
+
+        for hash in &removed {
+            self.dirty_projects.remove(hash);
+            self.removed_projects.insert(hash.clone());
+        }
 
         removed
     }
@@ -223,5 +260,29 @@ mod tests {
         let yaml = serde_yaml::to_string(&entry).unwrap();
         assert!(yaml.contains("project"));
         assert!(yaml.contains("github.com"));
+    }
+
+    #[test]
+    fn concurrent_project_index_saves_preserve_all_projects() {
+        let index_dir = TempDir::new().unwrap();
+        let index_path = index_dir.path().join("index.yml");
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let proj_a = ProjectId::from_path(dir_a.path()).unwrap();
+        let proj_b = ProjectId::from_path(dir_b.path()).unwrap();
+
+        let mut index_a = ProjectIndex::default();
+        let mut index_b = ProjectIndex::default();
+
+        index_a.update(&proj_a);
+        index_a.save_to(&index_path).unwrap();
+
+        index_b.update(&proj_b);
+        index_b.save_to(&index_path).unwrap();
+
+        let reloaded: ProjectIndex =
+            serde_yaml::from_str(&fs::read_to_string(&index_path).unwrap()).unwrap();
+        assert!(reloaded.get(proj_a.hash()).is_some());
+        assert!(reloaded.get(proj_b.hash()).is_some());
     }
 }

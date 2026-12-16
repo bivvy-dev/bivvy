@@ -80,7 +80,7 @@ pub fn hash_glob(pattern: &str, project_root: &Path, size_limit: &SizeLimit) -> 
             .strip_prefix(project_root)
             .unwrap_or(path)
             .to_string_lossy()
-            .to_string();
+            .replace('\\', "/");
         match std::fs::read(path) {
             Ok(contents) => entries.push((rel, contents)),
             Err(e) => return HashResult::Error(format!("Cannot read {}: {}", path.display(), e)),

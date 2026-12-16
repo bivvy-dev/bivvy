@@ -154,6 +154,7 @@ impl<'a> WorkflowRunner<'a> {
                 interactive,
                 diagnostic_funnel: options.diagnostic_funnel,
                 project_root,
+                workflow_name,
                 base_env,
                 process_env,
                 force_steps: &options.force,

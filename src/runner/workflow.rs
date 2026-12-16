@@ -249,7 +249,9 @@ impl<'a> WorkflowRunner<'a> {
             // Evaluate precondition using the new CheckEvaluator (never bypassed by --force)
             if let Some(precondition) = step.execution.effective_precondition() {
                 let mut evaluator =
-                    CheckEvaluator::new(project_root, context, &mut self.snapshot_store);
+                    CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
+                        .with_step(step_name)
+                        .with_workflow(workflow_name);
                 let precond_result = evaluator.evaluate(&precondition);
                 if !precond_result.passed_check() {
                     return Err(BivvyError::StepExecutionError {

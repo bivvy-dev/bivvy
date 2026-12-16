@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,6 +27,15 @@ pub struct StateStore {
 
     /// State for each step.
     pub steps: HashMap<String, StepState>,
+
+    #[serde(skip)]
+    dirty_steps: HashSet<String>,
+
+    #[serde(skip)]
+    cleared_steps: HashSet<String>,
+
+    #[serde(skip)]
+    cleared_all: bool,
 }
 
 /// Project information stored in state.
@@ -101,6 +110,9 @@ impl StateStore {
                 name: project_id.name().to_string(),
             },
             steps: HashMap::new(),
+            dirty_steps: HashSet::new(),
+            cleared_steps: HashSet::new(),
+            cleared_all: false,
         }
     }
 
@@ -175,27 +187,52 @@ impl StateStore {
         baselines
     }
 
-    /// Save state to disk using atomic write.
-    ///
-    /// Uses the write-to-temp-then-rename pattern to prevent corruption
-    /// if the process crashes or loses power during the write operation.
-    /// This ensures state files are never partially written.
-    pub fn save(&self, project_id: &ProjectId) -> crate::error::Result<()> {
+    /// Save state to disk using an exclusive file lock and atomic write.
+    pub fn save(&mut self, project_id: &ProjectId) -> crate::error::Result<()> {
         let dir = Self::state_dir(project_id);
         fs::create_dir_all(&dir)?;
 
+        let _lock = crate::sys::FileLock::lock_exclusive(&dir.join("state.lock"))?;
+
         let path = Self::state_file(project_id);
-        let content = serde_yaml::to_string(self).map_err(|e| {
+        let merged = if !self.cleared_all && path.exists() {
+            match fs::read_to_string(&path)
+                .ok()
+                .and_then(|c| serde_yaml::from_str::<Self>(&c).ok())
+            {
+                Some(mut disk) => {
+                    if disk.version < Self::CURRENT_VERSION {
+                        disk.migrate();
+                    }
+                    for step in &self.cleared_steps {
+                        disk.steps.remove(step);
+                    }
+                    for step in &self.dirty_steps {
+                        if let Some(step_state) = self.steps.get(step) {
+                            disk.steps.insert(step.clone(), step_state.clone());
+                        }
+                    }
+                    disk
+                }
+                None => self.clone(),
+            }
+        } else {
+            self.clone()
+        };
+
+        let content = serde_yaml::to_string(&merged).map_err(|e| {
             crate::error::BivvyError::ConfigValidationError {
                 message: format!("Failed to serialize state: {}", e),
             }
         })?;
 
-        // Atomic write: write to temp file, then rename
-        // This prevents corruption if process crashes mid-write
-        let temp_path = path.with_extension("yml.tmp");
-        fs::write(&temp_path, &content)?;
-        fs::rename(&temp_path, &path)?;
+        crate::sys::write_atomic(&path, content.as_bytes())?;
+
+        self.steps = merged.steps;
+        self.version = merged.version;
+        self.dirty_steps.clear();
+        self.cleared_steps.clear();
+        self.cleared_all = false;
 
         Ok(())
     }
@@ -207,6 +244,8 @@ impl StateStore {
 
     /// Update state for a step.
     pub fn update_step(&mut self, name: &str, state: StepState) {
+        self.cleared_steps.remove(name);
+        self.dirty_steps.insert(name.to_string());
         self.steps.insert(name.to_string(), state);
     }
 
@@ -225,6 +264,8 @@ impl StateStore {
             duration_ms: Some(duration.as_millis() as u64),
             watches_hash: None,
         };
+        self.cleared_steps.remove(step);
+        self.dirty_steps.insert(step.to_string());
         self.steps.insert(step.to_string(), state);
     }
 
@@ -243,11 +284,16 @@ impl StateStore {
 
     /// Clear state for a specific step.
     pub fn clear_step(&mut self, step: &str) {
+        self.dirty_steps.remove(step);
+        self.cleared_steps.insert(step.to_string());
         self.steps.remove(step);
     }
 
     /// Clear all step states.
     pub fn clear_all_steps(&mut self) {
+        self.dirty_steps.clear();
+        self.cleared_steps.clear();
+        self.cleared_all = true;
         self.steps.clear();
     }
 
@@ -368,6 +414,119 @@ mod tests {
         assert_eq!(
             loaded.get_step("test_step").unwrap().status,
             StepStatus::Success
+        );
+    }
+
+    #[test]
+    fn concurrent_state_saves_preserve_all_steps_without_corruption() {
+        use std::sync::{Arc, Barrier};
+
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let (mut state_a, _) = StateStore::load(&project).unwrap();
+        let (mut state_b, _) = StateStore::load(&project).unwrap();
+
+        state_a.record_step_result(
+            "lint",
+            StepStatus::Success,
+            std::time::Duration::from_millis(10),
+        );
+        state_a.save(&project).unwrap();
+
+        state_b.record_step_result(
+            "test",
+            StepStatus::Success,
+            std::time::Duration::from_millis(20),
+        );
+        state_b.save(&project).unwrap();
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        assert_eq!(
+            reloaded.get_step("lint").map(|s| s.status),
+            Some(StepStatus::Success)
+        );
+        assert_eq!(
+            reloaded.get_step("test").map(|s| s.status),
+            Some(StepStatus::Success)
+        );
+
+        let thread_count = 6;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::new();
+        for tid in 0..thread_count {
+            let p = ProjectId::from_path(temp.path()).unwrap();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let (mut s, _) = StateStore::load(&p).unwrap();
+                s.record_step_result(
+                    &format!("step_{}", tid),
+                    StepStatus::Success,
+                    std::time::Duration::from_millis(tid as u64),
+                );
+                s.save(&p).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let (final_state, _) = StateStore::load(&project).unwrap();
+        for tid in 0..thread_count {
+            assert_eq!(
+                final_state
+                    .get_step(&format!("step_{}", tid))
+                    .map(|s| s.status),
+                Some(StepStatus::Success),
+                "missing concurrent step_{}",
+                tid
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_state_save_does_not_replay_clear_all_or_stale_updates() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut state_a = StateStore::new(&project);
+        state_a.clear_all_steps();
+        state_a.record_step_result(
+            "a",
+            StepStatus::Success,
+            std::time::Duration::from_millis(5),
+        );
+        state_a.save(&project).unwrap();
+
+        let (mut state_b, _) = StateStore::load(&project).unwrap();
+        state_b.record_step_result("a", StepStatus::Failed, std::time::Duration::from_millis(9));
+        state_b.record_step_result(
+            "b",
+            StepStatus::Success,
+            std::time::Duration::from_millis(3),
+        );
+        state_b.save(&project).unwrap();
+
+        state_a.record_step_result(
+            "c",
+            StepStatus::Success,
+            std::time::Duration::from_millis(1),
+        );
+        state_a.save(&project).unwrap();
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        assert_eq!(
+            reloaded.get_step("a").map(|s| s.status),
+            Some(StepStatus::Failed)
+        );
+        assert_eq!(
+            reloaded.get_step("b").map(|s| s.status),
+            Some(StepStatus::Success)
+        );
+        assert_eq!(
+            reloaded.get_step("c").map(|s| s.status),
+            Some(StepStatus::Success)
         );
     }
 }

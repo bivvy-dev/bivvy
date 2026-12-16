@@ -188,14 +188,17 @@ impl<'a> CheckEvaluator<'a> {
                     return;
                 };
 
-                if *baseline == super::BaselineConfig::FirstRun
-                    && self.snapshots.get_baseline(&key, &baseline_name).is_some()
-                {
-                    return;
+                if *baseline == super::BaselineConfig::FirstRun {
+                    self.snapshots.record_baseline_if_absent(
+                        &key,
+                        &baseline_name,
+                        hash,
+                        resolved_target,
+                    );
+                } else {
+                    self.snapshots
+                        .record_baseline(&key, &baseline_name, hash, resolved_target);
                 }
-
-                self.snapshots
-                    .record_baseline(&key, &baseline_name, hash, resolved_target);
             }
             Check::All { checks, .. } | Check::Any { checks, .. } => {
                 for c in checks {
@@ -286,7 +289,7 @@ impl<'a> CheckEvaluator<'a> {
         // Determine baseline name and get stored hash
         let baseline_name = self.resolve_baseline_name(baseline, baseline_snapshot.as_deref());
         let baseline_hash = if let Some(git_ref) = baseline_git {
-            self.get_git_baseline(target, git_ref)
+            self.get_git_baseline(target, *kind, git_ref)
         } else {
             self.get_snapshot_baseline(&baseline_name, scope, &check.config_hash())
         };
@@ -327,24 +330,226 @@ impl<'a> CheckEvaluator<'a> {
         self.snapshots.get_baseline(&key, baseline_name)
     }
 
-    /// Get a baseline hash from a git ref.
-    ///
-    /// Uses `git show <ref>:<path>` to get file content at that ref,
-    /// then hashes it for comparison.
-    fn get_git_baseline(&self, target: &str, git_ref: &str) -> Option<String> {
+    fn get_git_baseline(
+        &self,
+        target: &str,
+        kind: super::ChangeKind,
+        git_ref: &str,
+    ) -> Option<String> {
+        match kind {
+            super::ChangeKind::File => self.get_git_file_baseline(target, git_ref),
+            super::ChangeKind::Glob => self.get_git_glob_baseline(target, git_ref),
+            super::ChangeKind::Command => None,
+        }
+    }
+
+    fn resolve_git_tree(&self, git_ref: &str) -> Option<String> {
         let output = std::process::Command::new("git")
-            .args(["show", &format!("{}:{}", git_ref, target)])
+            .args([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{tree}}", git_ref),
+            ])
             .current_dir(self.project_root)
             .output()
             .ok()?;
 
-        if output.status.success() {
-            use sha2::{Digest, Sha256};
-            let hash = Sha256::digest(&output.stdout);
-            Some(format!("sha256:{}", hex::encode(hash)))
-        } else {
-            None
+        if !output.status.success() {
+            return None;
         }
+
+        let tree = String::from_utf8(output.stdout).ok()?;
+        let trimmed = tree.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn normalize_git_relative_target(&self, target: &str) -> Option<String> {
+        let rel = if Path::new(target).is_absolute() {
+            Path::new(target)
+                .strip_prefix(self.project_root)
+                .ok()?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            target.to_string()
+        };
+
+        let mut normalized = rel.replace('\\', "/");
+        while let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_string();
+        }
+        if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
+    }
+
+    fn get_git_file_baseline(&self, target: &str, git_ref: &str) -> Option<String> {
+        let tree = self.resolve_git_tree(git_ref)?;
+        let rel = self.normalize_git_relative_target(target)?;
+        let output = std::process::Command::new("git")
+            .args(["cat-file", "blob", &format!("{}:./{}", tree, rel)])
+            .current_dir(self.project_root)
+            .output()
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(&output.stdout);
+        Some(format!("sha256:{}", hex::encode(hash)))
+    }
+
+    fn get_git_glob_baseline(&self, pattern: &str, git_ref: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        let tree = self.resolve_git_tree(git_ref)?;
+        let rel_pattern = self.normalize_git_relative_target(pattern)?;
+
+        let ls_output = Command::new("git")
+            .args(["ls-tree", "-r", "-z", &tree])
+            .current_dir(self.project_root)
+            .output()
+            .ok()?;
+
+        if !ls_output.status.success() {
+            return None;
+        }
+
+        let mut matched: Vec<(String, String)> = Vec::new();
+        for record in ls_output.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let Ok(meta) = std::str::from_utf8(&record[..tab_pos]) else {
+                continue;
+            };
+            let Ok(path) = std::str::from_utf8(&record[tab_pos + 1..]) else {
+                continue;
+            };
+
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(obj_type), Some(oid)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+
+            if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+                continue;
+            }
+
+            if crate::sys::glob_match_path(&rel_pattern, path) {
+                matched.push((path.to_string(), oid.to_string()));
+            }
+        }
+
+        if matched.is_empty() {
+            return None;
+        }
+
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch"])
+            .current_dir(self.project_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+
+        std::thread::scope(|scope| {
+            let oids: Vec<&str> = matched.iter().map(|(_, oid)| oid.as_str()).collect();
+            let writer = scope.spawn(move || -> std::io::Result<()> {
+                for oid in oids {
+                    writeln!(stdin, "{}", oid)?;
+                }
+                stdin.flush()
+            });
+
+            let mut reader = BufReader::new(stdout);
+            let mut hasher = Sha256::new();
+            let mut header = String::new();
+            let mut buf = [0u8; 8192];
+            let mut ok = true;
+
+            for (hash_key, expected_oid) in &matched {
+                header.clear();
+                match reader.read_line(&mut header) {
+                    Ok(n) if n > 0 => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                let mut parts = header.trim_end_matches(['\r', '\n']).split(' ');
+                let (Some(oid), Some(obj_type), Some(size_str), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    ok = false;
+                    break;
+                };
+                if oid != expected_oid || obj_type != "blob" {
+                    ok = false;
+                    break;
+                }
+                let Ok(mut remaining) = size_str.parse::<u64>() else {
+                    ok = false;
+                    break;
+                };
+
+                hasher.update(hash_key.as_bytes());
+                while remaining > 0 {
+                    let chunk_len = remaining.min(buf.len() as u64) as usize;
+                    if reader.read_exact(&mut buf[..chunk_len]).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    hasher.update(&buf[..chunk_len]);
+                    remaining -= chunk_len as u64;
+                }
+                if !ok {
+                    break;
+                }
+
+                let mut trailing_newline = [0u8; 1];
+                if reader.read_exact(&mut trailing_newline).is_err() || trailing_newline[0] != b'\n'
+                {
+                    ok = false;
+                    break;
+                }
+            }
+
+            drop(reader);
+            if !ok {
+                let _ = child.kill();
+            }
+            let write_ok = writer.join().ok().and_then(|r| r.ok()).is_some();
+            let wait_ok = child.wait().ok().is_some_and(|s| s.success());
+
+            if ok && write_ok && wait_ok {
+                Some(format!("sha256:{}", hex::encode(hasher.finalize())))
+            } else {
+                None
+            }
+        })
     }
 
     /// Construct a snapshot key from the current step context.
@@ -1818,5 +2023,260 @@ mod tests {
         // Falls back to project scope, finds baseline, file unchanged - satisfied (skip)
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("failed to execute git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+        run(&["config", "commit.gpgsign", "false"]);
+    }
+
+    fn git_commit_all(dir: &Path, message: &str) {
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("failed to execute git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["add", "-A"]);
+        run(&["commit", "--no-verify", "-m", message]);
+    }
+
+    #[test]
+    fn evaluator_change_git_baseline_glob_unchanged_passes() {
+        let repo = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("src/sub")).unwrap();
+        fs::write(repo.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.path().join("src/sub/b.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(repo.path().join("README.md"), "# readme\n").unwrap();
+        git_commit_all(repo.path(), "initial");
+
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(repo.path(), &ctx, &mut store).with_step("test");
+
+        let check = Check::Change {
+            name: None,
+            target: "src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        let result = eval.evaluate(&check);
+        assert_eq!(
+            result.outcome,
+            CheckOutcome::Passed,
+            "unchanged glob against HEAD must pass, got {:?} ({})",
+            result.outcome,
+            result.description
+        );
+    }
+
+    #[test]
+    fn evaluator_change_git_baseline_glob_detects_modify_add_delete_and_ignores_unrelated() {
+        let repo = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("src/sub")).unwrap();
+        fs::write(repo.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.path().join("src/sub/b.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(repo.path().join("README.md"), "# readme\n").unwrap();
+        git_commit_all(repo.path(), "initial");
+
+        let check = Check::Change {
+            name: None,
+            target: "src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(repo.path(), &ctx, &mut store).with_step("test");
+
+        fs::write(repo.path().join("README.md"), "# edited readme\n").unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Passed);
+
+        fs::write(repo.path().join("src/a.rs"), "pub fn a() { 1 }\n").unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Failed);
+
+        fs::write(repo.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Passed);
+
+        fs::write(repo.path().join("src/c.rs"), "pub fn c() {}\n").unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Failed);
+        fs::remove_file(repo.path().join("src/c.rs")).unwrap();
+
+        fs::remove_file(repo.path().join("src/sub/b.rs")).unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Failed);
+    }
+
+    #[test]
+    fn evaluator_change_git_baseline_glob_works_in_monorepo_subdirectory() {
+        let repo = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("crates/app/src")).unwrap();
+        fs::write(repo.path().join("root.rs"), "fn root() {}\n").unwrap();
+        fs::write(
+            repo.path().join("crates/app/src/lib.rs"),
+            "pub fn app() {}\n",
+        )
+        .unwrap();
+        git_commit_all(repo.path(), "initial");
+
+        let subdir = repo.path().join("crates/app");
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(&subdir, &ctx, &mut store).with_step("test");
+
+        let check = Check::Change {
+            name: None,
+            target: "src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Passed);
+
+        fs::write(subdir.join("src/lib.rs"), "pub fn app() { 2 }\n").unwrap();
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Failed);
+    }
+
+    #[test]
+    fn evaluator_change_git_baseline_single_file_and_command() {
+        let repo = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::write(repo.path().join("Cargo.lock"), "v1\n").unwrap();
+        git_commit_all(repo.path(), "initial");
+
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(repo.path(), &ctx, &mut store).with_step("build");
+
+        let file_check = Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        assert_eq!(eval.evaluate(&file_check).outcome, CheckOutcome::Passed);
+
+        fs::write(repo.path().join("Cargo.lock"), "v2\n").unwrap();
+        assert_eq!(eval.evaluate(&file_check).outcome, CheckOutcome::Failed);
+
+        let cmd_check = Check::Change {
+            name: None,
+            target: "echo hello".to_string(),
+            kind: ChangeKind::Command,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        assert!(matches!(
+            eval.evaluate(&cmd_check).outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
+    }
+
+    #[test]
+    fn evaluator_change_git_baseline_glob_handles_empty_files_dot_prefix_and_invalid_ref() {
+        let repo = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/empty.rs"), "").unwrap();
+        fs::write(repo.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        git_commit_all(repo.path(), "Initial commit");
+
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(repo.path(), &ctx, &mut store).with_step("test");
+
+        let dot_prefix_check = Check::Change {
+            name: None,
+            target: "./src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        assert_eq!(
+            eval.evaluate(&dot_prefix_check).outcome,
+            CheckOutcome::Passed
+        );
+
+        let bad_ref_check = Check::Change {
+            name: None,
+            target: "src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("nonexistent-ref".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        assert!(matches!(
+            eval.evaluate(&bad_ref_check).outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
     }
 }

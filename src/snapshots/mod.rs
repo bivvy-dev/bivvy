@@ -8,7 +8,7 @@
 //! Snapshots are stored per-project in `~/.bivvy/projects/{project_hash}/snapshots/`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Describes what happened when a baseline was recorded.
@@ -127,6 +127,18 @@ pub struct BaselineEvent {
     pub change: BaselineChange,
 }
 
+struct DirtyBaselineOp {
+    entry: BaselineEntry,
+    if_absent: bool,
+}
+
+struct DirtySnapshotOps {
+    step: String,
+    scope: String,
+    upserts: HashMap<String, DirtyBaselineOp>,
+    deletes: HashSet<String>,
+}
+
 /// Manages baseline hashes for change check comparisons.
 ///
 /// The store reads/writes YAML files in a snapshots directory.
@@ -136,6 +148,8 @@ pub struct SnapshotStore {
     dir: PathBuf,
     /// In-memory cache of loaded snapshot data.
     cache: HashMap<String, SnapshotData>,
+    /// Pending mutations per snapshot file, merged under lock on save.
+    dirty: HashMap<String, DirtySnapshotOps>,
     /// Pending baseline changes for event emission.
     pending_events: Vec<BaselineEvent>,
 }
@@ -146,6 +160,7 @@ impl SnapshotStore {
         Self {
             dir: dir.into(),
             cache: HashMap::new(),
+            dirty: HashMap::new(),
             pending_events: Vec::new(),
         }
     }
@@ -160,6 +175,7 @@ impl SnapshotStore {
         Self {
             dir: PathBuf::new(),
             cache: HashMap::new(),
+            dirty: HashMap::new(),
             pending_events: Vec::new(),
         }
     }
@@ -230,16 +246,89 @@ impl SnapshotStore {
             });
         }
 
-        data.baselines.insert(
+        let entry = BaselineEntry {
+            hash,
+            captured_at: now_iso8601(),
+            target,
+        };
+        data.baselines
+            .insert(baseline_name.to_string(), entry.clone());
+
+        let dirty_ops = self
+            .dirty
+            .entry(key.filename())
+            .or_insert_with(|| DirtySnapshotOps {
+                step: key.step_name.clone(),
+                scope: key.scope.clone(),
+                upserts: HashMap::new(),
+                deletes: HashSet::new(),
+            });
+        dirty_ops.deletes.remove(baseline_name);
+        dirty_ops.upserts.insert(
             baseline_name.to_string(),
-            BaselineEntry {
-                hash,
-                captured_at: now_iso8601(),
-                target,
+            DirtyBaselineOp {
+                entry,
+                if_absent: false,
             },
         );
 
         change
+    }
+
+    pub fn record_baseline_if_absent(
+        &mut self,
+        key: &SnapshotKey,
+        baseline_name: &str,
+        hash: String,
+        target: String,
+    ) -> BaselineChange {
+        self.ensure_loaded(key);
+        let filename = key.filename();
+        let data = self.cache.entry(filename).or_insert_with(|| SnapshotData {
+            step: key.step_name.clone(),
+            scope: key.scope.clone(),
+            baselines: HashMap::new(),
+        });
+
+        if data.baselines.contains_key(baseline_name) {
+            return BaselineChange::Unchanged;
+        }
+
+        self.pending_events.push(BaselineEvent {
+            step: key.step_name.clone(),
+            target: target.clone(),
+            hash: hash.clone(),
+            scope: key.scope.clone(),
+            change: BaselineChange::Established,
+        });
+
+        let entry = BaselineEntry {
+            hash,
+            captured_at: now_iso8601(),
+            target,
+        };
+        data.baselines
+            .insert(baseline_name.to_string(), entry.clone());
+
+        let dirty_ops = self
+            .dirty
+            .entry(key.filename())
+            .or_insert_with(|| DirtySnapshotOps {
+                step: key.step_name.clone(),
+                scope: key.scope.clone(),
+                upserts: HashMap::new(),
+                deletes: HashSet::new(),
+            });
+        dirty_ops.deletes.remove(baseline_name);
+        dirty_ops.upserts.insert(
+            baseline_name.to_string(),
+            DirtyBaselineOp {
+                entry,
+                if_absent: true,
+            },
+        );
+
+        BaselineChange::Established
     }
 
     /// Drain pending baseline change events.
@@ -281,22 +370,77 @@ impl SnapshotStore {
     pub fn delete_named(&mut self, slug: &str) -> bool {
         self.load_all();
         let mut found = false;
-        for data in self.cache.values_mut() {
+        for (filename, data) in &mut self.cache {
             if data.baselines.remove(slug).is_some() {
+                let dirty_ops =
+                    self.dirty
+                        .entry(filename.clone())
+                        .or_insert_with(|| DirtySnapshotOps {
+                            step: data.step.clone(),
+                            scope: data.scope.clone(),
+                            upserts: HashMap::new(),
+                            deletes: HashSet::new(),
+                        });
+                dirty_ops.upserts.remove(slug);
+                dirty_ops.deletes.insert(slug.to_string());
                 found = true;
             }
         }
         found
     }
 
-    /// Save all modified data to disk.
-    pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        for (filename, data) in &self.cache {
-            let path = self.dir.join(filename);
-            let yaml = serde_yaml::to_string(data).map_err(std::io::Error::other)?;
-            std::fs::write(path, yaml)?;
+    /// Save all modified data to disk using an exclusive file lock and atomic rename.
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
         }
+
+        std::fs::create_dir_all(&self.dir)?;
+        let _lock = crate::sys::FileLock::lock_exclusive(&self.dir.join(".lock"))?;
+
+        let mut updated_cache = Vec::with_capacity(self.dirty.len());
+        for (filename, ops) in &self.dirty {
+            let path = self.dir.join(filename);
+            let mut merged = if path.exists() {
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|contents| serde_yaml::from_str::<SnapshotData>(&contents).ok())
+                    .unwrap_or_else(|| SnapshotData {
+                        step: ops.step.clone(),
+                        scope: ops.scope.clone(),
+                        baselines: HashMap::new(),
+                    })
+            } else {
+                SnapshotData {
+                    step: ops.step.clone(),
+                    scope: ops.scope.clone(),
+                    baselines: HashMap::new(),
+                }
+            };
+
+            for slug in &ops.deletes {
+                merged.baselines.remove(slug);
+            }
+            for (name, op) in &ops.upserts {
+                if op.if_absent {
+                    merged
+                        .baselines
+                        .entry(name.clone())
+                        .or_insert_with(|| op.entry.clone());
+                } else {
+                    merged.baselines.insert(name.clone(), op.entry.clone());
+                }
+            }
+
+            let yaml = serde_yaml::to_string(&merged).map_err(std::io::Error::other)?;
+            crate::sys::write_atomic(&path, yaml.as_bytes())?;
+            updated_cache.push((filename.clone(), merged));
+        }
+
+        for (filename, merged) in updated_cache {
+            self.cache.insert(filename, merged);
+        }
+        self.dirty.clear();
         Ok(())
     }
 
@@ -597,5 +741,255 @@ mod tests {
         let mut store = SnapshotStore::new(temp.path());
         let named = store.list_named();
         assert!(named.is_empty());
+    }
+
+    #[test]
+    fn concurrent_stores_do_not_lose_baselines() {
+        let temp = TempDir::new().unwrap();
+        let key = test_key();
+
+        let mut store_a = SnapshotStore::new(temp.path());
+        let mut store_b = SnapshotStore::new(temp.path());
+
+        assert!(store_a.get_baseline(&key, "snap_a").is_none());
+        assert!(store_b.get_baseline(&key, "snap_b").is_none());
+
+        store_a.capture_named(
+            &key,
+            "snap_a",
+            "sha256:aaa".to_string(),
+            "a.lock".to_string(),
+        );
+        store_a.save().unwrap();
+
+        store_b.capture_named(
+            &key,
+            "snap_b",
+            "sha256:bbb".to_string(),
+            "b.lock".to_string(),
+        );
+        store_b.save().unwrap();
+
+        let mut reloaded = SnapshotStore::new(temp.path());
+        assert_eq!(
+            reloaded.get_baseline(&key, "snap_a"),
+            Some("sha256:aaa".to_string())
+        );
+        assert_eq!(
+            reloaded.get_baseline(&key, "snap_b"),
+            Some("sha256:bbb".to_string())
+        );
+    }
+
+    #[test]
+    fn read_only_lookup_does_not_clobber_other_writers_baseline() {
+        let temp = TempDir::new().unwrap();
+        let key_other = SnapshotKey::project("other_step", "cfg1");
+        let key_own = SnapshotKey::project("own_step", "cfg2");
+
+        let mut store_a = SnapshotStore::new(temp.path());
+        assert!(store_a.get_baseline(&key_other, "_last_run").is_none());
+
+        let mut store_b = SnapshotStore::new(temp.path());
+        store_b.record_baseline(
+            &key_other,
+            "_last_run",
+            "sha256:from_b".to_string(),
+            "other.lock".to_string(),
+        );
+        store_b.save().unwrap();
+
+        store_a.record_baseline(
+            &key_own,
+            "_last_run",
+            "sha256:from_a".to_string(),
+            "own.lock".to_string(),
+        );
+        store_a.save().unwrap();
+
+        let mut reloaded = SnapshotStore::new(temp.path());
+        assert_eq!(
+            reloaded.get_baseline(&key_other, "_last_run"),
+            Some("sha256:from_b".to_string())
+        );
+        assert_eq!(
+            reloaded.get_baseline(&key_own, "_last_run"),
+            Some("sha256:from_a".to_string())
+        );
+    }
+
+    #[test]
+    fn concurrent_threads_saving_snapshots_preserve_all_entries_without_corruption() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Barrier,
+        };
+
+        let temp = TempDir::new().unwrap();
+        let dir = Arc::new(temp.path().to_path_buf());
+        let key = test_key();
+        let thread_count = 6;
+        let iters = 10;
+        let barrier = Arc::new(Barrier::new(thread_count + 1));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reader_dir = Arc::clone(&dir);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader_done = Arc::clone(&done);
+        let reader_file = dir.join(key.filename());
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Relaxed) {
+                if let Ok(contents) = std::fs::read_to_string(&reader_file) {
+                    let parsed: Result<SnapshotData, _> = serde_yaml::from_str(&contents);
+                    assert!(
+                        parsed.is_ok(),
+                        "reader observed corrupt YAML in {}: {:?}\n{}",
+                        reader_dir.display(),
+                        parsed.err(),
+                        contents
+                    );
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        for tid in 0..thread_count {
+            let d = Arc::clone(&dir);
+            let b = Arc::clone(&barrier);
+            let k = key.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..iters {
+                    let mut store = SnapshotStore::new((*d).clone());
+                    let slug = format!("t{}_i{}", tid, iter);
+                    let hash = format!("sha256:{}_{}", tid, iter);
+                    store.capture_named(&k, &slug, hash, "Gemfile.lock".to_string());
+                    store.save().unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let mut final_store = SnapshotStore::new(temp.path());
+        for tid in 0..thread_count {
+            for iter in 0..iters {
+                let slug = format!("t{}_i{}", tid, iter);
+                let expected = format!("sha256:{}_{}", tid, iter);
+                assert_eq!(
+                    final_store.get_baseline(&key, &slug),
+                    Some(expected),
+                    "missing baseline {}",
+                    slug
+                );
+            }
+        }
+
+        for entry in std::fs::read_dir(temp.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {}", name);
+        }
+    }
+
+    #[test]
+    fn delete_named_persists_without_clobbering_concurrent_addition() {
+        let temp = TempDir::new().unwrap();
+        let key = test_key();
+
+        let mut initial = SnapshotStore::new(temp.path());
+        initial.capture_named(&key, "old", "sha256:old".to_string(), "a.lock".to_string());
+        initial.save().unwrap();
+
+        let mut deleter = SnapshotStore::new(temp.path());
+        assert!(deleter.delete_named("old"));
+
+        let mut adder = SnapshotStore::new(temp.path());
+        adder.capture_named(&key, "new", "sha256:new".to_string(), "a.lock".to_string());
+        adder.save().unwrap();
+
+        deleter.save().unwrap();
+
+        let mut reloaded = SnapshotStore::new(temp.path());
+        assert!(reloaded.get_baseline(&key, "old").is_none());
+        assert_eq!(
+            reloaded.get_baseline(&key, "new"),
+            Some("sha256:new".to_string())
+        );
+    }
+
+    #[test]
+    fn concurrent_first_run_baseline_does_not_overwrite_established_value() {
+        let temp = TempDir::new().unwrap();
+        let key = test_key();
+
+        let mut store_a = SnapshotStore::new(temp.path());
+        let mut store_b = SnapshotStore::new(temp.path());
+
+        assert!(store_a.get_baseline(&key, "_first_run").is_none());
+        assert!(store_b.get_baseline(&key, "_first_run").is_none());
+
+        store_a.record_baseline_if_absent(
+            &key,
+            "_first_run",
+            "sha256:first".to_string(),
+            "Gemfile.lock".to_string(),
+        );
+        store_a.save().unwrap();
+
+        store_b.record_baseline_if_absent(
+            &key,
+            "_first_run",
+            "sha256:second".to_string(),
+            "Gemfile.lock".to_string(),
+        );
+        store_b.save().unwrap();
+
+        let mut reloaded = SnapshotStore::new(temp.path());
+        assert_eq!(
+            reloaded.get_baseline(&key, "_first_run"),
+            Some("sha256:first".to_string())
+        );
+    }
+
+    #[test]
+    fn repeated_save_does_not_replay_stale_snapshot_mutations() {
+        let temp = TempDir::new().unwrap();
+        let key = test_key();
+
+        let mut store_a = SnapshotStore::new(temp.path());
+        store_a.capture_named(
+            &key,
+            "v1",
+            "sha256:from_a".to_string(),
+            "a.lock".to_string(),
+        );
+        store_a.save().unwrap();
+
+        let mut store_b = SnapshotStore::new(temp.path());
+        store_b.capture_named(
+            &key,
+            "v1",
+            "sha256:from_b".to_string(),
+            "a.lock".to_string(),
+        );
+        store_b.save().unwrap();
+
+        store_a.capture_named(&key, "v2", "sha256:v2".to_string(), "a.lock".to_string());
+        store_a.save().unwrap();
+
+        let mut reloaded = SnapshotStore::new(temp.path());
+        assert_eq!(
+            reloaded.get_baseline(&key, "v1"),
+            Some("sha256:from_b".to_string())
+        );
+        assert_eq!(
+            reloaded.get_baseline(&key, "v2"),
+            Some("sha256:v2".to_string())
+        );
     }
 }

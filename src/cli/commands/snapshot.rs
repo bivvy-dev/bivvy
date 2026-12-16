@@ -207,6 +207,14 @@ impl SnapshotCommand {
                 .unwrap_or_else(|| config.steps.keys().cloned().collect())
         };
 
+        let active_workflow = if let Some(ref wf) = workflow_filter {
+            Some(wf.as_str())
+        } else if step_filter.is_none() && config.workflows.contains_key("default") {
+            Some("default")
+        } else {
+            None
+        };
+
         let mut captured = 0;
         for step_name in &step_names {
             let Some(step_config) = config.steps.get(step_name) else {
@@ -216,12 +224,23 @@ impl SnapshotCommand {
             // Find change checks on this step
             let checks = collect_change_checks(step_config);
             for check in &checks {
-                let Check::Change { target, kind, .. } = check else {
+                let Check::Change {
+                    target,
+                    kind,
+                    scope,
+                    ..
+                } = check
+                else {
                     continue;
                 };
 
                 let config_hash = check.config_hash();
-                let key = SnapshotKey::project(step_name.as_str(), &config_hash);
+                let key = match (scope, active_workflow) {
+                    (crate::checks::SnapshotScope::Workflow, Some(wf)) => {
+                        SnapshotKey::workflow(step_name.as_str(), wf, &config_hash)
+                    }
+                    _ => SnapshotKey::project(step_name.as_str(), &config_hash),
+                };
 
                 // Hash the target
                 match change::hash_target(target, kind, &self.project_root) {
@@ -319,6 +338,9 @@ fn collect_change_checks(step: &crate::config::StepConfig) -> Vec<Check> {
     for check in &step.execution.checks {
         collect_change_checks_recursive(check, &mut checks);
     }
+    if let Some(ref precondition) = step.execution.precondition {
+        collect_change_checks_recursive(precondition, &mut checks);
+    }
 
     checks
 }
@@ -378,5 +400,83 @@ mod tests {
     fn collect_change_checks_empty_when_no_changes() {
         let step = crate::config::StepConfig::default();
         assert!(collect_change_checks(&step).is_empty());
+    }
+
+    #[test]
+    fn collect_change_checks_includes_precondition() {
+        let step = crate::config::StepConfig {
+            execution: crate::config::ExecutionConfig {
+                precondition: Some(Check::Change {
+                    name: None,
+                    target: "schema.sql".to_string(),
+                    kind: ChangeKind::File,
+                    on_change: Default::default(),
+                    require_step: None,
+                    baseline: Default::default(),
+                    baseline_snapshot: Some("approved".to_string()),
+                    baseline_git: None,
+                    size_limit: Default::default(),
+                    scope: Default::default(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let checks = collect_change_checks(&step);
+        assert_eq!(checks.len(), 1);
+        assert!(matches!(checks[0], Check::Change { .. }));
+    }
+
+    #[test]
+    fn capture_respects_workflow_scope_on_change_precondition() {
+        let project = tempfile::TempDir::new().unwrap();
+        let bivvy_dir = project.path().join(".bivvy");
+        std::fs::create_dir_all(&bivvy_dir).unwrap();
+        std::fs::write(
+            project.path().join("schema.sql"),
+            "CREATE TABLE t (id INT);",
+        )
+        .unwrap();
+        std::fs::write(
+            bivvy_dir.join("config.yml"),
+            r#"
+steps:
+  migrate:
+    command: "echo ok"
+    precondition:
+      type: change
+      target: "schema.sql"
+      on_change: fail
+      baseline_snapshot: approved
+      scope: workflow
+workflows:
+  ci:
+    steps: [migrate]
+"#,
+        )
+        .unwrap();
+
+        let args = SnapshotArgs {
+            slug: Some("approved".to_string()),
+            step: None,
+            workflow: Some("ci".to_string()),
+            action: None,
+        };
+        let cmd = SnapshotCommand::new(project.path(), args);
+        let mut ui = crate::ui::MockUI::new();
+        let result = crate::cli::commands::Command::execute(&cmd, &mut ui).unwrap();
+        assert_eq!(result.exit_code, 0);
+
+        let config = crate::config::load_merged_config(project.path()).unwrap();
+        let precond = config.steps["migrate"]
+            .execution
+            .precondition
+            .as_ref()
+            .unwrap();
+        let project_id = ProjectId::from_path(project.path()).unwrap();
+        let mut store = SnapshotStore::load_for_project(&project_id);
+        let wf_key = SnapshotKey::workflow("migrate", "ci", precond.config_hash());
+        assert!(store.get_baseline(&wf_key, "approved").is_some());
     }
 }

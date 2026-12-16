@@ -9,6 +9,83 @@
 //! - File glob pattern matching (replaces `glob`)
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    pub fn lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+}
+
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let pid = std::process::id();
+
+    let mut attempt = 0;
+    let (temp_path, mut file) = loop {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{}.{}.{}.tmp", file_name, pid, seq));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_data()?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
 
 // === Directory discovery ===
 
@@ -311,7 +388,7 @@ fn walk_dir_recursive(dir: &Path, results: &mut Vec<PathBuf>, remaining_depth: u
 /// Both pattern and path use `/` as separator. The pattern may contain
 /// `*` (matches non-separator chars), `**` (matches across separators),
 /// and `?` (matches single non-separator char).
-fn glob_match_path(pattern: &str, path: &str) -> bool {
+pub fn glob_match_path(pattern: &str, path: &str) -> bool {
     let pat_parts: Vec<&str> = pattern.split('/').collect();
     let path_parts: Vec<&str> = path.split('/').collect();
     match_components(&pat_parts, &path_parts)
@@ -560,5 +637,62 @@ mod tests {
         // We can't really test that it opens a browser, but we can ensure
         // the function compiles and the platform detection works.
         // Don't actually call it in tests as it would open a browser.
+    }
+
+    #[test]
+    fn write_atomic_writes_file_without_leaving_temp_files() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("state.yml");
+
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+
+        write_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+
+        for entry in fs::read_dir(temp.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {}", name);
+        }
+    }
+
+    #[test]
+    fn file_lock_serializes_concurrent_writers() {
+        use std::sync::{Arc, Barrier};
+
+        let temp = TempDir::new().unwrap();
+        let lock_path = Arc::new(temp.path().join("test.lock"));
+        let counter_path = Arc::new(temp.path().join("counter.txt"));
+        fs::write(&*counter_path, "0").unwrap();
+
+        let thread_count = 6;
+        let iters = 15;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::new();
+
+        for _ in 0..thread_count {
+            let lp = Arc::clone(&lock_path);
+            let cp = Arc::clone(&counter_path);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..iters {
+                    let _guard = FileLock::lock_exclusive(&lp).unwrap();
+                    let val: usize = fs::read_to_string(&*cp).unwrap().trim().parse().unwrap();
+                    write_atomic(&cp, (val + 1).to_string().as_bytes()).unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_val: usize = fs::read_to_string(&*counter_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(final_val, thread_count * iters);
     }
 }
