@@ -24,7 +24,7 @@ use crate::sys::{random_bytes, write_atomic};
 pub use git_tree::capture_starting_tree;
 pub use process::{
     is_process_alive, kill_process_group, kill_process_immediate, kill_process_tree,
-    signal_process_term, CancelSignalGuard,
+    signal_process_term, terminate_child_process_tree, CancelSignalGuard,
 };
 
 use fallback::record_cancelled_fallback;

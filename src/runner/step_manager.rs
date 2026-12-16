@@ -487,12 +487,19 @@ impl<'a> StepManager<'a> {
             base_env: opts.base_env,
             process_env: opts.process_env,
         };
+        let step_override = step_overrides.get(self.step_name);
         let run_flags = StepRunFlags {
             needs_force,
             dry_run: opts.dry_run,
             interactive: opts.interactive,
             diagnostic_funnel: opts.diagnostic_funnel,
-            run_lock_override: step_overrides.get(self.step_name).and_then(|o| o.run_lock),
+            run_lock_override: step_override.and_then(|o| o.run_lock),
+            timeout_override: step_override
+                .and_then(|o| o.timeout.as_ref())
+                .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+            no_output_timeout_override: step_override
+                .and_then(|o| o.no_output_timeout.as_ref())
+                .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,

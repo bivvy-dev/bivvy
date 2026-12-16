@@ -58,6 +58,10 @@ pub struct StepState {
     /// Duration of the last run in milliseconds.
     pub duration_ms: Option<u64>,
 
+    /// Error or failure reason from the last run (if failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+
     /// Legacy v1 watches hash. Present only in v1 state files that had
     /// change-detection watches configured. Consumed during migration to
     /// populate SnapshotStore baselines, then cleared.
@@ -259,10 +263,26 @@ impl StateStore {
         status: StepStatus,
         duration: std::time::Duration,
     ) {
+        self.record_step_result_with_error(step, status, duration, None);
+    }
+
+    /// Record a step execution result along with an optional failure reason.
+    pub fn record_step_result_with_error(
+        &mut self,
+        step: &str,
+        status: StepStatus,
+        duration: std::time::Duration,
+        error: Option<String>,
+    ) {
         let state = StepState {
             last_run: Some(Utc::now()),
             status,
             duration_ms: Some(duration.as_millis() as u64),
+            error: if status == StepStatus::Failed {
+                error
+            } else {
+                None
+            },
             watches_hash: None,
         };
         self.cleared_steps.remove(step);
@@ -319,6 +339,7 @@ impl Default for StepState {
             last_run: None,
             status: StepStatus::NeverRun,
             duration_ms: None,
+            error: None,
             watches_hash: None,
         }
     }
@@ -352,6 +373,7 @@ mod tests {
                 status: StepStatus::Success,
                 last_run: Some(Utc::now()),
                 duration_ms: Some(1000),
+                error: None,
                 watches_hash: None,
             },
         );
@@ -768,5 +790,38 @@ runs:
 
         let (_, baselines) = StateStore::load(&project).unwrap();
         assert!(baselines.is_empty());
+    }
+
+    #[test]
+    fn record_step_result_with_error_persists_failure_reason_and_clears_on_success() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut state = StateStore::new(&project);
+        state.record_step_result_with_error(
+            "test-suite",
+            StepStatus::Failed,
+            std::time::Duration::from_secs(30),
+            Some("Command timed out after 30s".to_string()),
+        );
+        state.save(&project).unwrap();
+
+        let (mut loaded, _) = StateStore::load(&project).unwrap();
+        let failed = loaded.get_step("test-suite").unwrap();
+        assert_eq!(failed.status, StepStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("Command timed out after 30s"));
+
+        loaded.record_step_result_with_error(
+            "test-suite",
+            StepStatus::Success,
+            std::time::Duration::from_secs(5),
+            Some("ignored".to_string()),
+        );
+        loaded.save(&project).unwrap();
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        let passed = reloaded.get_step("test-suite").unwrap();
+        assert_eq!(passed.status, StepStatus::Success);
+        assert_eq!(passed.error, None);
     }
 }

@@ -396,6 +396,17 @@
           "description": "Whether steps auto-run when the pipeline determines they need to run.\nWhen false, the user is prompted before each step executes.\nDefault: true.",
           "type": "boolean"
         },
+        "no_output_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default no-output watchdog limit for all steps.\nStops a step if it produces no stdout or stderr output for this duration.\nAccepts whole seconds (e.g., `300`) or duration strings (e.g., `\"5m\"`, `\"30s\"`, `\"0\"`/`\"none\"`)."
+        },
         "output": {
           "$ref": "#/$defs/OutputMode",
           "default": "verbose",
@@ -411,6 +422,17 @@
             "string",
             "null"
           ]
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default wall-clock timeout for all steps.\nAccepts whole seconds (e.g., `600`) or duration strings (e.g., `\"10m\"`, `\"30s\"`, `\"0\"`/`\"none\"`)."
         }
       },
       "type": "object"
@@ -852,6 +874,17 @@
           "description": "Template inputs (when using template)",
           "type": "object"
         },
+        "no_output_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum duration without stdout or stderr output before this step is stopped as failed.\nAccepts whole seconds (e.g., `300`) or duration strings (e.g., `\"5m\"`, `\"30s\"`, `\"0\"`/`\"none\"`)."
+        },
         "only_environments": {
           "description": "Restrict this step to specific environments.\nEmpty list (default) means \"run in all environments\".",
           "items": {
@@ -948,6 +981,17 @@
             "string",
             "null"
           ]
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum wall-clock duration for this step before it is stopped as failed.\nAccepts whole seconds (e.g., `600`) or duration strings (e.g., `\"10m\"`, `\"30s\"`, `\"0\"`/`\"none\"`)."
         },
         "title": {
           "description": "Step title (for display)",
@@ -1063,6 +1107,17 @@
           "description": "Override/remove env vars (None value = remove key)",
           "type": "object"
         },
+        "no_output_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override no-output watchdog limit"
+        },
         "precondition": {
           "anyOf": [
             {
@@ -1118,6 +1173,17 @@
             "null"
           ]
         },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override wall-clock step timeout"
+        },
         "title": {
           "description": "Override step title",
           "type": [
@@ -1167,6 +1233,17 @@
             "null"
           ]
         },
+        "no_output_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override no-output watchdog limit."
+        },
         "prompt_on_rerun": {
           "description": "Override prompt_on_rerun flag.",
           "type": [
@@ -1198,6 +1275,17 @@
         "skip_prompt": {
           "description": "Skip prompts, just run",
           "type": "boolean"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override wall-clock step timeout."
         }
       },
       "type": "object"
@@ -1291,6 +1379,21 @@
           "type": "string"
         }
       ]
+    },
+    "TimeoutValue": {
+      "anyOf": [
+        {
+          "description": "Duration in whole seconds (`0` disables the limit).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "Human-readable duration string (e.g., `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"500ms\"`, `\"none\"`).",
+          "type": "string"
+        }
+      ],
+      "description": "Configurable timeout or watchdog duration in YAML.\n\nAccepts either whole seconds (e.g., `60`, or `0` to disable) or a\nhuman-readable duration string with a unit suffix (`\"500ms\"`, `\"30s\"`,\n`\"5m\"`, `\"1h\"`, `\"1d\"`, or `\"0\"` / `\"none\"` / `\"off\"` to disable)."
     },
     "ValidationMode": {
       "description": "How to validate an execution check result.",

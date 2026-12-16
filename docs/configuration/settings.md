@@ -188,7 +188,11 @@ settings:
     auto_run: true          # Auto-run unsatisfied steps (default: true)
     prompt_on_rerun: false  # Skip recently-run steps silently (default: false)
     rerun_window: "4h"      # How long a successful run counts as satisfied (default: "4h")
+    timeout: "30m"          # Default wall-clock step timeout (optional)
+    no_output_timeout: "5m" # Default no-output watchdog limit (optional)
 ```
+
+Steps can override `timeout` and `no_output_timeout` individually, or set them to `0` or `"none"` to opt out of the project default.
 
 See [Auto-Run and the Decision Engine](../guides/auto-run.md) for details
 on how these settings interact.

@@ -134,6 +134,22 @@ steps:
 
 While the step runs, other tools can check `bivvy status --active --json` to detect the active run and call `bivvy cancel` to stop the step and its child processes immediately. The lock is removed when the step finishes, fails, or is cancelled, and stale locks from crashed processes are ignored.
 
+## Timeouts and No-Output Watchdog
+
+Set `timeout` to stop a step if it runs longer than a fixed wall-clock limit, and set `no_output_timeout` to stop a step if it produces no stdout or stderr output for a set duration.
+
+```yaml
+steps:
+  test-suite:
+    command: "cargo test"
+    timeout: "30m"
+    no_output_timeout: "5m"
+```
+
+Both fields accept whole seconds (such as `600`) or duration strings with a unit suffix (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`). Set either field to `0`, `"0"`, `"none"`, or `"off"` to disable a default inherited from `settings.defaults`.
+
+When either limit is exceeded, Bivvy stops the step and its child processes, marks the step as failed, and records the timeout or watchdog reason in run output, `bivvy status`, and `bivvy last`.
+
 ## Elevated Permissions
 
 Mark steps that require sudo so Bivvy can warn ahead of time and avoid

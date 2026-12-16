@@ -286,6 +286,8 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         prompt_on_rerun: overlay.prompt_on_rerun.or(base.prompt_on_rerun),
         rerun_window: overlay.rerun_window.or(base.rerun_window),
         run_lock: overlay.run_lock.or(base.run_lock),
+        timeout: overlay.timeout.or(base.timeout),
+        no_output_timeout: overlay.no_output_timeout.or(base.no_output_timeout),
     }
 }
 
@@ -296,6 +298,8 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.prompt_on_rerun.is_none()
         && ov.rerun_window.is_none()
         && ov.run_lock.is_none()
+        && ov.timeout.is_none()
+        && ov.no_output_timeout.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -911,5 +915,54 @@ workflows:
         let overrides = resolved.step_overrides_map();
         assert_eq!(overrides["step-a"].run_lock, Some(true));
         assert_eq!(overrides["step-b"].run_lock, Some(false));
+    }
+
+    #[test]
+    fn resolve_workflow_propagates_timeout_overrides_across_includes() {
+        use crate::config::TimeoutValue;
+
+        let config = parse(
+            r#"
+steps:
+  step-a: { command: "true" }
+  step-b: { command: "true" }
+workflows:
+  inner:
+    steps: [step-a, step-b]
+    overrides:
+      step-a:
+        timeout: "5m"
+        no_output_timeout: "1m"
+      step-b:
+        timeout: "10m"
+        no_output_timeout: "2m"
+  outer:
+    steps:
+      - workflow: inner
+    overrides:
+      step-b:
+        timeout: "30m"
+        no_output_timeout: "none"
+"#,
+        );
+
+        let resolved = resolve_workflow(&config, "outer").unwrap();
+        let overrides = resolved.step_overrides_map();
+        assert_eq!(
+            overrides["step-a"].timeout,
+            Some(TimeoutValue::Duration("5m".to_string()))
+        );
+        assert_eq!(
+            overrides["step-a"].no_output_timeout,
+            Some(TimeoutValue::Duration("1m".to_string()))
+        );
+        assert_eq!(
+            overrides["step-b"].timeout,
+            Some(TimeoutValue::Duration("30m".to_string()))
+        );
+        assert_eq!(
+            overrides["step-b"].no_output_timeout,
+            Some(TimeoutValue::Duration("none".to_string()))
+        );
     }
 }

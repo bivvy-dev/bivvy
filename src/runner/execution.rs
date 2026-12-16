@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::warn;
 
@@ -64,6 +64,8 @@ pub(super) struct StepRunFlags {
     pub interactive: bool,
     pub diagnostic_funnel: bool,
     pub run_lock_override: Option<bool>,
+    pub timeout_override: Option<Option<Duration>>,
+    pub no_output_timeout_override: Option<Option<Duration>>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -133,6 +135,8 @@ pub(super) fn execute_step_with_recovery(
             run_lock_workflow: Some(env.workflow_name.to_string()),
             run_lock_log_path: env.log_path.map(Path::to_path_buf),
             run_lock_override: flags.run_lock_override,
+            timeout_override: flags.timeout_override,
+            no_output_timeout_override: flags.no_output_timeout_override,
             ..Default::default()
         };
         let _ = step_number;
@@ -199,16 +203,31 @@ pub(super) fn execute_step_with_recovery(
                 break 'step_execution;
             }
             StepStatus::Failed => {
-                step_display.finish(StepStatus::Failed, Some(result.duration), None);
+                let termination_detail = result.termination_reason.map(|r| r.description());
+                step_display.finish(
+                    StepStatus::Failed,
+                    Some(result.duration),
+                    termination_detail.as_deref(),
+                );
                 let _ = duration_str;
 
-                let combined_output = result
+                let trimmed_output = result
                     .output
                     .as_deref()
                     .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| result.error.as_deref().unwrap_or("Command failed"))
-                    .to_string();
+                    .filter(|s| !s.is_empty());
+                let combined_output = match (result.termination_reason, trimmed_output) {
+                    (Some(_), Some(out)) => {
+                        let reason = result.error.as_deref().unwrap_or("Command failed");
+                        format!("{reason}\n{out}")
+                    }
+                    (_, Some(out)) => out.to_string(),
+                    (_, None) => result
+                        .error
+                        .as_deref()
+                        .unwrap_or("Command failed")
+                        .to_string(),
+                };
 
                 let (fix, hint, resolutions) = if diagnostic_funnel {
                     let diag_ctx = diagnostic::StepContext {

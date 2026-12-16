@@ -7,7 +7,9 @@ use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::error::{BivvyError, Result};
 use crate::runner::run_lock::{CancelSignalGuard, RunLockGuard};
-use crate::shell::{execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook};
+use crate::shell::{
+    execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
+};
 use crate::steps::resolved::ResolvedStep;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -129,6 +131,9 @@ pub struct StepResult {
 
     /// Recovery detail (e.g., "succeeded on retry (attempt 2)", "skipped by user").
     pub recovery_detail: Option<String>,
+
+    /// Reason the step was stopped early by timeout or no-output watchdog, if any.
+    pub termination_reason: Option<TerminationReason>,
 }
 
 impl StepResult {
@@ -147,6 +152,7 @@ impl StepResult {
             error: None,
             output: None,
             recovery_detail: None,
+            termination_reason: None,
         }
     }
 
@@ -168,6 +174,7 @@ impl StepResult {
             error: None,
             output: None,
             recovery_detail: None,
+            termination_reason: None,
         }
     }
 
@@ -191,6 +198,7 @@ impl StepResult {
             error: None,
             output,
             recovery_detail: None,
+            termination_reason: None,
         }
     }
 
@@ -209,6 +217,7 @@ impl StepResult {
             error: Some(error),
             output,
             recovery_detail: None,
+            termination_reason: None,
         }
     }
 
@@ -232,7 +241,14 @@ impl StepResult {
             error: None,
             output: None,
             recovery_detail: detail,
+            termination_reason: None,
         }
+    }
+
+    /// Attach a timeout or no-output termination reason to this step result.
+    pub fn with_termination_reason(mut self, reason: TerminationReason) -> Self {
+        self.termination_reason = Some(reason);
+        self
     }
 
     pub(crate) fn with_cancel_signal_guard(mut self, guard: Option<CancelSignalGuard>) -> Self {
@@ -332,6 +348,14 @@ pub struct ExecutionOptions {
 
     /// Optional workflow-level override for the step's `run_lock` flag.
     pub run_lock_override: Option<bool>,
+
+    /// Optional workflow-level override for the step's wall-clock timeout.
+    /// `None` inherits the step's timeout; `Some(None)` disables it; `Some(Some(d))` sets it.
+    pub timeout_override: Option<Option<Duration>>,
+
+    /// Optional workflow-level override for the step's no-output watchdog limit.
+    /// `None` inherits the step's watchdog; `Some(None)` disables it; `Some(Some(d))` sets it.
+    pub no_output_timeout_override: Option<Option<Duration>>,
 }
 
 /// Build the merged environment a step will run with.
@@ -426,8 +450,14 @@ pub fn execute_step(
     }
 
     let step_start = Instant::now();
+    let effective_timeout = options.timeout_override.unwrap_or(step.execution.timeout);
+    let effective_no_output_timeout = options
+        .no_output_timeout_override
+        .unwrap_or(step.execution.no_output_timeout);
     let use_run_lock =
         options.run_lock_override.unwrap_or(step.behavior.run_lock) && !options.dry_run;
+    let isolate_process_group =
+        use_run_lock || effective_timeout.is_some() || effective_no_output_timeout.is_some();
     let lock_guard = if use_run_lock {
         let workflow_name = options.run_lock_workflow.as_deref().unwrap_or("default");
         let guard = RunLockGuard::acquire(
@@ -450,25 +480,61 @@ pub fn execute_step(
         if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
             return Ok(cancelled);
         }
+        let Some(hook_timeout) = remaining_step_timeout(effective_timeout, step_start) else {
+            let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
+            return Ok(StepResult::failure(
+                &step.name,
+                step_start.elapsed(),
+                format!("Command {}", reason.description()),
+                None,
+            )
+            .with_termination_reason(reason));
+        };
         let hook_cmd = resolve_string(hook, context)?;
         let hook_result = execute_hook(
             &hook_cmd,
             project_root,
             &env,
-            use_run_lock,
+            isolate_process_group,
             spawn_hook.clone(),
+            hook_timeout,
+            effective_no_output_timeout,
         );
         clear_guard_child(&lock_guard);
         if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
             return Ok(cancelled);
         }
         take_spawn_error(&spawn_error, &step.name)?;
-        hook_result?;
+        if let Some(terminated) = hook_termination_result(
+            hook_result?,
+            &step.name,
+            &hook_cmd,
+            step_start,
+            effective_timeout,
+        ) {
+            return Ok(terminated);
+        }
     }
 
     if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
         return Ok(cancelled);
     }
+
+    let command_timeout = if step.hooks.before.is_empty() {
+        effective_timeout
+    } else {
+        let Some(remaining) = remaining_step_timeout(effective_timeout, step_start) else {
+            let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
+            return Ok(StepResult::failure(
+                &step.name,
+                step_start.elapsed(),
+                format!("Command {}", reason.description()),
+                None,
+            )
+            .with_termination_reason(reason));
+        };
+        remaining
+    };
 
     let cmd_options = CommandOptions {
         cwd: Some(project_root.to_path_buf()),
@@ -476,9 +542,10 @@ pub fn execute_step(
         capture_stdout: options.capture_output || output_callback.is_none(),
         capture_stderr: options.capture_output || output_callback.is_none(),
         stdin_null: true,
-        isolate_process_group: use_run_lock,
+        timeout: command_timeout,
+        no_output_timeout: effective_no_output_timeout,
+        isolate_process_group,
         on_spawn: spawn_hook.clone(),
-        ..Default::default()
     };
 
     let cmd_result = if let Some(callback) = output_callback {
@@ -495,6 +562,23 @@ pub fn execute_step(
 
     let result = cmd_result?;
 
+    if let Some(raw_reason) = result.termination_reason {
+        let reason = match (raw_reason, effective_timeout) {
+            (TerminationReason::Timeout(_), Some(configured)) => {
+                TerminationReason::Timeout(configured)
+            }
+            _ => raw_reason,
+        };
+        let captured_stderr = (!result.stderr.is_empty()).then_some(result.stderr);
+        return Ok(StepResult::failure(
+            &step.name,
+            step_start.elapsed(),
+            format!("Command {}", reason.description()),
+            captured_stderr,
+        )
+        .with_termination_reason(reason));
+    }
+
     if !result.success {
         return Ok(StepResult::failure(
             &step.name,
@@ -508,20 +592,40 @@ pub fn execute_step(
         if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
             return Ok(cancelled);
         }
+        let Some(hook_timeout) = remaining_step_timeout(effective_timeout, step_start) else {
+            let reason = TerminationReason::Timeout(effective_timeout.unwrap_or(Duration::ZERO));
+            return Ok(StepResult::failure(
+                &step.name,
+                step_start.elapsed(),
+                format!("Command {}", reason.description()),
+                None,
+            )
+            .with_termination_reason(reason));
+        };
         let hook_cmd = resolve_string(hook, context)?;
         let hook_result = execute_hook(
             &hook_cmd,
             project_root,
             &env,
-            use_run_lock,
+            isolate_process_group,
             spawn_hook.clone(),
+            hook_timeout,
+            effective_no_output_timeout,
         );
         clear_guard_child(&lock_guard);
         if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
             return Ok(cancelled);
         }
         take_spawn_error(&spawn_error, &step.name)?;
-        hook_result?;
+        if let Some(terminated) = hook_termination_result(
+            hook_result?,
+            &step.name,
+            &hook_cmd,
+            step_start,
+            effective_timeout,
+        ) {
+            return Ok(terminated);
+        }
     }
 
     if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
@@ -632,25 +736,73 @@ fn check_cancelled(
     }
 }
 
+fn remaining_step_timeout(
+    effective_timeout: Option<Duration>,
+    step_start: Instant,
+) -> Option<Option<Duration>> {
+    match effective_timeout {
+        None => Some(None),
+        Some(limit) => {
+            let remaining = limit.saturating_sub(step_start.elapsed());
+            if remaining.is_zero() {
+                None
+            } else {
+                Some(Some(remaining))
+            }
+        }
+    }
+}
+
+fn hook_termination_result(
+    termination: Option<(TerminationReason, String)>,
+    step_name: &str,
+    hook_cmd: &str,
+    step_start: Instant,
+    effective_timeout: Option<Duration>,
+) -> Option<StepResult> {
+    let (raw_reason, stderr) = termination?;
+    let reason = match (raw_reason, effective_timeout) {
+        (TerminationReason::Timeout(_), Some(configured)) => TerminationReason::Timeout(configured),
+        _ => raw_reason,
+    };
+    let output = (!stderr.is_empty()).then_some(stderr);
+    Some(
+        StepResult::failure(
+            step_name,
+            step_start.elapsed(),
+            format!("Hook '{}' {}", hook_cmd, reason.description()),
+            output,
+        )
+        .with_termination_reason(reason),
+    )
+}
+
 fn execute_hook(
     command: &str,
     cwd: &Path,
     env: &HashMap<String, String>,
     isolate_process_group: bool,
     on_spawn: Option<SpawnHook>,
-) -> Result<()> {
+    timeout: Option<Duration>,
+    no_output_timeout: Option<Duration>,
+) -> Result<Option<(TerminationReason, String)>> {
     let options = CommandOptions {
         cwd: Some(cwd.to_path_buf()),
         env: env.clone(),
         capture_stdout: true,
         capture_stderr: true,
         stdin_null: true,
+        timeout,
+        no_output_timeout,
         isolate_process_group,
         on_spawn,
-        ..Default::default()
     };
 
     let result = execute(command, &options)?;
+
+    if let Some(reason) = result.termination_reason {
+        return Ok(Some((reason, result.stderr)));
+    }
 
     if !result.success {
         return Err(BivvyError::StepExecutionError {
@@ -659,7 +811,7 @@ fn execute_hook(
         });
     }
 
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1471,5 +1623,138 @@ mod tests {
         .unwrap();
 
         assert!(result.success);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_step_records_timeout_failure_with_reason_and_releases_run_lock() {
+        let temp = TempDir::new().unwrap();
+        let lock_file = crate::runner::run_lock_path(temp.path());
+        let mut step = make_step("sleep 30");
+        step.execution.timeout = Some(Duration::from_millis(250));
+        step.behavior.run_lock = true;
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            run_lock_workflow: Some("gate".to_string()),
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status(), StepStatus::Failed);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(250)))
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Command timed out after 250ms")
+        );
+        assert!(!lock_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_step_records_no_output_watchdog_failure_with_reason() {
+        let temp = TempDir::new().unwrap();
+        let mut step = make_step("echo started; sleep 30");
+        step.execution.no_output_timeout = Some(Duration::from_millis(250));
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status(), StepStatus::Failed);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::NoOutput(Duration::from_millis(250)))
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Command stopped after 250ms with no output")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_step_timeout_override_can_disable_step_timeout() {
+        let temp = TempDir::new().unwrap();
+        let mut step = make_step("sleep 0.25 && echo done");
+        step.execution.timeout = Some(Duration::from_millis(50));
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            capture_output: true,
+            timeout_override: Some(None),
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(result.output.unwrap().contains("done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_step_stops_hanging_before_hook_on_timeout() {
+        let temp = TempDir::new().unwrap();
+        let mut step = make_step("echo main");
+        step.hooks.before = vec!["sleep 30".to_string()];
+        step.execution.timeout = Some(Duration::from_millis(250));
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status(), StepStatus::Failed);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(250)))
+        );
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 250ms"));
     }
 }

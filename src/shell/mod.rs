@@ -8,7 +8,7 @@ pub mod resume;
 
 pub use command::{
     execute, execute_check, execute_quiet, execute_streaming, CommandOptions, CommandResult,
-    OutputCallback, OutputLine, OutputSink, SpawnHook,
+    OutputCallback, OutputLine, OutputSink, SpawnHook, TerminationReason,
 };
 pub use platform::{detect_shell, is_ci, is_elevated, ShellInfo, ShellType};
 pub use refresh::{PathChangeDetector, PathChangeResult, ShellReloadInfo};

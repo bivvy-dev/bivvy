@@ -4,11 +4,12 @@
 //! producing a fully-specified step that can be executed.
 
 use crate::checks::{Check, SatisfactionCondition};
-use crate::config::schema::{PromptConfig, StepEnvironmentOverride};
+use crate::config::schema::{PromptConfig, StepEnvironmentOverride, TimeoutValue};
 use crate::config::StepConfig;
 use crate::registry::template::Template;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Resolved execution fields (command, checks, retry, sudo).
 #[derive(Debug, Clone, Default)]
@@ -30,6 +31,12 @@ pub struct ResolvedExecution {
 
     /// Requires sudo.
     pub requires_sudo: bool,
+
+    /// Wall-clock step timeout.
+    pub timeout: Option<Duration>,
+
+    /// Maximum duration without stdout or stderr output before stopping the step.
+    pub no_output_timeout: Option<Duration>,
 }
 
 impl ResolvedExecution {
@@ -232,6 +239,8 @@ impl ResolvedStep {
                 precondition: config.execution.precondition.clone(),
                 retry: config.execution.retry,
                 requires_sudo: config.execution.requires_sudo,
+                timeout: resolve_timeout(config.execution.timeout.as_ref()),
+                no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: merge_env(&step.env, &config.env_vars.env),
@@ -295,6 +304,8 @@ impl ResolvedStep {
                 precondition: config.execution.precondition.clone(),
                 retry: config.execution.retry,
                 requires_sudo: config.execution.requires_sudo,
+                timeout: resolve_timeout(config.execution.timeout.as_ref()),
+                no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: config.env_vars.env.clone(),
@@ -402,6 +413,28 @@ impl ResolvedStep {
         }
         if let Some(v) = overrides.run_lock {
             self.behavior.run_lock = v;
+        }
+        if let Some(ref value) = overrides.timeout {
+            self.execution.timeout = resolve_timeout(Some(value));
+        }
+        if let Some(ref value) = overrides.no_output_timeout {
+            self.execution.no_output_timeout = resolve_timeout(Some(value));
+        }
+    }
+}
+
+pub(crate) fn resolve_timeout(value: Option<&TimeoutValue>) -> Option<Duration> {
+    let tv = value?;
+    match tv.parse_duration() {
+        Ok(duration) => duration,
+        Err(err) => {
+            tracing::warn!(
+                "invalid timeout value '{}' ({}); ignoring limit. \
+                 Run 'bivvy lint' to surface this as an error.",
+                tv,
+                err
+            );
+            None
         }
     }
 }
@@ -1544,5 +1577,46 @@ mod tests {
         };
         resolved.apply_environment_overrides(&disable_override);
         assert!(!resolved.behavior.run_lock);
+    }
+
+    #[test]
+    fn timeouts_propagate_from_config_and_environment_overrides() {
+        let config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("true".to_string()),
+                timeout: Some(TimeoutValue::Duration("5m".to_string())),
+                no_output_timeout: Some(TimeoutValue::Seconds(60)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut resolved = ResolvedStep::from_config("test", &config, None);
+        assert_eq!(resolved.execution.timeout, Some(Duration::from_secs(300)));
+        assert_eq!(
+            resolved.execution.no_output_timeout,
+            Some(Duration::from_secs(60))
+        );
+
+        let override_longer = StepEnvironmentOverride {
+            timeout: Some(TimeoutValue::Duration("10m".to_string())),
+            no_output_timeout: Some(TimeoutValue::Duration("2m".to_string())),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&override_longer);
+        assert_eq!(resolved.execution.timeout, Some(Duration::from_secs(600)));
+        assert_eq!(
+            resolved.execution.no_output_timeout,
+            Some(Duration::from_secs(120))
+        );
+
+        let override_disable = StepEnvironmentOverride {
+            timeout: Some(TimeoutValue::Seconds(0)),
+            no_output_timeout: Some(TimeoutValue::Duration("none".to_string())),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&override_disable);
+        assert_eq!(resolved.execution.timeout, None);
+        assert_eq!(resolved.execution.no_output_timeout, None);
     }
 }

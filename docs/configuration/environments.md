@@ -170,6 +170,8 @@ Overridable fields:
 | `retry` | Retry attempts |
 | `rerun_window` | How long a successful run counts as satisfied |
 | `run_lock` | Hold the worktree run lock while the step runs |
+| `timeout` | Maximum wall-clock duration before stopping the step |
+| `no_output_timeout` | Maximum silent duration without output before stopping the step |
 
 ## Provided requirements
 

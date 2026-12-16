@@ -1,13 +1,47 @@
 //! Shell command execution.
 
+use crate::config::TimeoutValue;
 use crate::error::{BivvyError, Result};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::fmt;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Reason a command was stopped by bivvy before exiting on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminationReason {
+    /// Command exceeded its configured wall-clock timeout.
+    Timeout(Duration),
+    /// Command produced no stdout or stderr output for longer than the watchdog limit.
+    NoOutput(Duration),
+}
+
+impl TerminationReason {
+    /// Human-readable description of why the command was stopped.
+    pub fn description(&self) -> String {
+        match self {
+            Self::Timeout(limit) => {
+                format!("timed out after {}", TimeoutValue::format_duration(*limit))
+            }
+            Self::NoOutput(limit) => format!(
+                "stopped after {} with no output",
+                TimeoutValue::format_duration(*limit)
+            ),
+        }
+    }
+}
+
+impl fmt::Display for TerminationReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.description())
+    }
+}
 
 /// Re-claim the terminal foreground process group.
 ///
@@ -67,6 +101,9 @@ pub struct CommandResult {
 
     /// Whether command succeeded (exit code 0).
     pub success: bool,
+
+    /// Reason the command was stopped early (timeout or no-output watchdog), if any.
+    pub termination_reason: Option<TerminationReason>,
 }
 
 impl CommandResult {
@@ -78,6 +115,7 @@ impl CommandResult {
             stderr,
             duration,
             success: true,
+            termination_reason: None,
         }
     }
 
@@ -94,6 +132,24 @@ impl CommandResult {
             stderr,
             duration,
             success: false,
+            termination_reason: None,
+        }
+    }
+
+    /// Create a failure result for a command stopped by timeout or no-output watchdog.
+    pub fn terminated(
+        reason: TerminationReason,
+        stdout: String,
+        stderr: String,
+        duration: Duration,
+    ) -> Self {
+        Self {
+            exit_code: None,
+            stdout,
+            stderr,
+            duration,
+            success: false,
+            termination_reason: Some(reason),
         }
     }
 }
@@ -145,8 +201,11 @@ pub struct CommandOptions {
     /// from accessing the terminal and interfering with process groups.
     pub stdin_null: bool,
 
-    /// Timeout in seconds (None = no timeout).
-    pub timeout: Option<u64>,
+    /// Wall-clock timeout (None = no timeout).
+    pub timeout: Option<Duration>,
+
+    /// Maximum duration with no stdout or stderr output before stopping the command.
+    pub no_output_timeout: Option<Duration>,
 
     /// Start the child in its own session and process group on Unix so the
     /// entire child process tree can be terminated as a unit without touching
@@ -155,6 +214,16 @@ pub struct CommandOptions {
 
     /// Optional callback notified with the child PID immediately after spawn.
     pub on_spawn: Option<SpawnHook>,
+}
+
+impl CommandOptions {
+    fn has_limits(&self) -> bool {
+        self.timeout.is_some() || self.no_output_timeout.is_some()
+    }
+
+    fn should_isolate_process_group(&self) -> bool {
+        self.isolate_process_group || self.has_limits()
+    }
 }
 
 /// Output line from command execution.
@@ -186,42 +255,37 @@ impl<F: Fn(OutputLine) + Send> OutputSink for F {
 /// Callback for streaming output.
 pub type OutputCallback = Box<dyn OutputSink>;
 
+#[derive(Debug, Clone, Copy)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+enum StreamEvent {
+    Activity,
+    Line(OutputLine),
+}
+
 /// Execute a shell command.
 pub fn execute(command: &str, options: &CommandOptions) -> Result<CommandResult> {
+    let needs_pipes =
+        options.capture_stdout || options.capture_stderr || options.no_output_timeout.is_some();
+
+    if needs_pipes {
+        return execute_with_pipes(
+            command,
+            options,
+            options.capture_stdout || options.no_output_timeout.is_some(),
+            options.capture_stderr || options.no_output_timeout.is_some(),
+            !options.capture_stdout && options.no_output_timeout.is_some(),
+            !options.capture_stderr && options.no_output_timeout.is_some(),
+            None,
+        );
+    }
+
     let start = Instant::now();
-
-    let shell = detect_shell();
-    let shell_flag = shell_flag(&shell);
-
-    let mut cmd = Command::new(&shell);
-    cmd.arg(shell_flag);
-    cmd.arg(command);
-
-    apply_process_group_isolation(&mut cmd, options.isolate_process_group);
-
-    if let Some(cwd) = &options.cwd {
-        cmd.current_dir(cwd);
-    }
-
-    for (key, value) in &options.env {
-        cmd.env(key, value);
-    }
-
-    if options.stdin_null {
-        cmd.stdin(Stdio::null());
-    }
-
-    if options.capture_stdout {
-        cmd.stdout(Stdio::piped());
-    } else {
-        cmd.stdout(Stdio::inherit());
-    }
-
-    if options.capture_stderr {
-        cmd.stderr(Stdio::piped());
-    } else {
-        cmd.stderr(Stdio::inherit());
-    }
+    let isolated = options.should_isolate_process_group();
+    let mut cmd = build_shell_command(command, options, false, false, isolated);
 
     let mut child = cmd.spawn().map_err(|e| BivvyError::CommandFailed {
         command: command.to_string(),
@@ -229,48 +293,29 @@ pub fn execute(command: &str, options: &CommandOptions) -> Result<CommandResult>
         source: Some(e),
     })?;
 
-    notify_spawn_or_terminate(&mut child, options);
+    notify_spawn_or_terminate(&mut child, options, isolated);
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| BivvyError::CommandFailed {
-            command: command.to_string(),
-            code: None,
-            source: Some(e),
-        })?;
+    let overall = options.timeout.map(|limit| (start + limit, limit));
+    let (status, termination_reason) =
+        wait_child_with_deadlines(&mut child, command, overall, None, start, isolated)?;
 
     #[cfg(unix)]
     claim_foreground();
 
     let duration = start.elapsed();
 
-    let stdout = if options.capture_stdout {
-        String::from_utf8_lossy(&output.stdout).to_string()
-    } else {
-        String::new()
-    };
-
-    let stderr = if options.capture_stderr {
-        String::from_utf8_lossy(&output.stderr).to_string()
-    } else {
-        String::new()
-    };
-
-    if output.status.success() {
-        Ok(CommandResult::success(stdout, stderr, duration))
-    } else {
-        Ok(CommandResult::failure(
-            output.status.code(),
-            stdout,
-            stderr,
-            duration,
-        ))
-    }
+    Ok(build_command_result(
+        status,
+        termination_reason,
+        String::new(),
+        String::new(),
+        duration,
+    ))
 }
 
 /// Execute a command and return success/failure.
 ///
-/// Stdin is redirected from `/dev/null` — check commands should not
+/// Stdin is redirected from `/dev/null` - check commands should not
 /// interact with the terminal.
 pub fn execute_check(command: &str, cwd: Option<&Path>) -> bool {
     let options = CommandOptions {
@@ -317,8 +362,129 @@ pub fn execute_streaming(
     options: &CommandOptions,
     callback: OutputCallback,
 ) -> Result<CommandResult> {
-    let start = Instant::now();
+    execute_with_pipes(command, options, true, true, false, false, Some(callback))
+}
 
+fn execute_with_pipes(
+    command: &str,
+    options: &CommandOptions,
+    pipe_stdout: bool,
+    pipe_stderr: bool,
+    forward_stdout: bool,
+    forward_stderr: bool,
+    callback: Option<OutputCallback>,
+) -> Result<CommandResult> {
+    let start = Instant::now();
+    let isolated = options.should_isolate_process_group();
+    let mut cmd = build_shell_command(command, options, pipe_stdout, pipe_stderr, isolated);
+
+    let mut child = cmd.spawn().map_err(|e| BivvyError::CommandFailed {
+        command: command.to_string(),
+        code: None,
+        source: Some(e),
+    })?;
+
+    notify_spawn_or_terminate(&mut child, options, isolated);
+
+    let (tx, rx) = mpsc::channel();
+    let emit_lines = callback.is_some();
+
+    let stdout_handle = if pipe_stdout {
+        let stdout = child
+            .stdout
+            .take()
+            .expect("BUG: cmd.stdout(Stdio::piped()) above guarantees a stdout handle");
+        Some(spawn_stream_reader(
+            stdout,
+            StreamKind::Stdout,
+            options.capture_stdout || emit_lines,
+            forward_stdout,
+            emit_lines,
+            tx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let stderr_handle = if pipe_stderr {
+        let stderr = child
+            .stderr
+            .take()
+            .expect("BUG: cmd.stderr(Stdio::piped()) above guarantees a stderr handle");
+        Some(spawn_stream_reader(
+            stderr,
+            StreamKind::Stderr,
+            options.capture_stderr || emit_lines,
+            forward_stderr,
+            emit_lines,
+            tx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    drop(tx);
+
+    let overall = options.timeout.map(|limit| (start + limit, limit));
+    let mut last_output = start;
+    let stream_termination = monitor_stream_events(
+        &rx,
+        overall,
+        options.no_output_timeout,
+        callback.as_ref(),
+        &mut last_output,
+    );
+
+    let (status, termination_reason) = if let Some(reason) = stream_termination {
+        stop_child_tree(&mut child, isolated);
+        let status = child.wait().map_err(|e| BivvyError::CommandFailed {
+            command: command.to_string(),
+            code: None,
+            source: Some(e),
+        })?;
+        drain_stream_events(&rx, callback.as_ref());
+        (status, Some(reason))
+    } else {
+        wait_child_with_deadlines(
+            &mut child,
+            command,
+            overall,
+            options.no_output_timeout,
+            last_output,
+            isolated,
+        )?
+    };
+
+    let stdout_output = match stdout_handle {
+        Some(handle) => join_reader(handle, command, "stdout")?,
+        None => String::new(),
+    };
+    let stderr_output = match stderr_handle {
+        Some(handle) => join_reader(handle, command, "stderr")?,
+        None => String::new(),
+    };
+
+    #[cfg(unix)]
+    claim_foreground();
+
+    let duration = start.elapsed();
+
+    Ok(build_command_result(
+        status,
+        termination_reason,
+        stdout_output,
+        stderr_output,
+        duration,
+    ))
+}
+
+fn build_shell_command(
+    command: &str,
+    options: &CommandOptions,
+    pipe_stdout: bool,
+    pipe_stderr: bool,
+    isolated: bool,
+) -> Command {
     let shell = detect_shell();
     let shell_flag = shell_flag(&shell);
 
@@ -326,7 +492,7 @@ pub fn execute_streaming(
     cmd.arg(shell_flag);
     cmd.arg(command);
 
-    apply_process_group_isolation(&mut cmd, options.isolate_process_group);
+    apply_process_group_isolation(&mut cmd, isolated);
 
     if let Some(cwd) = &options.cwd {
         cmd.current_dir(cwd);
@@ -340,83 +506,260 @@ pub fn execute_streaming(
         cmd.stdin(Stdio::null());
     }
 
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| BivvyError::CommandFailed {
-        command: command.to_string(),
-        code: None,
-        source: Some(e),
-    })?;
-
-    notify_spawn_or_terminate(&mut child, options);
-
-    let stdout = child
-        .stdout
-        .take()
-        .expect("BUG: cmd.stdout(Stdio::piped()) above guarantees a stdout handle");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("BUG: cmd.stderr(Stdio::piped()) above guarantees a stderr handle");
-
-    let (tx, rx) = mpsc::channel();
-    let tx_stdout = tx.clone();
-    let tx_stderr = tx;
-
-    let stdout_handle = thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        let mut output = String::new();
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            output.push_str(&line);
-            output.push('\n');
-            let _ = tx_stdout.send(OutputLine::Stdout(line));
-        }
-        output
-    });
-
-    let stderr_handle = thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        let mut output = String::new();
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            output.push_str(&line);
-            output.push('\n');
-            let _ = tx_stderr.send(OutputLine::Stderr(line));
-        }
-        output
-    });
-
-    for line in rx {
-        callback.write_line(line);
+    if pipe_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::inherit());
     }
 
-    let stdout_output = join_reader(stdout_handle, command, "stdout")?;
-    let stderr_output = join_reader(stderr_handle, command, "stderr")?;
-
-    let status = child.wait().map_err(|e| BivvyError::CommandFailed {
-        command: command.to_string(),
-        code: None,
-        source: Some(e),
-    })?;
-
-    #[cfg(unix)]
-    claim_foreground();
-
-    let duration = start.elapsed();
-
-    if status.success() {
-        Ok(CommandResult::success(
-            stdout_output,
-            stderr_output,
-            duration,
-        ))
+    if pipe_stderr {
+        cmd.stderr(Stdio::piped());
     } else {
-        Ok(CommandResult::failure(
-            status.code(),
-            stdout_output,
-            stderr_output,
-            duration,
-        ))
+        cmd.stderr(Stdio::inherit());
+    }
+
+    cmd
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    kind: StreamKind,
+    capture: bool,
+    forward_to_parent: bool,
+    emit_lines: bool,
+    tx: mpsc::Sender<StreamEvent>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut captured = Vec::new();
+        let mut line_buf = Vec::new();
+
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if emit_lines && !line_buf.is_empty() {
+                        send_buffered_line(&mut line_buf, kind, &tx);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    if capture {
+                        captured.extend_from_slice(chunk);
+                    }
+                    if forward_to_parent {
+                        forward_chunk(kind, chunk);
+                    }
+                    if emit_lines {
+                        let emitted = push_chunk_lines(&mut line_buf, chunk, kind, &tx);
+                        if !emitted {
+                            let _ = tx.send(StreamEvent::Activity);
+                        }
+                    } else {
+                        let _ = tx.send(StreamEvent::Activity);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        if capture {
+            String::from_utf8_lossy(&captured).into_owned()
+        } else {
+            String::new()
+        }
+    })
+}
+
+fn forward_chunk(kind: StreamKind, chunk: &[u8]) {
+    match kind {
+        StreamKind::Stdout => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(chunk);
+            let _ = out.flush();
+        }
+        StreamKind::Stderr => {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(chunk);
+            let _ = err.flush();
+        }
+    }
+}
+
+fn push_chunk_lines(
+    line_buf: &mut Vec<u8>,
+    chunk: &[u8],
+    kind: StreamKind,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> bool {
+    let mut emitted = false;
+    let mut start = 0;
+    for (idx, &byte) in chunk.iter().enumerate() {
+        if byte == b'\n' {
+            line_buf.extend_from_slice(&chunk[start..idx]);
+            send_buffered_line(line_buf, kind, tx);
+            emitted = true;
+            start = idx + 1;
+        }
+    }
+    if start < chunk.len() {
+        line_buf.extend_from_slice(&chunk[start..]);
+    }
+    emitted
+}
+
+fn send_buffered_line(line_buf: &mut Vec<u8>, kind: StreamKind, tx: &mpsc::Sender<StreamEvent>) {
+    if line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
+    }
+    let line = String::from_utf8_lossy(line_buf).into_owned();
+    line_buf.clear();
+    let event = match kind {
+        StreamKind::Stdout => StreamEvent::Line(OutputLine::Stdout(line)),
+        StreamKind::Stderr => StreamEvent::Line(OutputLine::Stderr(line)),
+    };
+    let _ = tx.send(event);
+}
+
+fn next_deadline(
+    overall: Option<(Instant, Duration)>,
+    no_output: Option<Duration>,
+    last_output: Instant,
+) -> Option<(Instant, TerminationReason)> {
+    let watchdog = no_output.map(|limit| (last_output + limit, limit));
+    match (overall, watchdog) {
+        (Some((t_at, t_limit)), Some((w_at, w_limit))) => {
+            if t_at <= w_at {
+                Some((t_at, TerminationReason::Timeout(t_limit)))
+            } else {
+                Some((w_at, TerminationReason::NoOutput(w_limit)))
+            }
+        }
+        (Some((t_at, t_limit)), None) => Some((t_at, TerminationReason::Timeout(t_limit))),
+        (None, Some((w_at, w_limit))) => Some((w_at, TerminationReason::NoOutput(w_limit))),
+        (None, None) => None,
+    }
+}
+
+fn monitor_stream_events(
+    rx: &mpsc::Receiver<StreamEvent>,
+    overall: Option<(Instant, Duration)>,
+    no_output: Option<Duration>,
+    callback: Option<&OutputCallback>,
+    last_output: &mut Instant,
+) -> Option<TerminationReason> {
+    loop {
+        let received = match next_deadline(overall, no_output, *last_output) {
+            Some((deadline, reason)) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Some(reason);
+                }
+                match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(event) => Some(event),
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Some(reason),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            }
+            None => rx.recv().ok(),
+        };
+
+        match received {
+            Some(StreamEvent::Activity) => {
+                *last_output = Instant::now();
+            }
+            Some(StreamEvent::Line(line)) => {
+                *last_output = Instant::now();
+                if let Some(cb) = callback {
+                    cb.write_line(line);
+                }
+            }
+            None => return None,
+        }
+    }
+}
+
+fn drain_stream_events(rx: &mpsc::Receiver<StreamEvent>, callback: Option<&OutputCallback>) {
+    let Some(cb) = callback else {
+        return;
+    };
+    while let Ok(event) = rx.try_recv() {
+        if let StreamEvent::Line(line) = event {
+            cb.write_line(line);
+        }
+    }
+}
+
+fn wait_child_with_deadlines(
+    child: &mut Child,
+    command: &str,
+    overall: Option<(Instant, Duration)>,
+    no_output: Option<Duration>,
+    last_output: Instant,
+    isolated: bool,
+) -> Result<(ExitStatus, Option<TerminationReason>)> {
+    if overall.is_none() && no_output.is_none() {
+        let status = child.wait().map_err(|e| BivvyError::CommandFailed {
+            command: command.to_string(),
+            code: None,
+            source: Some(e),
+        })?;
+        return Ok((status, None));
+    }
+
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| BivvyError::CommandFailed {
+            command: command.to_string(),
+            code: None,
+            source: Some(e),
+        })? {
+            return Ok((status, None));
+        }
+
+        if let Some((deadline, reason)) = next_deadline(overall, no_output, last_output) {
+            let now = Instant::now();
+            if now >= deadline {
+                stop_child_tree(child, isolated);
+                let status = child.wait().map_err(|e| BivvyError::CommandFailed {
+                    command: command.to_string(),
+                    code: None,
+                    source: Some(e),
+                })?;
+                return Ok((status, Some(reason)));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(CHILD_WAIT_POLL_INTERVAL));
+        } else {
+            thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+        }
+    }
+}
+
+fn stop_child_tree(child: &mut Child, isolated: bool) {
+    let child_pid = child.id();
+    let child_pgid = (cfg!(unix) && isolated).then_some(child_pid);
+    crate::runner::run_lock::terminate_child_process_tree(child_pid, child_pgid);
+    if let Err(err) = child.kill() {
+        if err.kind() != std::io::ErrorKind::InvalidInput {
+            tracing::debug!("Failed to terminate child {child_pid}: {err}");
+        }
+    }
+}
+
+fn build_command_result(
+    status: ExitStatus,
+    termination_reason: Option<TerminationReason>,
+    stdout: String,
+    stderr: String,
+    duration: Duration,
+) -> CommandResult {
+    if let Some(reason) = termination_reason {
+        CommandResult::terminated(reason, stdout, stderr, duration)
+    } else if status.success() {
+        CommandResult::success(stdout, stderr, duration)
+    } else {
+        CommandResult::failure(status.code(), stdout, stderr, duration)
     }
 }
 
@@ -439,11 +782,11 @@ fn apply_process_group_isolation(cmd: &mut Command, isolate: bool) {
     }
 }
 
-fn notify_spawn_or_terminate(child: &mut std::process::Child, options: &CommandOptions) {
+fn notify_spawn_or_terminate(child: &mut Child, options: &CommandOptions, isolated: bool) {
     if let Some(ref hook) = options.on_spawn {
         if !hook.notify(child.id()) {
             #[cfg(unix)]
-            if options.isolate_process_group {
+            if isolated {
                 crate::runner::run_lock::kill_process_group(child.id());
             }
             if let Err(err) = child.kill() {
@@ -683,10 +1026,193 @@ mod tests {
 
     #[test]
     fn shell_flag_uses_non_login_non_interactive() {
-        // shell_flag uses -c (non-login, non-interactive) because bivvy
-        // inherits the invoking shell's environment — re-sourcing login
-        // configs is unnecessary and can override correct PATH/tool versions.
         let flag = shell_flag("/bin/bash");
         assert_eq!(flag, "-c");
+    }
+
+    #[test]
+    fn termination_reason_descriptions_format_cleanly() {
+        assert_eq!(
+            TerminationReason::Timeout(Duration::from_secs(30)).description(),
+            "timed out after 30s"
+        );
+        assert_eq!(
+            TerminationReason::NoOutput(Duration::from_secs(300)).to_string(),
+            "stopped after 5m with no output"
+        );
+    }
+
+    #[test]
+    fn next_deadline_picks_earlier_limit() {
+        let base = Instant::now();
+        let timeout_limit = Duration::from_secs(10);
+        let watchdog_limit = Duration::from_secs(3);
+
+        let (_, reason) = next_deadline(
+            Some((base + timeout_limit, timeout_limit)),
+            Some(watchdog_limit),
+            base,
+        )
+        .unwrap();
+        assert_eq!(reason, TerminationReason::NoOutput(watchdog_limit));
+
+        let (_, reason) = next_deadline(
+            Some((base + Duration::from_secs(2), Duration::from_secs(2))),
+            Some(watchdog_limit),
+            base,
+        )
+        .unwrap();
+        assert_eq!(reason, TerminationReason::Timeout(Duration::from_secs(2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_stops_command_past_timeout_and_kills_process_tree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let grandchild_pid_file = temp.path().join("grandchild.pid");
+        let cmd = format!(
+            "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > '{}'; while true; do echo tick; sleep 0.05; done",
+            grandchild_pid_file.display()
+        );
+        let options = CommandOptions {
+            capture_stdout: true,
+            capture_stderr: true,
+            stdin_null: true,
+            timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+
+        let result = execute(&cmd, &options).unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(300)))
+        );
+        assert!(result.duration < Duration::from_secs(5));
+
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let dead_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dead_deadline
+            && crate::runner::run_lock::is_process_alive(grandchild_pid)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !crate::runner::run_lock::is_process_alive(grandchild_pid),
+            "grandchild process {grandchild_pid} should have been terminated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_streaming_stops_silent_command_past_watchdog_and_kills_tree() {
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let grandchild_pid_file = temp.path().join("watchdog_grandchild.pid");
+        let cmd = format!(
+            "echo starting; (exec sleep 30) & echo $! > '{}'; wait",
+            grandchild_pid_file.display()
+        );
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let lines_clone = Arc::clone(&lines);
+        let callback: OutputCallback = Box::new(move |line| {
+            lines_clone.lock().unwrap().push(line);
+        });
+
+        let options = CommandOptions {
+            stdin_null: true,
+            timeout: Some(Duration::from_secs(10)),
+            no_output_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+
+        let result = execute_streaming(&cmd, &options, callback).unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::NoOutput(Duration::from_millis(300)))
+        );
+        assert!(result.duration < Duration::from_secs(5));
+        assert!(result.stdout.contains("starting"));
+
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let dead_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dead_deadline
+            && crate::runner::run_lock::is_process_alive(grandchild_pid)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!crate::runner::run_lock::is_process_alive(grandchild_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_resets_on_partial_stdout_and_stderr_output() {
+        let cmd =
+            "printf '.'; sleep 0.12; printf '.' >&2; sleep 0.12; printf '.'; sleep 0.12; echo done";
+        let options = CommandOptions {
+            capture_stdout: true,
+            capture_stderr: true,
+            stdin_null: true,
+            timeout: Some(Duration::from_secs(5)),
+            no_output_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+
+        let result = execute(cmd, &options).unwrap();
+        assert!(result.success, "expected success, got {:?}", result);
+        assert_eq!(result.termination_reason, None);
+        assert!(result.stdout.contains("done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_stdio_hanging_command_still_hits_timeout() {
+        let cmd = "exec >/dev/null 2>&1; sleep 30";
+        let options = CommandOptions {
+            capture_stdout: true,
+            capture_stderr: true,
+            stdin_null: true,
+            timeout: Some(Duration::from_millis(250)),
+            ..Default::default()
+        };
+
+        let result = execute(cmd, &options).unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(250)))
+        );
+        assert!(result.duration < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncaptured_execute_enforces_wall_clock_timeout() {
+        let options = CommandOptions {
+            capture_stdout: false,
+            capture_stderr: false,
+            stdin_null: true,
+            timeout: Some(Duration::from_millis(250)),
+            ..Default::default()
+        };
+
+        let result = execute("sleep 30", &options).unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.termination_reason,
+            Some(TerminationReason::Timeout(Duration::from_millis(250)))
+        );
+        assert!(result.duration < Duration::from_secs(5));
     }
 }

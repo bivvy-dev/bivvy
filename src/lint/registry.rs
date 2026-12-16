@@ -13,11 +13,12 @@ use super::rules::{
     InstallTemplateMissingRule, InterpolationSyntaxErrorRule, LocalConfigOverridesSecretRule,
     RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RequiredFieldsRule,
     RerunWindowFormatRule, SecretWithoutHandlerRule, SelfDependencyRule,
-    ServiceRequirementWithoutHintRule, StepNameCollisionRule, UndefinedDependencyRule,
-    UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule, UnknownEnvironmentInStepRule,
-    UnknownIncludedWorkflowRule, UnknownRequirementRule, UnreachableEnvironmentOverrideRule,
-    UnusedStepRule, UnusedTemplateSourceRule, WorkflowCycleRule,
-    WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
+    ServiceRequirementWithoutHintRule, StepNameCollisionRule, TimeoutFormatRule,
+    UndefinedDependencyRule, UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule,
+    UnknownEnvironmentInStepRule, UnknownIncludedWorkflowRule, UnknownRequirementRule,
+    UnreachableEnvironmentOverrideRule, UnusedStepRule, UnusedTemplateSourceRule,
+    WorkflowCycleRule, WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule,
+    WorkflowSingularTypoRule,
 };
 use crate::requirements::registry::RequirementRegistry;
 
@@ -73,6 +74,7 @@ impl RuleRegistry {
         registry.register(Box::new(SecretWithoutHandlerRule));
         registry.register(Box::new(LocalConfigOverridesSecretRule));
         registry.register(Box::new(RerunWindowFormatRule));
+        registry.register(Box::new(TimeoutFormatRule));
 
         // Requirement rules (registered with default RequirementRegistry;
         // the lint command re-registers with config-aware custom requirements)
@@ -200,6 +202,7 @@ mod tests {
         assert!(registry.len() >= 20);
         // Verify some specific rules are registered
         assert!(registry.get(&RuleId::new("app-name-format")).is_some());
+        assert!(registry.get(&RuleId::new("timeout-format")).is_some());
         assert!(registry.get(&RuleId::new("required-fields")).is_some());
         assert!(registry.get(&RuleId::new("circular-dependency")).is_some());
         assert!(registry.get(&RuleId::new("self-dependency")).is_some());

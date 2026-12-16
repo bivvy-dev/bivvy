@@ -6,6 +6,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+const CHILD_TERM_GRACE_PERIOD: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+const CHILD_TERM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(unix)]
 static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
@@ -200,23 +208,28 @@ fn is_zombie(pid: u32) -> bool {
 pub fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
     {
-        let Ok(raw_pgid) = i32::try_from(pgid) else {
-            return;
-        };
-        if raw_pgid <= 1 {
-            return;
-        }
-        let own_pgid = unsafe { libc::getpgrp() };
-        if raw_pgid == own_pgid {
-            return;
-        }
-        unsafe {
-            libc::kill(-raw_pgid as libc::pid_t, libc::SIGKILL);
-        }
+        signal_process_group(pgid, libc::SIGKILL);
     }
     #[cfg(not(unix))]
     {
         let _ = pgid;
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: libc::c_int) {
+    let Ok(raw_pgid) = i32::try_from(pgid) else {
+        return;
+    };
+    if raw_pgid <= 1 {
+        return;
+    }
+    let own_pgid = unsafe { libc::getpgrp() };
+    if raw_pgid == own_pgid {
+        return;
+    }
+    unsafe {
+        libc::kill(-raw_pgid as libc::pid_t, signal);
     }
 }
 
@@ -274,6 +287,59 @@ pub fn kill_process_immediate(pid: u32) {
                 tracing::warn!("Failed to invoke taskkill for pid {pid}: {err}");
             }
         }
+    }
+}
+
+/// Stop a spawned child process and its entire descendant tree without touching
+/// unrelated sibling processes of the current process.
+///
+/// On Unix, sends `SIGTERM` to the isolated process group (when provided) and
+/// every discovered descendant, waits briefly for graceful exit, then sends
+/// `SIGKILL` to the process group, child, and any remaining descendants.
+/// On non-Unix platforms, terminates the process tree forcefully.
+pub fn terminate_child_process_tree(child_pid: u32, child_pgid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        if child_pid <= 1 || child_pid == std::process::id() {
+            return;
+        }
+        let initial_descendants = collect_descendants(&[child_pid], child_pgid);
+        if let Some(pgid) = child_pgid {
+            signal_process_group(pgid, libc::SIGTERM);
+        }
+        let _ = signal_process_term(child_pid);
+        for &pid in &initial_descendants {
+            let _ = signal_process_term(pid);
+        }
+
+        let deadline = Instant::now() + CHILD_TERM_GRACE_PERIOD;
+        while Instant::now() < deadline {
+            let any_alive = is_process_alive(child_pid)
+                || initial_descendants.iter().any(|&pid| is_process_alive(pid));
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(CHILD_TERM_POLL_INTERVAL);
+        }
+
+        let remaining_descendants = collect_descendants(&[child_pid], child_pgid);
+        if let Some(pgid) = child_pgid {
+            kill_process_group(pgid);
+        }
+        kill_process_immediate(child_pid);
+        let mut to_kill: HashSet<u32> = HashSet::new();
+        to_kill.extend(initial_descendants);
+        to_kill.extend(remaining_descendants);
+        for pid in to_kill {
+            if pid != child_pid {
+                kill_process_immediate(pid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_pgid;
+        kill_process_immediate(child_pid);
     }
 }
 
@@ -565,5 +631,79 @@ mod tests {
         set_active_child_pgid(Some(99999));
         set_active_child_pgid(None);
         assert!(!is_signal_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_child_process_tree_kills_grandchild_without_touching_sibling() {
+        use std::os::unix::process::CommandExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let grandchild_pid_file = temp.path().join("grandchild.pid");
+
+        let mut sibling = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let sibling_pid = sibling.id();
+
+        let script = format!(
+            "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > '{}'; wait",
+            grandchild_pid_file.display()
+        );
+        let mut target_cmd = std::process::Command::new("/bin/sh");
+        target_cmd
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            target_cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut target = target_cmd.spawn().unwrap();
+        let target_pid = target.id();
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&grandchild_pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for grandchild pid file"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(is_process_alive(target_pid));
+        assert!(is_process_alive(grandchild_pid));
+        assert!(is_process_alive(sibling_pid));
+
+        terminate_child_process_tree(target_pid, Some(target_pid));
+        let _ = target.wait();
+
+        let dead_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dead_deadline
+            && (is_process_alive(target_pid) || is_process_alive(grandchild_pid))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(!is_process_alive(target_pid));
+        assert!(!is_process_alive(grandchild_pid));
+        assert!(is_process_alive(sibling_pid));
+
+        let _ = sibling.kill();
+        let _ = sibling.wait();
     }
 }

@@ -56,8 +56,8 @@ pub use schema::{
     EnvironmentProfileSettings, EnvironmentScopingConfig, EnvironmentVarsConfig, ExecutionConfig,
     ExecutionSettings, HookConfig, OutputMode, PromptConfig, PromptType, SecretConfig, Settings,
     StepConfig, StepEnvironmentOverride, StepOutputConfig, StepOutputSettings, StepOverride,
-    TemplateSource, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude, WorkflowSettings,
-    WorkflowStepEntry,
+    TemplateSource, TimeoutValue, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude,
+    WorkflowSettings, WorkflowStepEntry,
 };
 
 // Workflow resolution re-exports

@@ -602,6 +602,9 @@ fn step_status_json(
         if let Some(ms) = ss.duration_ms {
             obj["duration_ms"] = json!(ms);
         }
+        if let Some(ref err) = ss.error {
+            obj["error"] = json!(err);
+        }
     }
 
     obj

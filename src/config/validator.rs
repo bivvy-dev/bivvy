@@ -9,7 +9,7 @@
 //! - Var names must not collide with builtin variables
 //! - Computed vars must have non-empty commands
 
-use crate::config::schema::{BivvyConfig, VarDefinition, WorkflowStepEntry};
+use crate::config::schema::{BivvyConfig, TimeoutValue, VarDefinition, WorkflowStepEntry};
 use crate::config::workflow_resolver::{collect_reachable_step_names, find_workflow_cycles};
 use crate::error::{BivvyError, Result};
 use std::collections::HashSet;
@@ -41,6 +41,101 @@ pub fn validate_config(config: &BivvyConfig) -> Vec<ValidationError> {
     errors.extend(validate_steps(config));
     errors.extend(validate_workflows(config));
     errors.extend(validate_dependencies(config));
+    errors.extend(validate_timeouts(config));
+
+    errors
+}
+
+fn check_timeout_field(
+    value: Option<&TimeoutValue>,
+    context: &str,
+    step: Option<&str>,
+    workflow: Option<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if let Some(tv) = value {
+        if let Err(err) = tv.parse_duration() {
+            errors.push(ValidationError {
+                rule: "invalid-timeout".to_string(),
+                message: format!("{context} value '{tv}' is invalid: {err}"),
+                step: step.map(str::to_string),
+                workflow: workflow.map(str::to_string),
+            });
+        }
+    }
+}
+
+fn validate_timeouts(config: &BivvyConfig) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+
+    check_timeout_field(
+        config.settings.defaults.timeout.as_ref(),
+        "settings.defaults.timeout",
+        None,
+        None,
+        &mut errors,
+    );
+    check_timeout_field(
+        config.settings.defaults.no_output_timeout.as_ref(),
+        "settings.defaults.no_output_timeout",
+        None,
+        None,
+        &mut errors,
+    );
+
+    for (step_name, step) in &config.steps {
+        check_timeout_field(
+            step.execution.timeout.as_ref(),
+            &format!("Step '{step_name}' timeout"),
+            Some(step_name),
+            None,
+            &mut errors,
+        );
+        check_timeout_field(
+            step.execution.no_output_timeout.as_ref(),
+            &format!("Step '{step_name}' no_output_timeout"),
+            Some(step_name),
+            None,
+            &mut errors,
+        );
+        for (env_name, env_override) in &step.scoping.environments {
+            check_timeout_field(
+                env_override.timeout.as_ref(),
+                &format!("Step '{step_name}' environment '{env_name}' timeout"),
+                Some(step_name),
+                None,
+                &mut errors,
+            );
+            check_timeout_field(
+                env_override.no_output_timeout.as_ref(),
+                &format!("Step '{step_name}' environment '{env_name}' no_output_timeout"),
+                Some(step_name),
+                None,
+                &mut errors,
+            );
+        }
+    }
+
+    for (workflow_name, workflow) in &config.workflows {
+        for (step_name, step_override) in &workflow.overrides {
+            check_timeout_field(
+                step_override.timeout.as_ref(),
+                &format!("Workflow '{workflow_name}' override for step '{step_name}' timeout"),
+                Some(step_name),
+                Some(workflow_name),
+                &mut errors,
+            );
+            check_timeout_field(
+                step_override.no_output_timeout.as_ref(),
+                &format!(
+                    "Workflow '{workflow_name}' override for step '{step_name}' no_output_timeout"
+                ),
+                Some(step_name),
+                Some(workflow_name),
+                &mut errors,
+            );
+        }
+    }
 
     errors
 }
@@ -658,6 +753,72 @@ workflows:
     overrides:
       test-core:
         rerun_window: "0"
+"#,
+        )
+        .unwrap();
+        let errors = validate_config(&config);
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn validates_invalid_timeouts_across_config_locations() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+settings:
+  defaults:
+    timeout: "bad"
+    no_output_timeout: "nope"
+steps:
+  test:
+    command: cargo test
+    timeout: "5mm"
+    no_output_timeout: "abc"
+    environments:
+      ci:
+        timeout: "xyz"
+        no_output_timeout: "-1s"
+workflows:
+  default:
+    steps: [test]
+    overrides:
+      test:
+        timeout: "10q"
+        no_output_timeout: "bogus"
+"#,
+        )
+        .unwrap();
+        let errors = validate_config(&config);
+        let timeout_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.rule == "invalid-timeout")
+            .collect();
+        assert_eq!(timeout_errors.len(), 8);
+    }
+
+    #[test]
+    fn accepts_valid_timeouts_across_config_locations() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+settings:
+  defaults:
+    timeout: "10m"
+    no_output_timeout: 300
+steps:
+  test:
+    command: cargo test
+    timeout: 600
+    no_output_timeout: "2m"
+    environments:
+      ci:
+        timeout: "30m"
+        no_output_timeout: "none"
+workflows:
+  default:
+    steps: [test]
+    overrides:
+      test:
+        timeout: "0"
+        no_output_timeout: "500ms"
 "#,
         )
         .unwrap();

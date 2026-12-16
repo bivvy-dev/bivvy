@@ -7,7 +7,131 @@ use crate::checks::{Check, SatisfactionCondition};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Configurable timeout or watchdog duration in YAML.
+///
+/// Accepts either whole seconds (e.g., `60`, or `0` to disable) or a
+/// human-readable duration string with a unit suffix (`"500ms"`, `"30s"`,
+/// `"5m"`, `"1h"`, `"1d"`, or `"0"` / `"none"` / `"off"` to disable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TimeoutValue {
+    /// Duration in whole seconds (`0` disables the limit).
+    Seconds(u64),
+    /// Human-readable duration string (e.g., `"30s"`, `"5m"`, `"1h"`, `"500ms"`, `"none"`).
+    Duration(String),
+}
+
+impl TimeoutValue {
+    /// Parse this value into an optional [`Duration`].
+    ///
+    /// Returns `Ok(None)` when the value explicitly disables the limit
+    /// (`0`, `"0"`, `"none"`, or `"off"`), `Ok(Some(duration))` for a positive
+    /// duration, or `Err(message)` when the string format is invalid.
+    pub fn parse_duration(&self) -> std::result::Result<Option<Duration>, String> {
+        match self {
+            Self::Seconds(0) => Ok(None),
+            Self::Seconds(secs) => Ok(Some(Duration::from_secs(*secs))),
+            Self::Duration(raw) => parse_timeout_str(raw),
+        }
+    }
+
+    /// Format a [`Duration`] concisely for human-readable timeout messages.
+    pub fn format_duration(duration: Duration) -> String {
+        let total_millis = duration.as_millis();
+        if total_millis == 0 {
+            return "0s".to_string();
+        }
+        if total_millis < 1000 || !total_millis.is_multiple_of(1000) {
+            return format!("{total_millis}ms");
+        }
+        let secs = duration.as_secs();
+        if secs.is_multiple_of(86_400) {
+            format!("{}d", secs / 86_400)
+        } else if secs.is_multiple_of(3_600) {
+            format!("{}h", secs / 3_600)
+        } else if secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else if secs > 60 {
+            format!("{}m {}s", secs / 60, secs % 60)
+        } else {
+            format!("{secs}s")
+        }
+    }
+}
+
+impl fmt::Display for TimeoutValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Seconds(secs) => write!(f, "{secs}s"),
+            Self::Duration(raw) => f.write_str(raw),
+        }
+    }
+}
+
+fn parse_timeout_str(raw: &str) -> std::result::Result<Option<Duration>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "empty timeout string: expected a duration like '30s', '5m', '1h', '500ms', or '0'/'none'"
+                .to_string(),
+        );
+    }
+
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "none" | "off") {
+        return Ok(None);
+    }
+
+    if let Some(num_str) = trimmed.strip_suffix("ms") {
+        let millis = parse_timeout_number(num_str, raw)?;
+        return Ok((millis > 0).then(|| Duration::from_millis(millis)));
+    }
+
+    let suffix_char = trimmed.chars().next_back().ok_or_else(|| {
+        format!(
+            "invalid timeout '{raw}': expected a number followed by ms/s/m/h/d (e.g., '30s', '5m', '1h') or '0'/'none'"
+        )
+    })?;
+    let suffix_len = suffix_char.len_utf8();
+    let num_str = &trimmed[..trimmed.len() - suffix_len];
+    let suffix = &trimmed[trimmed.len() - suffix_len..];
+
+    let multiplier = match suffix {
+        "s" => 1u64,
+        "m" => 60u64,
+        "h" => 3_600u64,
+        "d" => 86_400u64,
+        _ => {
+            return Err(format!(
+                "invalid timeout '{raw}': expected a number followed by ms/s/m/h/d (e.g., '30s', '5m', '1h') or '0'/'none'"
+            ));
+        }
+    };
+
+    let amount = parse_timeout_number(num_str, raw)?;
+    if amount == 0 {
+        return Ok(None);
+    }
+
+    let secs = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("timeout '{raw}' is too large"))?;
+    Ok(Some(Duration::from_secs(secs)))
+}
+
+fn parse_timeout_number(num_str: &str, raw: &str) -> std::result::Result<u64, String> {
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid timeout '{raw}': expected a non-negative integer followed by ms/s/m/h/d (e.g., '30s', '5m', '1h') or '0'/'none'"
+        ));
+    }
+    num_str
+        .parse::<u64>()
+        .map_err(|_| format!("timeout '{raw}' is too large"))
+}
 
 /// Helper for `serde_yaml::Value` fields — accepts any valid YAML/JSON value.
 fn any_value_schema(_: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
@@ -250,6 +374,17 @@ pub struct DefaultsSettings {
     /// Default: `"4h"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_window: Option<String>,
+
+    /// Default wall-clock timeout for all steps.
+    /// Accepts whole seconds (e.g., `600`) or duration strings (e.g., `"10m"`, `"30s"`, `"0"`/`"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutValue>,
+
+    /// Default no-output watchdog limit for all steps.
+    /// Stops a step if it produces no stdout or stderr output for this duration.
+    /// Accepts whole seconds (e.g., `300`) or duration strings (e.g., `"5m"`, `"30s"`, `"0"`/`"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout: Option<TimeoutValue>,
 }
 
 impl Default for DefaultsSettings {
@@ -259,6 +394,8 @@ impl Default for DefaultsSettings {
             auto_run: true,
             prompt_on_rerun: false,
             rerun_window: None,
+            timeout: None,
+            no_output_timeout: None,
         }
     }
 }
@@ -269,6 +406,8 @@ impl DefaultsSettings {
             && self.auto_run
             && !self.prompt_on_rerun
             && self.rerun_window.is_none()
+            && self.timeout.is_none()
+            && self.no_output_timeout.is_none()
     }
 }
 
@@ -403,6 +542,16 @@ pub struct ExecutionConfig {
     /// Step requires sudo/elevated permissions
     #[serde(default, skip_serializing_if = "is_false")]
     pub requires_sudo: bool,
+
+    /// Maximum wall-clock duration for this step before it is stopped as failed.
+    /// Accepts whole seconds (e.g., `600`) or duration strings (e.g., `"10m"`, `"30s"`, `"0"`/`"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutValue>,
+
+    /// Maximum duration without stdout or stderr output before this step is stopped as failed.
+    /// Accepts whole seconds (e.g., `300`) or duration strings (e.g., `"5m"`, `"30s"`, `"0"`/`"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout: Option<TimeoutValue>,
 }
 
 /// Fields related to environment variable management.
@@ -883,6 +1032,14 @@ pub struct StepOverride {
     /// Override run_lock flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_lock: Option<bool>,
+
+    /// Override wall-clock step timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutValue>,
+
+    /// Override no-output watchdog limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout: Option<TimeoutValue>,
 }
 
 /// Workflow-level settings overrides
@@ -1224,6 +1381,14 @@ pub struct StepEnvironmentOverride {
     /// Override run_lock
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_lock: Option<bool>,
+
+    /// Override wall-clock step timeout
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutValue>,
+
+    /// Override no-output watchdog limit
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout: Option<TimeoutValue>,
 }
 
 impl BivvyConfig {
@@ -3031,6 +3196,179 @@ workflows:
                 .unwrap()
                 .non_interactive,
             Some(true)
+        );
+    }
+
+    #[test]
+    fn timeout_value_parses_seconds_and_duration_strings() {
+        assert_eq!(
+            TimeoutValue::Seconds(45).parse_duration().unwrap(),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(TimeoutValue::Seconds(0).parse_duration().unwrap(), None);
+        assert_eq!(
+            TimeoutValue::Duration("500ms".to_string())
+                .parse_duration()
+                .unwrap(),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            TimeoutValue::Duration("30s".to_string())
+                .parse_duration()
+                .unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            TimeoutValue::Duration("5m".to_string())
+                .parse_duration()
+                .unwrap(),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            TimeoutValue::Duration("2h".to_string())
+                .parse_duration()
+                .unwrap(),
+            Some(Duration::from_secs(7_200))
+        );
+        assert_eq!(
+            TimeoutValue::Duration("1d".to_string())
+                .parse_duration()
+                .unwrap(),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            TimeoutValue::Duration("0".to_string())
+                .parse_duration()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            TimeoutValue::Duration("none".to_string())
+                .parse_duration()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            TimeoutValue::Duration("off".to_string())
+                .parse_duration()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            TimeoutValue::Duration("0s".to_string())
+                .parse_duration()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            TimeoutValue::Duration("0ms".to_string())
+                .parse_duration()
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn timeout_value_rejects_invalid_strings() {
+        for bad in ["", "   ", "30", "10mm", "-5s", "+5s", "abc", "5\u{65E5}"] {
+            assert!(
+                TimeoutValue::Duration(bad.to_string())
+                    .parse_duration()
+                    .is_err(),
+                "expected error for '{bad}'"
+            );
+        }
+        assert!(TimeoutValue::Duration("999999999999999999999d".to_string())
+            .parse_duration()
+            .is_err());
+    }
+
+    #[test]
+    fn timeout_value_formats_durations() {
+        assert_eq!(TimeoutValue::format_duration(Duration::ZERO), "0s");
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_millis(250)),
+            "250ms"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_millis(1_500)),
+            "1500ms"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_secs(45)),
+            "45s"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_secs(300)),
+            "5m"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_secs(90)),
+            "1m 30s"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_secs(3_600)),
+            "1h"
+        );
+        assert_eq!(
+            TimeoutValue::format_duration(Duration::from_secs(86_400)),
+            "1d"
+        );
+    }
+
+    #[test]
+    fn parses_step_default_override_and_environment_timeouts() {
+        let yaml = r#"
+settings:
+  defaults:
+    timeout: "15m"
+    no_output_timeout: 300
+steps:
+  test:
+    command: "cargo test"
+    timeout: 600
+    no_output_timeout: "2m"
+    environments:
+      ci:
+        timeout: "30m"
+        no_output_timeout: "none"
+workflows:
+  gate:
+    steps: [test]
+    overrides:
+      test:
+        timeout: "45m"
+        no_output_timeout: "5m"
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            config.settings.defaults.timeout,
+            Some(TimeoutValue::Duration("15m".to_string()))
+        );
+        assert_eq!(
+            config.settings.defaults.no_output_timeout,
+            Some(TimeoutValue::Seconds(300))
+        );
+        assert!(!config.settings.defaults.is_default());
+
+        let step = &config.steps["test"];
+        assert_eq!(step.execution.timeout, Some(TimeoutValue::Seconds(600)));
+        assert_eq!(
+            step.execution.no_output_timeout,
+            Some(TimeoutValue::Duration("2m".to_string()))
+        );
+        let ci = &step.scoping.environments["ci"];
+        assert_eq!(ci.timeout, Some(TimeoutValue::Duration("30m".to_string())));
+        assert_eq!(
+            ci.no_output_timeout,
+            Some(TimeoutValue::Duration("none".to_string()))
+        );
+
+        let ov = &config.workflows["gate"].overrides["test"];
+        assert_eq!(ov.timeout, Some(TimeoutValue::Duration("45m".to_string())));
+        assert_eq!(
+            ov.no_output_timeout,
+            Some(TimeoutValue::Duration("5m".to_string()))
         );
     }
 }

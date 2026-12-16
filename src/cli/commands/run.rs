@@ -159,7 +159,9 @@ impl RunCommand {
                 ResolvedStep::from_config(name, step_config, environment)
             };
 
-            // Apply global defaults for fields that weren't explicitly set at step level
+            let env_override =
+                environment.and_then(|env_name| step_config.scoping.environments.get(env_name));
+
             if step_config.behavior.auto_run.is_none() {
                 resolved.behavior.auto_run = defaults.auto_run;
             }
@@ -172,6 +174,20 @@ impl RunCommand {
                         resolved.behavior.rerun_window = w;
                     }
                 }
+            }
+            if step_config.execution.timeout.is_none()
+                && env_override.and_then(|o| o.timeout.as_ref()).is_none()
+            {
+                resolved.execution.timeout =
+                    crate::steps::resolved::resolve_timeout(defaults.timeout.as_ref());
+            }
+            if step_config.execution.no_output_timeout.is_none()
+                && env_override
+                    .and_then(|o| o.no_output_timeout.as_ref())
+                    .is_none()
+            {
+                resolved.execution.no_output_timeout =
+                    crate::steps::resolved::resolve_timeout(defaults.no_output_timeout.as_ref());
             }
 
             steps.insert(name.clone(), resolved);
@@ -612,7 +628,12 @@ impl Command for RunCommand {
                     crate::steps::StepStatus::Cancelled => crate::state::StepStatus::Cancelled,
                     _ => crate::state::StepStatus::NeverRun,
                 };
-                state.record_step_result(&step_result.name, status, step_result.duration);
+                state.record_step_result_with_error(
+                    &step_result.name,
+                    status,
+                    step_result.duration,
+                    step_result.error.clone(),
+                );
             }
 
             state.save(&project_id)?;

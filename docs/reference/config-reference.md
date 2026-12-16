@@ -56,6 +56,8 @@ Project-wide (or system-wide) defaults for step behavior. Step-level settings ov
 | `auto_run` | bool | `true` | Whether steps auto-run when the pipeline says they need to run. When `false`, the user is prompted before each step executes. |
 | `prompt_on_rerun` | bool | `false` | Whether to prompt before re-running a recently completed step. When `false`, recently-completed steps are silently skipped. |
 | `rerun_window` | string | `"4h"` | Default rerun window for all steps. Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`. |
+| `timeout` | int \| string | - | Default wall-clock timeout for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
+| `no_output_timeout` | int \| string | - | Default no-output watchdog limit for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
 
 ### Step
 
@@ -90,6 +92,8 @@ At minimum, a step needs either `command` or `template`.
 | `sensitive` | bool | `false` | Hide command and suppress output |
 | `force` | bool | `false` | Always re-run, bypassing `check`/`checks`/`satisfied_when` (equivalent to listing the step in `--force` on every run; preconditions still apply) |
 | `run_lock` | bool | `false` | Hold a worktree run lock while the step executes so `bivvy status --active` detects it and `bivvy cancel` can stop it |
+| `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
+| `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |
@@ -204,6 +208,8 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `prompt_on_rerun` | bool | — | Override step's `prompt_on_rerun` flag |
 | `rerun_window` | string | — | Override step's `rerun_window` |
 | `run_lock` | bool | - | Override step's `run_lock` flag |
+| `timeout` | int \| string | - | Override step's `timeout` limit (`0` or `"none"` disables it) |
+| `no_output_timeout` | int \| string | - | Override step's `no_output_timeout` watchdog (`0` or `"none"` disables it) |
 
 > **Note:** The schema also accepts `skip_prompt` (bool) and `required` (bool)
 > for backward compatibility, but these fields are not read by the runner —
@@ -290,6 +296,8 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional — only 
 | `auto_run` | bool | Override auto_run flag |
 | `rerun_window` | string | Override rerun window |
 | `run_lock` | bool | Override run_lock flag |
+| `timeout` | int \| string | Override wall-clock step timeout (`0` or `"none"` disables it) |
+| `no_output_timeout` | int \| string | Override no-output watchdog limit (`0` or `"none"` disables it) |
 
 ### Var Definition
 

@@ -39,6 +39,7 @@ impl EventConsumer for StateRecorder {
                 name,
                 success,
                 duration_ms,
+                error,
                 ..
             } => {
                 let status = if *success {
@@ -53,7 +54,12 @@ impl EventConsumer for StateRecorder {
                     );
                     e.into_inner()
                 });
-                store.record_step_result(name, status, Duration::from_millis(*duration_ms));
+                store.record_step_result_with_error(
+                    name,
+                    status,
+                    Duration::from_millis(*duration_ms),
+                    error.clone(),
+                );
             }
             BivvyEvent::StepSkipped { name, .. } => {
                 let mut store = self.store.lock().unwrap_or_else(|e| {
@@ -107,7 +113,12 @@ mod tests {
             duration_ms: 500,
             error: Some("exit code 1".to_string()),
         });
-        assert!(!store.lock().unwrap().is_step_complete("build"));
+        let s = store.lock().unwrap();
+        assert!(!s.is_step_complete("build"));
+        assert_eq!(
+            s.get_step("build").and_then(|st| st.error.as_deref()),
+            Some("exit code 1")
+        );
     }
 
     #[test]

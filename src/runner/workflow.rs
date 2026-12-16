@@ -299,13 +299,20 @@ impl<'a> WorkflowRunner<'a> {
                 total,
             });
 
+            let step_override = step_overrides.get(step_name);
             let exec_options = ExecutionOptions {
                 force: step_forced,
                 dry_run: options.dry_run,
                 capture_output: true,
                 run_lock_workflow: Some(workflow_name.to_string()),
                 run_lock_log_path: options.log_path.clone(),
-                run_lock_override: step_overrides.get(step_name).and_then(|o| o.run_lock),
+                run_lock_override: step_override.and_then(|o| o.run_lock),
+                timeout_override: step_override
+                    .and_then(|o| o.timeout.as_ref())
+                    .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+                no_output_timeout_override: step_override
+                    .and_then(|o| o.no_output_timeout.as_ref())
+                    .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
                 ..Default::default()
             };
 
@@ -482,7 +489,12 @@ pub(super) fn record_step_state(
         StepStatus::Cancelled => crate::state::StepStatus::Cancelled,
         _ => crate::state::StepStatus::NeverRun,
     };
-    state.record_step_result(step_name, state_status, result.duration);
+    state.record_step_result_with_error(
+        step_name,
+        state_status,
+        result.duration,
+        result.error.clone(),
+    );
 }
 
 #[cfg(test)]
