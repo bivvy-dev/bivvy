@@ -88,9 +88,9 @@ run_reviewer() {
   status=0
   if [ -n "${REX_BLOCK:-}" ] && command -v rex >/dev/null 2>&1; then
     # shellcheck disable=SC2016
-    created="$(rex window new -s "$REX_BLOCK" "bivvy review" --keep-open --focus=false \
+    created="$(rex window new -s "$REX_BLOCK" "bivvy review" --focus=false \
       --env PATH --env CLAUDE_CONFIG_DIR --env CODEX_HOME -c "$PWD" --json \
-      -- sh -c 'sh scripts/bivvy-gate.sh reviewer-pane "$1" "$2"; printf "%s\n" "$?" > "$2/done"' sh "$reviewer" "$work" 2>/dev/null)" || created=""
+      -- sh -c '{ sh scripts/bivvy-gate.sh reviewer-pane "$1" "$2"; printf "%s\n" "$?" > "$2/done.next"; } 2>&1 | tee "$2/pane.log"; mv "$2/done.next" "$2/done"' sh "$reviewer" "$work" 2>/dev/null)" || created=""
     block="$(printf '%s' "$created" | perl -MJSON::PP -e 'local $/; print JSON::PP->new->decode(<STDIN>)->{block_ids}[0] // ""' 2>/dev/null)" || block=""
     if [ -z "$block" ]; then
       (reviewer_pane "$reviewer" "$work") >&2 || status=$?
@@ -103,8 +103,9 @@ run_reviewer() {
         sleep 2
       done
       status="$(cat "$work/done")"
-      if [ "$status" -eq 0 ]; then
-        rex block close "$block" >/dev/null 2>&1 || true
+      rex block close "$block" >/dev/null 2>&1 || true
+      if [ "$status" -ne 0 ] && [ "$status" -ne "$findings_status" ] && [ -s "$work/pane.log" ]; then
+        cat "$work/pane.log" >&2
       fi
     fi
   else
@@ -123,7 +124,7 @@ review() {
   [ -n "$(git diff --cached --name-only "$(review_base)")" ] || fail "nothing is staged to review"
   tree="$(staged_tree)"
   key="$(step_key review "$tree")"
-  output="$(run_reviewer)" || fail "the reviewer did not finish; its tab shows why" 2
+  output="$(run_reviewer)" || fail "the reviewer did not finish; see its output above" 2
   verdict="$(printf '%s' "$output" | verdict_field)" || fail "the reviewer's answer could not be read: $(printf '%s' "$output" | head -c 300)" 2
   printf '%s\n' "$verdict" > "$(records_dir)/review-$key.txt"
   require_inputs_clean "."

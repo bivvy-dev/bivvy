@@ -60,10 +60,10 @@ test_review_tab() {
   stage_line src/lib.rs 'pub fn three() -> u32 { 3 }'
   : > "$work_root/stub.log"
   GATE_TEST_REX_BLOCK=stub-pane STUB_REVIEW=findings expect_status "findings in a review tab fail" fail review
-  if grep -q "rex window new -s stub-pane bivvy review" "$work_root/stub.log" && ! grep -q "rex block close" "$work_root/stub.log"; then
+  if grep -q "rex window new -s stub-pane bivvy review" "$work_root/stub.log" && grep -q "rex block close stub-block" "$work_root/stub.log" && ! grep -q -- "--keep-open" "$work_root/stub.log"; then
     passed=$((passed + 1))
   else
-    record_failure "the review opens in a tab and the tab stays open after findings"
+    record_failure "the review opens in a tab that closes itself, and is closed after findings"
   fi
   : > "$work_root/stub.log"
   GATE_TEST_REX_BLOCK=stub-pane STUB_REVIEW=clean expect_status "a clean review in a tab passes" pass review
