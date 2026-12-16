@@ -210,6 +210,22 @@ impl<'a> WorkflowRunner<'a> {
             on_progress(RunProgress::StepSkipped { name: skip_name });
         }
 
+        if self.config.settings.execution.parallel {
+            return self.run_with_progress_parallel(
+                super::parallel::ParallelProgressRun {
+                    ctx,
+                    workflow_name,
+                    resolved_workflow: &resolved_workflow,
+                    plan,
+                    step_base_envs: &step_base_envs,
+                    start,
+                },
+                gap_checker,
+                state,
+                on_progress,
+            );
+        }
+
         let mut results = Vec::new();
         let mut all_success = true;
         let mut workflow_cancelled = false;
@@ -263,10 +279,23 @@ impl<'a> WorkflowRunner<'a> {
                         .with_workflow(workflow_name);
                 let precond_result = evaluator.evaluate(&precondition);
                 if !precond_result.passed_check() {
-                    return Err(BivvyError::StepExecutionError {
-                        step: step_name.clone(),
-                        message: format!("Precondition failed: {}", precond_result.description),
+                    let fail_result = StepResult::failure(
+                        step_name,
+                        Duration::ZERO,
+                        format!("Precondition failed: {}", precond_result.description),
+                        None,
+                    );
+                    on_progress(RunProgress::StepFinished {
+                        name: step_name,
+                        result: &fail_result,
                     });
+                    if let Some(ref mut state_store) = state {
+                        record_step_state(step, step_name, &fail_result, state_store, project_root);
+                    }
+                    all_success = false;
+                    failed_steps.insert(step_name.clone());
+                    results.push(fail_result);
+                    continue;
                 }
             }
 
@@ -299,7 +328,8 @@ impl<'a> WorkflowRunner<'a> {
                 total,
             });
 
-            let step_override = step_overrides.get(step_name);
+            let exec_overrides =
+                decision::resolve_step_exec_overrides(step_overrides.get(step_name));
             let step_after_always = decision::effective_after_always(
                 step,
                 step_name,
@@ -314,13 +344,9 @@ impl<'a> WorkflowRunner<'a> {
                 secret_patterns: self.config.settings.env_vars.secret_env.clone(),
                 run_lock_workflow: Some(workflow_name.to_string()),
                 run_lock_log_path: options.log_path.clone(),
-                run_lock_override: step_override.and_then(|o| o.run_lock),
-                timeout_override: step_override
-                    .and_then(|o| o.timeout.as_ref())
-                    .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
-                no_output_timeout_override: step_override
-                    .and_then(|o| o.no_output_timeout.as_ref())
-                    .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+                run_lock_override: exec_overrides.run_lock,
+                timeout_override: exec_overrides.timeout,
+                no_output_timeout_override: exec_overrides.no_output_timeout,
                 after_always: Some(step_after_always),
             };
 

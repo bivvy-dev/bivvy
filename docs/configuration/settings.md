@@ -84,8 +84,20 @@ settings:
   max_parallel: 4     # Maximum concurrent steps (default: 4)
 ```
 
-When `parallel: true`, steps without dependencies between them can
-run concurrently. `max_parallel` caps how many run at once.
+When `parallel: true`, Bivvy starts each step as soon as all of its
+`depends_on` dependencies finish, running at most `max_parallel` steps
+at once. Values below `1` are treated as `1`.
+
+- A failed step or failed precondition blocks only steps that depend on
+  it. Independent steps still run and record their results.
+- Completed checks, skips, `--only`, `--skip`, `--force`, state
+  recording, and change-check baselines work the same as in sequential
+  runs.
+- Output and live status from concurrent steps are labeled with their
+  step name (such as `[lint]`), and the final summary lists every
+  step's result.
+- Steps that prompt for input or hold a `run_lock` coordinate so they
+  do not conflict with other running steps.
 
 ## History Retention
 

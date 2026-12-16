@@ -23,6 +23,7 @@
 //! `finish_*` methods are the canonical close path.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +98,9 @@ pub trait StepDisplay: OutputWriter + Prompter {
     fn live_output_callback(&mut self) -> Option<crate::shell::OutputCallback> {
         None
     }
+
+    /// Attribute live status and streamed output to `step_name` during parallel execution.
+    fn set_parallel_label(&mut self, _step_name: &str) {}
 }
 
 // ────────────────────────── Interactive impl ──────────────────────────
@@ -130,6 +134,8 @@ pub struct TerminalStepDisplay {
     base_message: String,
     /// Maximum tail capacity (depends on output mode).
     tail_capacity: usize,
+    /// Optional step name prefix used when steps run concurrently.
+    parallel_label: Option<String>,
 }
 
 impl TerminalStepDisplay {
@@ -157,6 +163,7 @@ impl TerminalStepDisplay {
             tail: VecDeque::new(),
             base_message: String::new(),
             tail_capacity: live_tail_capacity(mode),
+            parallel_label: None,
         }
     }
 
@@ -242,13 +249,12 @@ impl OutputWriter for TerminalStepDisplay {
     fn show_error_block(&mut self, command: &str, output: &str, hint: Option<&str>, indent: usize) {
         let b = &self.theme.border;
         let pad = " ".repeat(indent);
+        let command_header = match &self.parallel_label {
+            Some(label) => format!("Command [{}] ──────────────────", label),
+            None => "Command ──────────────────────────".to_string(),
+        };
         let mut lines = vec![
-            format!(
-                "{}{} {}",
-                pad,
-                b.apply_to("┌─"),
-                b.apply_to("Command ──────────────────────────")
-            ),
+            format!("{}{} {}", pad, b.apply_to("┌─"), b.apply_to(command_header)),
             format!(
                 "{}{} {}",
                 pad,
@@ -285,9 +291,7 @@ impl OutputWriter for TerminalStepDisplay {
             ));
         }
 
-        for line in &lines {
-            self.surface.println(line);
-        }
+        self.surface.println(&lines.join("\n"));
     }
 }
 
@@ -332,15 +336,11 @@ impl StepDisplay for TerminalStepDisplay {
         }
         let collapsed = Self::normalize_command(command);
         let prefix = " ".repeat(self.step_indent);
-        self.base_message = format!("Running `{}`...", collapsed);
+        self.base_message = match &self.parallel_label {
+            Some(label) => format!("[{}] Running `{}`...", label, collapsed),
+            None => format!("Running `{}`...", collapsed),
+        };
 
-        // The bar starts hidden: a bar's default standalone stderr target
-        // draws immediately on `set_message` and on the first steady tick,
-        // outside the multi-progress's height accounting. Those stray
-        // frames get baked into scrollback as stale "Running ..." lines
-        // (always right after a prompt, where the multi's fresh draw
-        // target has no lines to clear). `transient_above_pinned` swaps
-        // in the multi's remote draw target on mount.
         let bar = ProgressBar::hidden();
         bar.set_style(
             ProgressStyle::default_spinner()
@@ -350,7 +350,6 @@ impl StepDisplay for TerminalStepDisplay {
         );
         bar.set_message(self.base_message.clone());
 
-        // Reserve max_lines = 1 (spinner row) + tail_capacity.
         let max_lines = 1 + self.tail_capacity;
         let region = self.surface.transient_above_pinned(bar, max_lines);
         if let Some(bar) = region.bar_clone() {
@@ -383,27 +382,23 @@ impl StepDisplay for TerminalStepDisplay {
     }
 
     fn finish(&mut self, status: StepStatus, duration: Option<Duration>, detail: Option<&str>) {
-        // Drop the region first so the line is cleared before we print.
         self.region = None;
         if !self.mode.shows_status() && !matches!(status, StepStatus::Failed) {
-            // Failed lines still emit (errors are never silent), but
-            // success/skipped honor silent mode.
             return;
         }
 
-        // Build "Label" or "Label (Xms)" from the status enum — the
-        // sole source of truth for what gets printed on the result row.
         let label = status.label();
         let body = match duration {
             Some(d) => format!("{} ({})", label, format_duration(d)),
             None => label.to_string(),
         };
 
-        // Icon + label colored to match the status. The icon comes
-        // from the status enum (`display_char`) — not from
-        // `theme.format_success` etc., which bake in their own icons
-        // and would emit "✓ ✓ Completed" / "✗ ✗ Failed" if combined.
-        let icon_body = format!("{} {}", status.display_char(), body);
+        let icon_body = match (&self.parallel_label, self.mode.shows_status(), status) {
+            (Some(step_label), false, StepStatus::Failed) => {
+                format!("[{}] {} {}", step_label, status.display_char(), body)
+            }
+            _ => format!("{} {}", status.display_char(), body),
+        };
         let styled_body: String = match status {
             StepStatus::Completed => self.theme.success.apply_to(icon_body).to_string(),
             StepStatus::Failed => self.theme.error.apply_to(icon_body).to_string(),
@@ -444,8 +439,6 @@ impl StepDisplay for TerminalStepDisplay {
     }
 
     fn live_output_callback(&mut self) -> Option<crate::shell::OutputCallback> {
-        // Reuse the existing spinner-based ring buffer in spinner.rs —
-        // it operates on a cloned ProgressBar with no &mut self required.
         if self.tail_capacity == 0 {
             return None;
         }
@@ -459,6 +452,10 @@ impl StepDisplay for TerminalStepDisplay {
             max_lines,
         ))
     }
+
+    fn set_parallel_label(&mut self, step_name: &str) {
+        self.parallel_label = Some(step_name.to_string());
+    }
 }
 
 // ─────────────────────── Non-interactive impl ────────────────────────
@@ -468,6 +465,7 @@ pub struct NonInteractiveStepDisplay {
     mode: OutputMode,
     step_number: String,
     step_indent: usize,
+    parallel_label: Option<String>,
 }
 
 impl NonInteractiveStepDisplay {
@@ -479,31 +477,52 @@ impl NonInteractiveStepDisplay {
             mode,
             step_number,
             step_indent,
+            parallel_label: None,
         }
+    }
+
+    fn write_stdout_line(text: &str) {
+        let line = format!("{text}\n");
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(line.as_bytes());
+    }
+
+    fn write_stderr_line(text: &str) {
+        let line = format!("{text}\n");
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(line.as_bytes());
     }
 }
 
 impl OutputWriter for NonInteractiveStepDisplay {
     fn message(&mut self, msg: &str) {
         if self.mode.shows_status() {
-            println!("{}", msg);
+            Self::write_stdout_line(msg);
         }
     }
 
     fn success(&mut self, msg: &str) {
         if self.mode.shows_status() {
-            println!("✓ {}", msg);
+            Self::write_stdout_line(&format!("✓ {}", msg));
         }
     }
 
     fn warning(&mut self, msg: &str) {
         if self.mode.shows_status() {
-            eprintln!("⚠ {}", msg);
+            match &self.parallel_label {
+                Some(label) => {
+                    Self::write_stderr_line(&format!("⚠ [{}] {}", label, msg.trim_start()))
+                }
+                None => Self::write_stderr_line(&format!("⚠ {}", msg)),
+            }
         }
     }
 
     fn error(&mut self, msg: &str) {
-        eprintln!("✗ {}", msg);
+        match &self.parallel_label {
+            Some(label) => Self::write_stderr_line(&format!("✗ [{}] {}", label, msg.trim_start())),
+            None => Self::write_stderr_line(&format!("✗ {}", msg)),
+        }
     }
 
     fn show_hint(&mut self, hint: &str) {
@@ -514,20 +533,27 @@ impl OutputWriter for NonInteractiveStepDisplay {
 
     fn show_error_block(&mut self, command: &str, output: &str, hint: Option<&str>, indent: usize) {
         let pad = " ".repeat(indent);
-        eprintln!();
-        eprintln!("{}┌─ Command ──────────────────────────", pad);
-        eprintln!("{}│ {}", pad, command);
+        let command_header = match &self.parallel_label {
+            Some(label) => format!("Command [{}] ──────────────────", label),
+            None => "Command ──────────────────────────".to_string(),
+        };
+        let mut lines = vec![
+            String::new(),
+            format!("{}┌─ {}", pad, command_header),
+            format!("{}│ {}", pad, command),
+        ];
         if !output.is_empty() {
-            eprintln!("{}├─ Output ───────────────────────────", pad);
+            lines.push(format!("{}├─ Output ───────────────────────────", pad));
             for line in output.lines() {
-                eprintln!("{}│ {}", pad, line);
+                lines.push(format!("{}│ {}", pad, line));
             }
         }
-        eprintln!("{}└────────────────────────────────────", pad);
+        lines.push(format!("{}└────────────────────────────────────", pad));
         if let Some(h) = hint {
-            eprintln!();
-            eprintln!("{}Hint: {}", pad, h);
+            lines.push(String::new());
+            lines.push(format!("{}Hint: {}", pad, h));
         }
+        Self::write_stderr_line(&lines.join("\n"));
     }
 }
 
@@ -576,8 +602,15 @@ impl StepDisplay for NonInteractiveStepDisplay {
             return;
         }
         let collapsed = TerminalStepDisplay::normalize_command(command);
-        let prefix = " ".repeat(self.step_indent);
-        println!("{}Running `{}`...", prefix, collapsed);
+        match &self.parallel_label {
+            Some(label) => {
+                Self::write_stdout_line(&format!("[{}] Running `{}`...", label, collapsed));
+            }
+            None => {
+                let prefix = " ".repeat(self.step_indent);
+                Self::write_stdout_line(&format!("{}Running `{}`...", prefix, collapsed));
+            }
+        }
     }
 
     fn update_live_output(&mut self, line: OutputLine) {
@@ -600,12 +633,25 @@ impl StepDisplay for NonInteractiveStepDisplay {
             None => label.to_string(),
         };
         let detail_str = detail.map(|d| format!(" — {}", d)).unwrap_or_default();
-        let pad = " ".repeat(self.step_indent);
-        let line = format!("{}{} {}{}", pad, status.display_char(), body, detail_str);
+        let line = match &self.parallel_label {
+            Some(step_label) => {
+                format!(
+                    "[{}] {} {}{}",
+                    step_label,
+                    status.display_char(),
+                    body,
+                    detail_str
+                )
+            }
+            None => {
+                let pad = " ".repeat(self.step_indent);
+                format!("{}{} {}{}", pad, status.display_char(), body, detail_str)
+            }
+        };
         if matches!(status, StepStatus::Failed) {
-            eprintln!("{}", line);
+            Self::write_stderr_line(&line);
         } else {
-            println!("{}", line);
+            Self::write_stdout_line(&line);
         }
     }
 
@@ -629,12 +675,19 @@ impl StepDisplay for NonInteractiveStepDisplay {
 
     fn live_output_callback(&mut self) -> Option<crate::shell::OutputCallback> {
         if matches!(self.mode, OutputMode::Verbose) {
-            Some(Box::new(crate::ui::VerboseStreamSink::new(
-                self.step_indent,
-            )))
+            match &self.parallel_label {
+                Some(label) => Some(Box::new(crate::ui::PrefixedStreamSink::new(label))),
+                None => Some(Box::new(crate::ui::VerboseStreamSink::new(
+                    self.step_indent,
+                ))),
+            }
         } else {
             None
         }
+    }
+
+    fn set_parallel_label(&mut self, step_name: &str) {
+        self.parallel_label = Some(step_name.to_string());
     }
 }
 
@@ -791,5 +844,28 @@ mod tests {
         };
         let result = s.prompt(&prompt).unwrap();
         assert_eq!(result.as_string(), "default_value");
+    }
+
+    #[test]
+    fn terminal_step_display_parallel_label_prefixes_spinner() {
+        let surface = TerminalSurface::hidden();
+        let mut s = TerminalStepDisplay::new(surface, OutputMode::Normal, 0, 2);
+        s.set_parallel_label("lint");
+        s.start_running("cargo clippy");
+        assert!(s.base_message.starts_with("[lint] Running `cargo clippy`"));
+        assert!(s.live_output_callback().is_some());
+        s.finish(StepStatus::Completed, Some(Duration::from_millis(5)), None);
+        assert!(s.region.is_none());
+    }
+
+    #[test]
+    fn non_interactive_step_display_parallel_label_uses_prefixed_callback() {
+        let mut s = NonInteractiveStepDisplay::new(OutputMode::Verbose, 0, 2);
+        s.set_parallel_label("format");
+        assert!(s.live_output_callback().is_some());
+
+        let mut quiet = NonInteractiveStepDisplay::new(OutputMode::Normal, 0, 2);
+        quiet.set_parallel_label("format");
+        assert!(quiet.live_output_callback().is_none());
     }
 }

@@ -125,6 +125,45 @@ impl OutputSink for VerboseStreamSink {
     }
 }
 
+/// Streams command output lines to stdout prefixed with `[step_name] `.
+///
+/// Used in non-interactive verbose mode during parallel execution so
+/// interleaved lines from concurrent steps stay attributed to their step.
+pub struct PrefixedStreamSink {
+    step_name: String,
+}
+
+impl PrefixedStreamSink {
+    /// Create a sink that prefixes each non-empty output line with `[step_name] `.
+    pub fn new(step_name: impl Into<String>) -> Self {
+        Self {
+            step_name: step_name.into(),
+        }
+    }
+
+    /// Format a single output line with its step prefix, returning `None` for empty lines.
+    pub fn format_line(&self, line: &OutputLine) -> Option<String> {
+        let text = match line {
+            OutputLine::Stdout(s) | OutputLine::Stderr(s) => s.trim_end(),
+        };
+        if text.is_empty() {
+            None
+        } else {
+            Some(format!("[{}] {}", self.step_name, text))
+        }
+    }
+}
+
+impl OutputSink for PrefixedStreamSink {
+    fn write_line(&self, line: OutputLine) {
+        if let Some(formatted) = self.format_line(&line) {
+            let line_buf = format!("{formatted}\n");
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(line_buf.as_bytes());
+        }
+    }
+}
+
 /// Streams fix-command output to stderr with a `"    fix: "` prefix.
 ///
 /// Used by the recovery module when running a suggested fix command.
@@ -245,6 +284,24 @@ mod tests {
 
         let sink = VerboseStreamSink::new(0);
         assert_eq!(sink.indent, "");
+    }
+
+    #[test]
+    fn prefixed_stream_sink_formats_and_skips_empty() {
+        let sink = PrefixedStreamSink::new("lint");
+        assert_eq!(
+            sink.format_line(&OutputLine::Stdout("warning: unused\n".to_string())),
+            Some("[lint] warning: unused".to_string())
+        );
+        assert_eq!(
+            sink.format_line(&OutputLine::Stderr("error detail  ".to_string())),
+            Some("[lint] error detail".to_string())
+        );
+        assert_eq!(
+            sink.format_line(&OutputLine::Stdout("   ".to_string())),
+            None
+        );
+        sink.write_line(OutputLine::Stdout("".to_string()));
     }
 
     // --- Label helper tests ---

@@ -25,7 +25,74 @@ use super::recovery::{self, RecoveryAction};
 /// Maximum total execution attempts per step (auto-retries + manual retries).
 /// Prevents infinite loops when the recovery prompt always returns "retry"
 /// (e.g., in test environments with MockUI).
-const MAX_STEP_ATTEMPTS: u32 = 100;
+pub(super) const MAX_STEP_ATTEMPTS: u32 = 100;
+
+/// Diagnostic analysis produced after a step fails.
+pub(super) struct FailureAnalysis {
+    pub combined_output: String,
+    pub fix: Option<FixSuggestion>,
+    pub hint: Option<String>,
+    pub resolutions: Vec<diagnostic::ResolutionCandidate>,
+}
+
+/// Analyze a failed step result through the diagnostic funnel or pattern matcher.
+pub(super) fn analyze_step_failure(
+    result: &StepResult,
+    diagnostic_funnel: bool,
+    step_ctx: &StepContext<'_>,
+    workflow_state: &diagnostic::WorkflowState<'_>,
+) -> FailureAnalysis {
+    let trimmed_output = result
+        .output
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let combined_output = match (result.termination_reason, trimmed_output) {
+        (Some(_), Some(out)) => {
+            let reason = result.error.as_deref().unwrap_or("Command failed");
+            format!("{reason}\n{out}")
+        }
+        (_, Some(out)) => out.to_string(),
+        (_, None) => result
+            .error
+            .as_deref()
+            .unwrap_or("Command failed")
+            .to_string(),
+    };
+
+    let (fix, hint, resolutions) = if diagnostic_funnel {
+        let diag_ctx = diagnostic::StepContext {
+            name: step_ctx.name,
+            command: step_ctx.command,
+            requires: step_ctx.requires,
+            template: step_ctx.template,
+        };
+        let diag = diagnostic::diagnose(&combined_output, &diag_ctx, workflow_state);
+        let hints: Vec<String> = diag
+            .resolutions
+            .iter()
+            .filter(|r| r.confidence >= 0.1 && r.confidence < 0.3)
+            .map(|r| r.label.clone())
+            .collect();
+        let hint = if hints.is_empty() {
+            None
+        } else {
+            Some(format!("You might try: {}", hints.join(", or ")))
+        };
+        (None, hint, diag.resolutions)
+    } else {
+        let fix = patterns::find_fix(&combined_output, step_ctx);
+        let hint = patterns::find_hint(&combined_output, step_ctx);
+        (fix, hint, Vec::new())
+    };
+
+    FailureAnalysis {
+        combined_output,
+        fix,
+        hint,
+        resolutions,
+    }
+}
 
 /// Result of executing a step with the retry/recovery loop.
 pub(super) struct StepExecutionResult {
@@ -228,49 +295,12 @@ pub(super) fn execute_step_with_recovery(
                 );
                 let _ = duration_str;
 
-                let trimmed_output = result
-                    .output
-                    .as_deref()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty());
-                let combined_output = match (result.termination_reason, trimmed_output) {
-                    (Some(_), Some(out)) => {
-                        let reason = result.error.as_deref().unwrap_or("Command failed");
-                        format!("{reason}\n{out}")
-                    }
-                    (_, Some(out)) => out.to_string(),
-                    (_, None) => result
-                        .error
-                        .as_deref()
-                        .unwrap_or("Command failed")
-                        .to_string(),
-                };
-
-                let (fix, hint, resolutions) = if diagnostic_funnel {
-                    let diag_ctx = diagnostic::StepContext {
-                        name: step_ctx.name,
-                        command: step_ctx.command,
-                        requires: step_ctx.requires,
-                        template: step_ctx.template,
-                    };
-                    let diag = diagnostic::diagnose(&combined_output, &diag_ctx, workflow_state);
-                    let hints: Vec<String> = diag
-                        .resolutions
-                        .iter()
-                        .filter(|r| r.confidence >= 0.1 && r.confidence < 0.3)
-                        .map(|r| r.label.clone())
-                        .collect();
-                    let hint = if hints.is_empty() {
-                        None
-                    } else {
-                        Some(format!("You might try: {}", hints.join(", or ")))
-                    };
-                    (None, hint, diag.resolutions)
-                } else {
-                    let fix = patterns::find_fix(&combined_output, step_ctx);
-                    let hint = patterns::find_hint(&combined_output, step_ctx);
-                    (fix, hint, Vec::new())
-                };
+                let FailureAnalysis {
+                    combined_output,
+                    fix,
+                    hint,
+                    resolutions,
+                } = analyze_step_failure(&result, diagnostic_funnel, step_ctx, workflow_state);
 
                 let output_was_streamed =
                     !step_display.is_interactive() && output_mode == OutputMode::Verbose;
@@ -375,7 +405,7 @@ pub(super) fn execute_step_with_recovery(
     })
 }
 
-fn report_after_hook_errors(
+pub(super) fn report_after_hook_errors(
     step_name: &str,
     errors: &[String],
     step_indent: usize,
@@ -395,37 +425,37 @@ fn report_after_hook_errors(
 }
 
 /// Immutable description of a step failure, fed to the recovery menu.
-struct FailureContext<'a> {
+pub(super) struct FailureContext<'a> {
     /// The failing step result; consumed if the user skips/aborts.
-    result: StepResult,
-    combined_output: &'a str,
-    fix: Option<FixSuggestion>,
-    hint: Option<String>,
-    resolutions: &'a [diagnostic::ResolutionCandidate],
-    diagnostic_funnel: bool,
+    pub result: StepResult,
+    pub combined_output: &'a str,
+    pub fix: Option<FixSuggestion>,
+    pub hint: Option<String>,
+    pub resolutions: &'a [diagnostic::ResolutionCandidate],
+    pub diagnostic_funnel: bool,
 }
 
 /// Mutable recovery state that the menu updates on the way out.
-struct RecoveryOutcome<'a> {
-    fix_history: &'a mut HashSet<String>,
-    retry_count: &'a mut u32,
-    skipped_by_user: &'a mut bool,
-    aborted: &'a mut bool,
-    final_result: &'a mut Option<StepResult>,
+pub(super) struct RecoveryOutcome<'a> {
+    pub fix_history: &'a mut HashSet<String>,
+    pub retry_count: &'a mut u32,
+    pub skipped_by_user: &'a mut bool,
+    pub aborted: &'a mut bool,
+    pub final_result: &'a mut Option<StepResult>,
 }
 
 /// Minimal step identity needed by the recovery menu (no `step_number` here).
-struct RecoveryStep<'a> {
-    step: &'a ResolvedStep,
-    name: &'a str,
-    indent: usize,
+pub(super) struct RecoveryStep<'a> {
+    pub step: &'a ResolvedStep,
+    pub name: &'a str,
+    pub indent: usize,
 }
 
 /// Environment paths/env-vars required to run fix commands and debug shells.
-struct RecoveryEnv<'a> {
-    project_root: &'a Path,
-    base_env: &'a HashMap<String, String>,
-    process_env: &'a HashMap<String, String>,
+pub(super) struct RecoveryEnv<'a> {
+    pub project_root: &'a Path,
+    pub base_env: &'a HashMap<String, String>,
+    pub process_env: &'a HashMap<String, String>,
 }
 
 /// Handle the interactive recovery menu after a step failure.
@@ -433,7 +463,7 @@ struct RecoveryEnv<'a> {
 /// Sets `final_result` (via `outcome`) if the user chose to skip or abort.
 /// Returns `Ok(())` to let the caller decide whether to continue or break
 /// the execution loop.
-fn handle_recovery_menu(
+pub(super) fn handle_recovery_menu(
     target: RecoveryStep<'_>,
     failure: FailureContext<'_>,
     outcome: &mut RecoveryOutcome<'_>,

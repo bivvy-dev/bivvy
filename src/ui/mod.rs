@@ -37,7 +37,7 @@ pub use mock::{MockSpinner, MockUI};
 pub use non_interactive::NonInteractiveUI;
 pub use output::{
     check_passed_label, rerun_prompt_label, satisfaction_label, FixOutputSink, Output, OutputMode,
-    VerboseStreamSink,
+    PrefixedStreamSink, VerboseStreamSink,
 };
 pub use preflight::PreflightCollector;
 pub use presenter::EventPresenter;

@@ -125,6 +125,33 @@ impl<'a> WorkflowRunner<'a> {
             ));
         }
 
+        if self.config.settings.execution.parallel {
+            return self.run_with_ui_parallel(
+                super::parallel_ui::ParallelUiRun {
+                    ctx,
+                    workflow_name,
+                    resolved_workflow: &resolved_workflow,
+                    plan,
+                    step_base_envs: &step_base_envs,
+                    workflow_non_interactive,
+                    effective_overrides: &effective_overrides,
+                    effective_force: &effective_force,
+                    theme: &theme,
+                    start,
+                },
+                RunInputs {
+                    gap_checker,
+                    state,
+                    satisfaction_cache,
+                },
+                RunChannels {
+                    ui,
+                    workflow_display,
+                    event_bus,
+                },
+            );
+        }
+
         let mut results = Vec::new();
         let mut all_success = true;
         let mut failed_steps: HashSet<String> = HashSet::new();

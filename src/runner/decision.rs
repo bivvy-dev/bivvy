@@ -4,9 +4,32 @@
 //! before execution: run it, skip it, block it, or prompt the user.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use crate::config::schema::StepOverride;
 use crate::steps::ResolvedStep;
+
+/// Resolved per-step execution overrides from a workflow override entry.
+pub(super) struct StepExecOverrides {
+    pub run_lock: Option<bool>,
+    pub timeout: Option<Option<Duration>>,
+    pub no_output_timeout: Option<Option<Duration>>,
+}
+
+/// Extract run-lock and timeout overrides from an optional workflow [`StepOverride`].
+pub(super) fn resolve_step_exec_overrides(
+    step_override: Option<&StepOverride>,
+) -> StepExecOverrides {
+    StepExecOverrides {
+        run_lock: step_override.and_then(|o| o.run_lock),
+        timeout: step_override
+            .and_then(|o| o.timeout.as_ref())
+            .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+        no_output_timeout: step_override
+            .and_then(|o| o.no_output_timeout.as_ref())
+            .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+    }
+}
 
 /// What to do with a step before execution.
 ///

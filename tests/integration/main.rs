@@ -4,5 +4,6 @@
 mod support;
 
 mod after_always_test;
+mod parallel_test;
 mod run_lock_test;
 mod timeout_test;

@@ -529,6 +529,7 @@ pub struct MockStepDisplay {
     state: Rc<RefCell<MockState>>,
     step_number: String,
     step_indent: usize,
+    parallel_label: Option<String>,
 }
 
 impl MockStepDisplay {
@@ -541,6 +542,7 @@ impl MockStepDisplay {
             state,
             step_number,
             step_indent,
+            parallel_label: None,
         }
     }
 }
@@ -605,10 +607,11 @@ impl super::step::StepDisplay for MockStepDisplay {
     }
 
     fn start_running(&mut self, command: &str) {
-        self.state
-            .borrow_mut()
-            .step_messages
-            .push(format!("Running `{}`...", command));
+        let line = match &self.parallel_label {
+            Some(label) => format!("[{}] Running `{}`...", label, command),
+            None => format!("Running `{}`...", command),
+        };
+        self.state.borrow_mut().step_messages.push(line);
     }
 
     fn update_live_output(&mut self, _line: crate::shell::OutputLine) {}
@@ -624,12 +627,16 @@ impl super::step::StepDisplay for MockStepDisplay {
             Some(d) => format!("{} ({})", label, crate::ui::format_duration(d)),
             None => label.to_string(),
         };
+        let entry = match &self.parallel_label {
+            Some(step_label) => format!("[{}] {}", step_label, body),
+            None => body,
+        };
         let mut state = self.state.borrow_mut();
         match status {
-            crate::steps::StepStatus::Completed => state.step_successes.push(body),
-            crate::steps::StepStatus::Failed => state.step_errors.push(body),
-            crate::steps::StepStatus::Skipped => state.step_skipped.push(body),
-            _ => state.step_messages.push(body),
+            crate::steps::StepStatus::Completed => state.step_successes.push(entry),
+            crate::steps::StepStatus::Failed => state.step_errors.push(entry),
+            crate::steps::StepStatus::Skipped => state.step_skipped.push(entry),
+            _ => state.step_messages.push(entry),
         }
     }
 
@@ -649,6 +656,10 @@ impl super::step::StepDisplay for MockStepDisplay {
 
     fn is_interactive(&self) -> bool {
         false
+    }
+
+    fn set_parallel_label(&mut self, step_name: &str) {
+        self.parallel_label = Some(step_name.to_string());
     }
 }
 

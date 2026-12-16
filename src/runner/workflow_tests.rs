@@ -4696,7 +4696,7 @@ fn non_ui_run_evaluates_change_precondition_with_step_context() {
     assert!(result.success);
 
     fs::write(project_dir.path().join("lock.txt"), "v2").unwrap();
-    let err = runner
+    let failed = runner
         .run(&RunContext {
             options: &options,
             interpolation: &ctx,
@@ -4704,11 +4704,14 @@ fn non_ui_run_evaluates_change_precondition_with_step_context() {
             base_env: &HashMap::new(),
             process_env: &HashMap::new(),
         })
-        .unwrap_err();
+        .unwrap();
+    assert!(!failed.success);
+    assert_eq!(failed.steps.len(), 1);
+    let err_msg = failed.steps[0].error.as_deref().unwrap_or("");
     assert!(
-        err.to_string().contains("changed"),
-        "expected precondition error mentioning change, got: {}",
-        err
+        err_msg.contains("Precondition failed") && err_msg.contains("changed"),
+        "expected precondition failure mentioning change, got: {}",
+        err_msg
     );
 }
 
@@ -5071,4 +5074,1326 @@ workflows:
     assert_eq!(step_res.after_hook_errors.len(), 1);
     assert!(step_res.after_hook_errors[0].contains("after err"));
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "failed");
+}
+
+#[cfg(unix)]
+fn barrier_command(my_file: &std::path::Path, peer_file: &std::path::Path) -> String {
+    format!(
+        "touch '{mine}'; i=0; while [ ! -f '{peer}' ]; do i=$((i + 1)); if [ $i -ge 200 ]; then exit 1; fi; sleep 0.02; done",
+        mine = my_file.display(),
+        peer = peer_file.display()
+    )
+}
+
+#[cfg(unix)]
+fn concurrency_probe_command(dir: &std::path::Path, target_peak: usize) -> String {
+    format!(
+        "LOCK='{d}/lock'; ACTIVE='{d}/active'; MAX='{d}/max'; \
+         while ! mkdir \"$LOCK\" 2>/dev/null; do sleep 0.005; done; \
+         cur=$(cat \"$ACTIVE\" 2>/dev/null || echo 0); \
+         cur=$((cur + 1)); echo \"$cur\" > \"$ACTIVE\"; \
+         mx=$(cat \"$MAX\" 2>/dev/null || echo 0); \
+         if [ \"$cur\" -gt \"$mx\" ]; then echo \"$cur\" > \"$MAX\"; fi; \
+         rmdir \"$LOCK\"; \
+         if [ {target} -gt 1 ]; then \
+           i=0; while [ \"$(cat \"$MAX\" 2>/dev/null || echo 0)\" -lt {target} ] && [ $i -lt 150 ]; do i=$((i + 1)); sleep 0.02; done; \
+         fi; \
+         sleep 0.05; \
+         while ! mkdir \"$LOCK\" 2>/dev/null; do sleep 0.005; done; \
+         cur=$(cat \"$ACTIVE\" 2>/dev/null || echo 1); \
+         cur=$((cur - 1)); echo \"$cur\" > \"$ACTIVE\"; \
+         rmdir \"$LOCK\"",
+        d = dir.display(),
+        target = target_peak
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_false_keeps_sequential_execution_order() {
+    let temp = TempDir::new().unwrap();
+    let log_file = temp.path().join("order.log");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: false
+workflows:
+  default:
+    steps: [first, second]
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "first".to_string(),
+        make_step(
+            "first",
+            &format!(
+                "echo first_start >> '{f}'; sleep 0.05; echo first_end >> '{f}'",
+                f = log_file.display()
+            ),
+            vec![],
+        ),
+    );
+    steps.insert(
+        "second".to_string(),
+        make_step(
+            "second",
+            &format!(
+                "echo second_start >> '{f}'; echo second_end >> '{f}'",
+                f = log_file.display()
+            ),
+            vec![],
+        ),
+    );
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    let lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["first_start", "first_end", "second_start", "second_end"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_true_runs_independent_steps_concurrently() {
+    let temp = TempDir::new().unwrap();
+    let a_started = temp.path().join("a.started");
+    let b_started = temp.path().join("b.started");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [a, b]
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "a".to_string(),
+        make_step("a", &barrier_command(&a_started, &b_started), vec![]),
+    );
+    steps.insert(
+        "b".to_string(),
+        make_step("b", &barrier_command(&b_started, &a_started), vec![]),
+    );
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    let names: Vec<&str> = result.steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["a", "b"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_enforces_max_parallel_cap_and_clamps_zero_to_one() {
+    let temp = TempDir::new().unwrap();
+    let probe_cmd = concurrency_probe_command(temp.path(), 2);
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [s1, s2, s3, s4, s5]
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    for name in ["s1", "s2", "s3", "s4", "s5"] {
+        steps.insert(name.to_string(), make_step(name, &probe_cmd, vec![]));
+    }
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(result.steps.len(), 5);
+    let peak: usize = fs::read_to_string(temp.path().join("max"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(peak, 2, "expected peak concurrency of 2, observed {peak}");
+
+    let zero_dir = TempDir::new().unwrap();
+    let zero_probe = concurrency_probe_command(zero_dir.path(), 1);
+    let zero_cfg: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 0
+workflows:
+  default:
+    steps: [z1, z2]
+"#,
+    )
+    .unwrap();
+    let mut zero_steps = HashMap::new();
+    zero_steps.insert("z1".to_string(), make_step("z1", &zero_probe, vec![]));
+    zero_steps.insert("z2".to_string(), make_step("z2", &zero_probe, vec![]));
+    let mut zero_runner = WorkflowRunner::new(&zero_cfg, zero_steps);
+    let zero_res = zero_runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: zero_dir.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(zero_res.success);
+    let zero_peak: usize = fs::read_to_string(zero_dir.path().join("max"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(zero_peak, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_diamond_respects_dependency_order() {
+    let temp = TempDir::new().unwrap();
+    let root_done = temp.path().join("root.done");
+    let left_started = temp.path().join("left.started");
+    let left_done = temp.path().join("left.done");
+    let right_started = temp.path().join("right.started");
+    let right_done = temp.path().join("right.done");
+    let join_ok = temp.path().join("join.ok");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 4
+workflows:
+  default:
+    steps: [root, left, right, join]
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "root".to_string(),
+        make_step("root", &format!("touch '{}'", root_done.display()), vec![]),
+    );
+    steps.insert(
+        "left".to_string(),
+        make_step(
+            "left",
+            &format!(
+                "[ -f '{root}' ] && {barrier} && touch '{done}'",
+                root = root_done.display(),
+                barrier = barrier_command(&left_started, &right_started),
+                done = left_done.display()
+            ),
+            vec!["root".to_string()],
+        ),
+    );
+    steps.insert(
+        "right".to_string(),
+        make_step(
+            "right",
+            &format!(
+                "[ -f '{root}' ] && {barrier} && touch '{done}'",
+                root = root_done.display(),
+                barrier = barrier_command(&right_started, &left_started),
+                done = right_done.display()
+            ),
+            vec!["root".to_string()],
+        ),
+    );
+    steps.insert(
+        "join".to_string(),
+        make_step(
+            "join",
+            &format!(
+                "[ -f '{left}' ] && [ -f '{right}' ] && touch '{ok}'",
+                left = left_done.display(),
+                right = right_done.display(),
+                ok = join_ok.display()
+            ),
+            vec!["left".to_string(), "right".to_string()],
+        ),
+    );
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    assert!(join_ok.exists());
+    let names: Vec<&str> = result.steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["root", "left", "right", "join"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_failure_and_precondition_block_only_dependents() {
+    use crate::checks::Check;
+
+    for parallel in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let dep_marker = temp.path().join("dep.ran");
+        let trans_marker = temp.path().join("trans.ran");
+        let precond_dep_marker = temp.path().join("precond_dep.ran");
+        let indep_marker = temp.path().join("indep.ran");
+        let allow_dep_marker = temp.path().join("allow_dep.ran");
+
+        let config: BivvyConfig = serde_yaml::from_str(&format!(
+            r#"
+settings:
+  parallel: {parallel}
+  max_parallel: 4
+workflows:
+  default:
+    steps: [failing, dep_on_fail, trans_dep, precond_fail, dep_on_precond, soft_fail, after_soft, independent]
+"#
+        ))
+        .unwrap();
+
+        let mut precond_step = make_step("precond_fail", "exit 0", vec![]);
+        precond_step.execution.precondition = Some(Check::Presence {
+            name: None,
+            target: Some("does/not/exist".to_string()),
+            kind: Some(crate::checks::PresenceKind::File),
+            command: None,
+        });
+
+        let mut soft_step = make_step("soft_fail", "exit 1", vec![]);
+        soft_step.behavior.allow_failure = true;
+
+        let mut steps = HashMap::new();
+        steps.insert(
+            "failing".to_string(),
+            make_step("failing", "exit 1", vec![]),
+        );
+        steps.insert(
+            "dep_on_fail".to_string(),
+            make_step(
+                "dep_on_fail",
+                &format!("touch '{}'", dep_marker.display()),
+                vec!["failing".to_string()],
+            ),
+        );
+        steps.insert(
+            "trans_dep".to_string(),
+            make_step(
+                "trans_dep",
+                &format!("touch '{}'", trans_marker.display()),
+                vec!["dep_on_fail".to_string()],
+            ),
+        );
+        steps.insert("precond_fail".to_string(), precond_step);
+        steps.insert(
+            "dep_on_precond".to_string(),
+            make_step(
+                "dep_on_precond",
+                &format!("touch '{}'", precond_dep_marker.display()),
+                vec!["precond_fail".to_string()],
+            ),
+        );
+        steps.insert("soft_fail".to_string(), soft_step);
+        steps.insert(
+            "after_soft".to_string(),
+            make_step(
+                "after_soft",
+                &format!("touch '{}'", allow_dep_marker.display()),
+                vec!["soft_fail".to_string()],
+            ),
+        );
+        steps.insert(
+            "independent".to_string(),
+            make_step(
+                "independent",
+                &format!("touch '{}'", indep_marker.display()),
+                vec![],
+            ),
+        );
+
+        let project_id = crate::state::ProjectId::from_path(temp.path()).unwrap();
+        let mut state = crate::state::StateStore::new(&project_id);
+        let mut runner = WorkflowRunner::new(&config, steps);
+        let options = RunOptions::default();
+        let ctx = InterpolationContext::new();
+        let mut skipped_events = Vec::new();
+        let result = runner
+            .run_with_progress(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: temp.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                None,
+                Some(&mut state),
+                |ev| {
+                    if let RunProgress::StepSkipped { name } = ev {
+                        skipped_events.push(name.to_string());
+                    }
+                },
+            )
+            .unwrap();
+
+        assert!(!result.success, "parallel={parallel}");
+        assert!(!dep_marker.exists(), "parallel={parallel}");
+        assert!(!trans_marker.exists(), "parallel={parallel}");
+        assert!(!precond_dep_marker.exists(), "parallel={parallel}");
+        assert!(indep_marker.exists(), "parallel={parallel}");
+        assert!(allow_dep_marker.exists(), "parallel={parallel}");
+
+        assert_eq!(
+            state.get_step("failing").map(|s| s.status),
+            Some(crate::state::StepStatus::Failed)
+        );
+        assert_eq!(
+            state.get_step("precond_fail").map(|s| s.status),
+            Some(crate::state::StepStatus::Failed)
+        );
+        assert_eq!(
+            state.get_step("independent").map(|s| s.status),
+            Some(crate::state::StepStatus::Success)
+        );
+        assert_eq!(
+            state.get_step("after_soft").map(|s| s.status),
+            Some(crate::state::StepStatus::Success)
+        );
+        assert!(skipped_events.contains(&"dep_on_fail".to_string()));
+        assert!(skipped_events.contains(&"trans_dep".to_string()));
+        assert!(skipped_events.contains(&"dep_on_precond".to_string()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_honors_checks_only_skip_force_and_change_baselines() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::SnapshotStore;
+
+    let temp = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let f1 = temp.path().join("a.txt");
+    let f2 = temp.path().join("b.txt");
+    let log_a = temp.path().join("a.log");
+    let log_b = temp.path().join("b.log");
+    fs::write(&f1, "v1").unwrap();
+    fs::write(&f2, "v1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 4
+workflows:
+  default:
+    steps: [step_a, step_b, step_c]
+"#,
+    )
+    .unwrap();
+
+    let make_change_check = |target: &str| Check::Change {
+        name: None,
+        target: target.to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+
+    let mut step_a = make_step(
+        "step_a",
+        &format!("echo run >> '{}'", log_a.display()),
+        vec![],
+    );
+    step_a.execution.check = Some(make_change_check("a.txt"));
+
+    let mut step_b = make_step(
+        "step_b",
+        &format!("echo run >> '{}'", log_b.display()),
+        vec![],
+    );
+    step_b.execution.check = Some(make_change_check("b.txt"));
+
+    let step_c = make_step("step_c", "exit 0", vec!["step_a".to_string()]);
+
+    let mut steps = HashMap::new();
+    steps.insert("step_a".to_string(), step_a);
+    steps.insert("step_b".to_string(), step_b);
+    steps.insert("step_c".to_string(), step_c);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let ctx = InterpolationContext::new();
+
+    let first = runner
+        .run(&RunContext {
+            options: &RunOptions::default(),
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(first.success);
+    assert_eq!(fs::read_to_string(&log_a).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(&log_b).unwrap().lines().count(), 1);
+
+    let second = runner
+        .run(&RunContext {
+            options: &RunOptions::default(),
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(second.success);
+    assert!(
+        second
+            .steps
+            .iter()
+            .find(|s| s.name == "step_a")
+            .unwrap()
+            .skipped
+    );
+    assert!(
+        second
+            .steps
+            .iter()
+            .find(|s| s.name == "step_b")
+            .unwrap()
+            .skipped
+    );
+    assert_eq!(fs::read_to_string(&log_a).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(&log_b).unwrap().lines().count(), 1);
+
+    fs::write(&f1, "v2").unwrap();
+    let third = runner
+        .run(&RunContext {
+            options: &RunOptions::default(),
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(third.success);
+    assert!(
+        !third
+            .steps
+            .iter()
+            .find(|s| s.name == "step_a")
+            .unwrap()
+            .skipped
+    );
+    assert!(
+        third
+            .steps
+            .iter()
+            .find(|s| s.name == "step_b")
+            .unwrap()
+            .skipped
+    );
+    assert_eq!(fs::read_to_string(&log_a).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&log_b).unwrap().lines().count(), 1);
+
+    let mut force_set = HashSet::new();
+    force_set.insert("step_b".to_string());
+    let forced = runner
+        .run(&RunContext {
+            options: &RunOptions {
+                force: force_set,
+                only: ["step_b".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(forced.success);
+    assert_eq!(forced.steps.len(), 1);
+    assert_eq!(forced.steps[0].name, "step_b");
+    assert_eq!(fs::read_to_string(&log_b).unwrap().lines().count(), 2);
+
+    let skipped_run = runner
+        .run(&RunContext {
+            options: &RunOptions {
+                skip: ["step_a".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+    assert!(skipped_run.success);
+    assert!(skipped_run.skipped.contains(&"step_a".to_string()));
+    assert!(skipped_run.skipped.contains(&"step_c".to_string()));
+    assert_eq!(skipped_run.steps.len(), 1);
+    assert_eq!(skipped_run.steps[0].name, "step_b");
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_executes_concurrently_with_attributed_output_and_baselines() {
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::SnapshotStore;
+
+    let temp = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let a_started = temp.path().join("a.started");
+    let b_started = temp.path().join("b.started");
+    fs::write(temp.path().join("a.lock"), "1").unwrap();
+    fs::write(temp.path().join("b.lock"), "1").unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [alpha, beta]
+"#,
+    )
+    .unwrap();
+
+    let make_check = |target: &str| Check::Change {
+        name: None,
+        target: target.to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+
+    let mut alpha = make_step("alpha", &barrier_command(&a_started, &b_started), vec![]);
+    alpha.execution.check = Some(make_check("a.lock"));
+    alpha.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut beta = make_step("beta", &barrier_command(&b_started, &a_started), vec![]);
+    beta.execution.check = Some(make_check("b.lock"));
+    beta.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("alpha".to_string(), alpha);
+    steps.insert("beta".to_string(), beta);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let sat_path = snap_dir.path().join("sat.json");
+
+    let mut ui = MockUI::new();
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(sat_path.clone());
+    let mut events = EventBus::new();
+
+    let first = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(first.success);
+    let names: Vec<&str> = first.steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta"]);
+    assert!(display.has_message("[alpha] Running"));
+    assert!(display.has_message("[beta] Running"));
+    assert!(display.has_success("[alpha] Completed"));
+    assert!(display.has_success("[beta] Completed"));
+
+    let mut ui2 = MockUI::new();
+    let mut display2 = MockWorkflowDisplay::new();
+    let mut cache2 = SatisfactionCache::empty(sat_path);
+    let mut events2 = EventBus::new();
+
+    let second = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache2,
+            },
+            RunChannels {
+                ui: &mut ui2,
+                workflow_display: &mut display2,
+                event_bus: &mut events2,
+            },
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(second.success);
+    assert!(second.steps[0].was_check_passed());
+    assert!(second.steps[1].was_check_passed());
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_isolates_failures_preconditions_and_retries() {
+    use crate::checks::{Check, PresenceKind};
+
+    let temp = TempDir::new().unwrap();
+    let retry_marker = temp.path().join("retry_once");
+    let dep_marker = temp.path().join("dep.ran");
+    let precond_dep_marker = temp.path().join("precond_dep.ran");
+    let ok_marker = temp.path().join("ok.ran");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 4
+workflows:
+  default:
+    steps: [failing, dep_fail, guarded, dep_guarded, flaky, independent]
+"#,
+    )
+    .unwrap();
+
+    let mut guarded = make_step("guarded", "exit 0", vec![]);
+    guarded.execution.precondition = Some(Check::Presence {
+        name: None,
+        target: Some("missing-file".to_string()),
+        kind: Some(PresenceKind::File),
+        command: None,
+    });
+
+    let mut flaky = make_step(
+        "flaky",
+        &format!(
+            "if [ -f '{m}' ]; then exit 0; else touch '{m}'; exit 1; fi",
+            m = retry_marker.display()
+        ),
+        vec![],
+    );
+    flaky.execution.retry = 1;
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "failing".to_string(),
+        make_step("failing", "echo boom >&2; exit 1", vec![]),
+    );
+    steps.insert(
+        "dep_fail".to_string(),
+        make_step(
+            "dep_fail",
+            &format!("touch '{}'", dep_marker.display()),
+            vec!["failing".to_string()],
+        ),
+    );
+    steps.insert("guarded".to_string(), guarded);
+    steps.insert(
+        "dep_guarded".to_string(),
+        make_step(
+            "dep_guarded",
+            &format!("touch '{}'", precond_dep_marker.display()),
+            vec!["guarded".to_string()],
+        ),
+    );
+    steps.insert("flaky".to_string(), flaky);
+    steps.insert(
+        "independent".to_string(),
+        make_step(
+            "independent",
+            &format!("touch '{}'", ok_marker.display()),
+            vec![],
+        ),
+    );
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(!dep_marker.exists());
+    assert!(!precond_dep_marker.exists());
+    assert!(ok_marker.exists());
+
+    let flaky_res = result.steps.iter().find(|s| s.name == "flaky").unwrap();
+    assert!(flaky_res.success);
+    assert!(flaky_res
+        .recovery_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("attempt 2"));
+
+    assert!(display.has_message("Blocked (dependency 'failing' failed)"));
+    assert!(display.has_message("Blocked (precondition failed:"));
+    assert!(display.has_message("Blocked (dependency 'guarded' failed)"));
+    assert!(display.has_error("[failing] Failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_interactive_prompts_and_recovery_coordinate_cleanly() {
+    let temp = TempDir::new().unwrap();
+    let retry_marker = temp.path().join("interactive_retry");
+    let confirm_ran = temp.path().join("confirm.ran");
+    let after_confirm_ran = temp.path().join("after_confirm.ran");
+    let ok_ran = temp.path().join("ok.ran");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 3
+workflows:
+  default:
+    steps: [ok_step, confirm_step, after_confirm, flaky_interactive]
+"#,
+    )
+    .unwrap();
+
+    let mut confirm_step = make_step(
+        "confirm_step",
+        &format!("touch '{}'", confirm_ran.display()),
+        vec![],
+    );
+    confirm_step.behavior.confirm = true;
+
+    let flaky = make_step(
+        "flaky_interactive",
+        &format!(
+            "if [ -f '{m}' ]; then exit 0; else touch '{m}'; exit 1; fi",
+            m = retry_marker.display()
+        ),
+        vec![],
+    );
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "ok_step".to_string(),
+        make_step(
+            "ok_step",
+            &format!("sleep 0.05; touch '{}'", ok_ran.display()),
+            vec![],
+        ),
+    );
+    steps.insert("confirm_step".to_string(), confirm_step);
+    steps.insert(
+        "after_confirm".to_string(),
+        make_step(
+            "after_confirm",
+            &format!("touch '{}'", after_confirm_ran.display()),
+            vec!["confirm_step".to_string()],
+        ),
+    );
+    steps.insert("flaky_interactive".to_string(), flaky);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("confirm_confirm_step", "no");
+    ui.set_prompt_response("recovery_flaky_interactive", "retry");
+
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(result.success);
+    assert!(ok_ran.exists());
+    assert!(!confirm_ran.exists());
+    assert!(!after_confirm_ran.exists());
+    let flaky_res = result
+        .steps
+        .iter()
+        .find(|s| s.name == "flaky_interactive")
+        .unwrap();
+    assert!(flaky_res.success);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_interactive_abort_stops_workflow() {
+    let temp = TempDir::new().unwrap();
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [bad, dependent]
+"#,
+    )
+    .unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("bad".to_string(), make_step("bad", "exit 1", vec![]));
+    steps.insert(
+        "dependent".to_string(),
+        make_step("dependent", "exit 0", vec!["bad".to_string()]),
+    );
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("recovery_bad", "abort");
+
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.aborted);
+    assert_eq!(result.steps.len(), 1);
+    assert_eq!(result.steps[0].name, "bad");
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_serializes_steps_with_run_lock() {
+    let temp = TempDir::new().unwrap();
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [locked_a, locked_b]
+"#,
+    )
+    .unwrap();
+
+    let mut locked_a = make_step("locked_a", "sleep 0.05", vec![]);
+    locked_a.behavior.run_lock = true;
+    let mut locked_b = make_step("locked_b", "sleep 0.05", vec![]);
+    locked_b.behavior.run_lock = true;
+
+    let mut steps = HashMap::new();
+    steps.insert("locked_a".to_string(), locked_a);
+    steps.insert("locked_b".to_string(), locked_b);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+
+    let result = runner
+        .run(&RunContext {
+            options: &options,
+            interpolation: &ctx,
+            project_root: temp.path(),
+            base_env: &HashMap::new(),
+            process_env: &HashMap::new(),
+        })
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(result.steps.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_serializes_steps_with_run_lock() {
+    let temp = TempDir::new().unwrap();
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [locked_a, locked_b]
+"#,
+    )
+    .unwrap();
+
+    let mut locked_a = make_step("locked_a", "sleep 0.05", vec![]);
+    locked_a.behavior.run_lock = true;
+    let mut locked_b = make_step("locked_b", "sleep 0.05", vec![]);
+    locked_b.behavior.run_lock = true;
+
+    let mut steps = HashMap::new();
+    steps.insert("locked_a".to_string(), locked_a);
+    steps.insert("locked_b".to_string(), locked_b);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(result.steps.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_defers_interactive_output_prompts_and_propagates_context() {
+    use crate::config::schema::{PromptConfig, PromptType as ConfigPromptType};
+
+    let temp = TempDir::new().unwrap();
+    let out_file = temp.path().join("prompted.txt");
+    let dep_file = temp.path().join("dep.txt");
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 3
+workflows:
+  default:
+    steps: [background, ask_step, consumer]
+"#,
+    )
+    .unwrap();
+
+    let mut ask_step = make_step(
+        "ask_step",
+        &format!("printf '%s' '${{target_env}}' > '{}'", out_file.display()),
+        vec![],
+    );
+    ask_step.output.prompts.push(PromptConfig {
+        key: "target_env".to_string(),
+        question: "Target environment?".to_string(),
+        prompt_type: ConfigPromptType::Input,
+        options: vec![],
+        default: None,
+    });
+
+    let consumer = make_step(
+        "consumer",
+        &format!("printf '%s' '${{target_env}}' > '{}'", dep_file.display()),
+        vec!["ask_step".to_string()],
+    );
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "background".to_string(),
+        make_step("background", "sleep 0.05", vec![]),
+    );
+    steps.insert("ask_step".to_string(), ask_step);
+    steps.insert("consumer".to_string(), consumer);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("target_env", "staging");
+
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let result = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), "staging");
+    assert_eq!(fs::read_to_string(&dep_file).unwrap(), "staging");
+    assert!(display.has_message("ask_step"));
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_run_with_ui_stops_retries_on_fatal_run_locked() {
+    use crate::runner::RunLockGuard;
+
+    let temp = TempDir::new().unwrap();
+    let retry_log = temp.path().join("retry.log");
+    let _external_lock = RunLockGuard::acquire(temp.path(), "other", "holder", None).unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+settings:
+  parallel: true
+  max_parallel: 2
+workflows:
+  default:
+    steps: [locked_step, retrying_sibling]
+"#,
+    )
+    .unwrap();
+
+    let mut locked_step = make_step("locked_step", "exit 0", vec![]);
+    locked_step.behavior.run_lock = true;
+
+    let mut retrying = make_step(
+        "retrying_sibling",
+        &format!(
+            "echo attempt >> '{}'; sleep 0.08; exit 1",
+            retry_log.display()
+        ),
+        vec![],
+    );
+    retrying.execution.retry = 3;
+
+    let mut steps = HashMap::new();
+    steps.insert("locked_step".to_string(), locked_step);
+    steps.insert("retrying_sibling".to_string(), retrying);
+
+    let mut runner = WorkflowRunner::new(&config, steps);
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.fail_prompt("recovery_retrying_sibling");
+
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
+    let mut events = EventBus::new();
+
+    let err = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: temp.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+
+    assert!(matches!(err, BivvyError::RunLocked { .. }));
+    let attempts = fs::read_to_string(&retry_log)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    assert!(
+        attempts <= 1,
+        "expected no retries after fatal RunLocked, observed {attempts} attempts"
+    );
 }
