@@ -1,0 +1,7 @@
+format-check		src tests Cargo.toml rustfmt.toml .rustfmt.toml rust-toolchain.toml build.rs examples benches
+gate-script-tests		scripts/bivvy-gate.sh scripts/bivvy-gate tests/scripts
+lint-check		src tests templates .github Cargo.toml Cargo.lock rust-toolchain.toml .cargo clippy.toml .clippy.toml build.rs examples benches
+build-check		src tests templates .github Cargo.toml Cargo.lock rust-toolchain.toml .cargo clippy.toml .clippy.toml build.rs examples benches
+release-build		src templates Cargo.toml Cargo.lock rust-toolchain.toml .cargo build.rs
+test-suite	format-check,gate-script-tests,lint-check,build-check,release-build	src tests templates .github Cargo.toml Cargo.lock rust-toolchain.toml .cargo clippy.toml .clippy.toml build.rs examples benches
+doc-tests	format-check,gate-script-tests,lint-check,build-check,release-build	src tests templates .github Cargo.toml Cargo.lock rust-toolchain.toml .cargo clippy.toml .clippy.toml build.rs examples benches

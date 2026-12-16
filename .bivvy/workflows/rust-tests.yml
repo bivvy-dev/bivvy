@@ -1,0 +1,61 @@
+description: "Run the checks, the test suite and the doc tests without reviewing or committing"
+
+steps:
+  rust-tests-format-check:
+    title: "Format check"
+    command: "scripts/bivvy-gate.sh run format-check -- cargo fmt --all -- --check"
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed format-check"}
+
+  rust-tests-gate-script-tests:
+    title: "Tests for the gate script"
+    command: "scripts/bivvy-gate.sh run gate-script-tests -- scripts/bivvy-gate.sh test-gate"
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed gate-script-tests"}
+
+  rust-tests-lint-check:
+    title: "Clippy with warnings as errors"
+    command: "scripts/bivvy-gate.sh run lint-check -- cargo clippy --all-targets --all-features --locked -- -D warnings"
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed lint-check"}
+
+  rust-tests-build-check:
+    title: "Build"
+    command: "scripts/bivvy-gate.sh run build-check -- cargo build --all-targets --all-features --locked"
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed build-check"}
+
+  rust-tests-release-build:
+    title: "Release build"
+    command: "scripts/bivvy-gate.sh run release-build -- cargo build --release --locked"
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed release-build"}
+
+  rust-tests-test-suite:
+    title: "Test suite with at least 90% line coverage"
+    command: "scripts/bivvy-gate.sh run test-suite -- nubs queue run test -- cargo llvm-cov --all-features --locked --no-fail-fast --fail-under-lines 90"
+    depends_on: [rust-tests-format-check, rust-tests-gate-script-tests, rust-tests-lint-check, rust-tests-build-check, rust-tests-release-build]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed test-suite"}
+
+  rust-tests-doc-tests:
+    title: "Doc tests"
+    command: "scripts/bivvy-gate.sh run doc-tests -- nubs queue run test -- cargo test --doc --all-features --locked"
+    depends_on: [rust-tests-format-check, rust-tests-gate-script-tests, rust-tests-lint-check, rust-tests-build-check, rust-tests-release-build]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed doc-tests"}
+
+workflow:
+  steps: [rust-tests-format-check, rust-tests-gate-script-tests, rust-tests-lint-check, rust-tests-build-check, rust-tests-release-build, rust-tests-test-suite, rust-tests-doc-tests]
+  env:
+    RUST_LOG: warn
+    RUST_BACKTRACE: "0"
+  settings:
+    non_interactive: true

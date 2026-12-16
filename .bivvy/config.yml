@@ -113,6 +113,107 @@ steps:
     command: "cargo llvm-cov --all-features --fail-under-lines 90"
     depends_on: [llvm-cov, build]
 
+  commit-message:
+    title: "Check the commit message"
+    command: "scripts/bivvy-gate.sh message"
+    rerun_window: "0"
+    skippable: false
+
+  comments:
+    title: "No comments added in code"
+    command: "scripts/bivvy-gate.sh comments"
+    depends_on: [commit-message]
+    rerun_window: "0"
+    skippable: false
+
+  sensitive-info:
+    title: "No secrets, personal or local details, or file metadata"
+    command: "scripts/bivvy-gate.sh sensitive-info"
+    depends_on: [commit-message]
+    rerun_window: "0"
+    skippable: false
+
+  review:
+    title: "Review the staged change and the commit message"
+    command: "scripts/bivvy-gate.sh review"
+    depends_on: [commit-message, comments, sensitive-info]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed review"}
+
+  format-check:
+    title: "Format check"
+    command: "scripts/bivvy-gate.sh run format-check -- cargo fmt --all -- --check"
+    depends_on: [review]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed format-check"}
+
+  gate-script-tests:
+    title: "Tests for the gate script"
+    command: "scripts/bivvy-gate.sh run gate-script-tests -- scripts/bivvy-gate.sh test-gate"
+    depends_on: [review]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed gate-script-tests"}
+
+  lint-check:
+    title: "Clippy with warnings as errors"
+    command: "scripts/bivvy-gate.sh run lint-check -- cargo clippy --all-targets --all-features --locked -- -D warnings"
+    depends_on: [review]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed lint-check"}
+
+  build-check:
+    title: "Build"
+    command: "scripts/bivvy-gate.sh run build-check -- cargo build --all-targets --all-features --locked"
+    depends_on: [review]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed build-check"}
+
+  release-build:
+    title: "Release build"
+    command: "scripts/bivvy-gate.sh run release-build -- cargo build --release --locked"
+    depends_on: [review]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed release-build"}
+
+  test-suite:
+    title: "Test suite with at least 90% line coverage"
+    command: "scripts/bivvy-gate.sh run test-suite -- nubs queue run test -- cargo llvm-cov --all-features --locked --no-fail-fast --fail-under-lines 90"
+    depends_on: [format-check, gate-script-tests, lint-check, build-check, release-build]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed test-suite"}
+
+  doc-tests:
+    title: "Doc tests"
+    command: "scripts/bivvy-gate.sh run doc-tests -- nubs queue run test -- cargo test --doc --all-features --locked"
+    depends_on: [format-check, gate-script-tests, lint-check, build-check, release-build]
+    rerun_window: "0"
+    skippable: false
+    check: {type: execution, command: "scripts/bivvy-gate.sh passed doc-tests"}
+
+  format-code:
+    title: "Format the code"
+    command: "scripts/bivvy-gate.sh format"
+    rerun_window: "0"
+
+  targeted-tests:
+    title: "Run the tests named in TEST_FILTER"
+    command: "scripts/bivvy-gate.sh targeted-tests"
+    rerun_window: "0"
+
+  commit:
+    title: "Commit the staged change with the checked message, then remove build output"
+    command: "scripts/bivvy-gate.sh commit"
+    depends_on: [review, format-check, gate-script-tests, lint-check, build-check, release-build, test-suite, doc-tests]
+    rerun_window: "0"
+    skippable: false
+
 workflows:
   default:
     steps: [rust, clippy, rustfmt, deps, build, test, lint]
@@ -121,12 +222,38 @@ workflows:
     description: "First-time setup (includes cargo-llvm-cov)"
     steps: [rust, clippy, rustfmt, llvm-cov, cargo-edit, deps, build, test, lint]
 
-  check:
-    description: "Pre-commit verification"
-    steps: [lint, test, build]
-
   ci:
     description: "CI pipeline"
     steps: [rust, clippy, rustfmt, llvm-cov, deps, build, lint, coverage]
+    settings:
+      non_interactive: true
+
+  commit:
+    description: "Check the message, review, run the checks and the tests, then commit"
+    steps: [commit-message, comments, sensitive-info, review, format-check, gate-script-tests, lint-check, build-check, release-build, test-suite, doc-tests, commit]
+    env:
+      RUST_LOG: warn
+      RUST_BACKTRACE: "0"
+    settings:
+      non_interactive: true
+
+  format:
+    description: "Format the code"
+    steps: [format-code]
+    settings:
+      non_interactive: true
+
+  targeted-tests:
+    description: "Run the tests named in TEST_FILTER, optionally in the TEST_TARGET test target"
+    steps: [targeted-tests]
+    env:
+      RUST_LOG: warn
+      RUST_BACKTRACE: "0"
+    settings:
+      non_interactive: true
+
+  review:
+    description: "Check the message and review the staged change"
+    steps: [commit-message, comments, sensitive-info, review]
     settings:
       non_interactive: true
