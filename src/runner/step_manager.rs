@@ -30,6 +30,7 @@ use super::execution::{
     config_prompt_to_ui_prompt, execute_step_with_recovery, StepIdentity, StepRunDiagnostics,
     StepRunEnv, StepRunFlags, StepRunUi,
 };
+use super::json_report::BlockReasonKind;
 use super::patterns::StepContext;
 use super::satisfaction;
 
@@ -76,6 +77,8 @@ pub(super) enum SkipCategory {
     /// Unlike `UserDeclined`, this does NOT block dependents — the user
     /// explicitly chose to continue past the failure.
     RecoverySkipped,
+    /// A required tool or environment requirement was not met.
+    RequirementNotMet,
     /// Other skip reason (generic fallback from engine).
     Other,
 }
@@ -85,6 +88,7 @@ pub(super) struct WorkflowSnapshot<'a> {
     pub steps: &'a HashMap<String, ResolvedStep>,
     pub results: &'a [StepResult],
     pub failed_steps: &'a HashSet<String>,
+    pub blocked_steps: &'a HashSet<String>,
     pub user_skipped_steps: &'a HashSet<String>,
     pub satisfied_steps: &'a HashSet<String>,
 }
@@ -116,7 +120,12 @@ pub(super) enum StepAction {
     /// Step failed.
     Failed(StepResult),
     /// Step was blocked (dependency failed, precondition failed, etc.).
-    Blocked,
+    Blocked {
+        reason_kind: BlockReasonKind,
+        message: String,
+    },
+    /// Step was blocked because another active run holds the worktree lock.
+    RunLocked { message: String },
     /// User chose to abort the workflow.
     Aborted(StepResult),
     /// Step was cancelled while running.
@@ -230,6 +239,7 @@ impl<'a> StepManager<'a> {
         let WorkflowSnapshot {
             steps,
             failed_steps,
+            blocked_steps,
             user_skipped_steps,
             satisfied_steps,
             ..
@@ -297,6 +307,7 @@ impl<'a> StepManager<'a> {
                     satisfaction_cache: &mut scratch_cache,
                     evaluated: HashMap::new(),
                     failed_steps,
+                    blocked_steps,
                     user_skipped_steps,
                     satisfied_steps,
                     workflow_name: Some(opts.workflow_name),
@@ -401,6 +412,7 @@ impl<'a> StepManager<'a> {
                 satisfaction_cache,
                 evaluated: HashMap::new(),
                 failed_steps,
+                blocked_steps,
                 user_skipped_steps,
                 satisfied_steps,
                 workflow_name: Some(opts.workflow_name),
@@ -441,6 +453,19 @@ impl<'a> StepManager<'a> {
             }
 
             StepDecision::Prompt { prompt_key } => {
+                if !opts.interactive && prompt_key.starts_with("rerun_") {
+                    let action = self.handle_auto_satisfied(
+                        &eval_result,
+                        &step_header,
+                        &step_pad,
+                        needs_force,
+                        event_bus,
+                        step_display,
+                        !emit_header_before_run,
+                    )?;
+                    return Ok(PreparedStep::Finished(Box::new(action)));
+                }
+
                 if emit_header_before_run || opts.interactive {
                     step_display.message(&step_header);
                 }
@@ -488,9 +513,13 @@ impl<'a> StepManager<'a> {
                     detail: Some(reason.message().to_string()),
                     duration_ms: None,
                 });
+                let category = match reason {
+                    SkipReason::RequirementNotMet => SkipCategory::RequirementNotMet,
+                    _ => SkipCategory::Other,
+                };
                 return Ok(PreparedStep::Finished(Box::new(StepAction::Skipped(
                     StepResult::skipped(&self.step.name, CheckResult::passed(reason.message())),
-                    SkipCategory::Other,
+                    category,
                 ))));
             }
         }
@@ -687,6 +716,7 @@ impl<'a> StepManager<'a> {
             steps,
             results,
             failed_steps,
+            blocked_steps: _,
             user_skipped_steps,
             satisfied_steps,
         } = *snapshot;
@@ -795,9 +825,39 @@ impl<'a> StepManager<'a> {
                 step_display,
                 event_bus,
             },
-        )?;
+        );
+        let exec_result = match exec_result {
+            Ok(res) => res,
+            Err(e @ BivvyError::RunLocked { .. }) => {
+                return Ok(self.handle_run_locked(e.to_string(), ui, event_bus));
+            }
+            Err(e) => return Err(e),
+        };
 
         Ok(self.finalize_execution(exec_result, event_bus))
+    }
+
+    /// Record a worktree run-lock conflict as a blocked step action.
+    pub(super) fn handle_run_locked(
+        &self,
+        message: String,
+        ui: &mut dyn UserInterface,
+        event_bus: &mut EventBus,
+    ) -> StepAction {
+        event_bus.emit(&BivvyEvent::StepDecided {
+            name: self.step_name.to_string(),
+            decision: "block".to_string(),
+            reason: Some("run_locked".to_string()),
+            trace: None,
+        });
+        event_bus.emit(&BivvyEvent::StepOutcome {
+            name: self.step_name.to_string(),
+            outcome: StepOutcomeKind::Blocked,
+            detail: Some(message.clone()),
+            duration_ms: None,
+        });
+        ui.error(&format!("Error: {}", message));
+        StepAction::RunLocked { message }
     }
 
     /// Handle a blocked step (dependency failed, precondition failed, etc.).
@@ -812,19 +872,27 @@ impl<'a> StepManager<'a> {
         step_display: &mut dyn StepDisplay,
         atomic_block: bool,
     ) -> Result<StepAction> {
-        let reason_str = match reason {
+        let (reason_str, reason_kind) = match reason {
             BlockReason::DependencyFailed { dependency } => {
                 event_bus.emit(&BivvyEvent::DependencyBlocked {
                     name: self.step_name.to_string(),
                     blocked_by: dependency.clone(),
                     reason: "dependency_failed".to_string(),
                 });
-                "dependency_failed"
+                ("dependency_failed", BlockReasonKind::DependencyFailed)
             }
-            BlockReason::DependencySkipped { .. } => "dependency_skipped",
-            BlockReason::PreconditionFailed { .. } => "precondition_failed",
-            BlockReason::DependencyUnsatisfied { .. } => "dependency_unsatisfied",
+            BlockReason::DependencySkipped { .. } => {
+                ("dependency_skipped", BlockReasonKind::DependencyUnsatisfied)
+            }
+            BlockReason::PreconditionFailed { .. } => {
+                ("precondition_failed", BlockReasonKind::PreconditionFailed)
+            }
+            BlockReason::DependencyUnsatisfied { .. } => (
+                "dependency_unsatisfied",
+                BlockReasonKind::DependencyUnsatisfied,
+            ),
         };
+        let message = reason.message();
         event_bus.emit(&BivvyEvent::StepDecided {
             name: self.step_name.to_string(),
             decision: "block".to_string(),
@@ -834,7 +902,7 @@ impl<'a> StepManager<'a> {
         let status_line = format!(
             "{}{}",
             step_pad,
-            StatusKind::Blocked.format(self.theme, &reason.message())
+            StatusKind::Blocked.format(self.theme, &message)
         );
         if atomic_block {
             step_display.message(&format!("{}\n{}", step_header_text, status_line));
@@ -846,7 +914,7 @@ impl<'a> StepManager<'a> {
         event_bus.emit(&BivvyEvent::StepOutcome {
             name: self.step_name.to_string(),
             outcome: StepOutcomeKind::Blocked,
-            detail: Some(reason.message()),
+            detail: Some(message.clone()),
             duration_ms: None,
         });
 
@@ -856,7 +924,10 @@ impl<'a> StepManager<'a> {
                 SkipCategory::DependencySkipped,
             ))
         } else {
-            Ok(StepAction::Blocked)
+            Ok(StepAction::Blocked {
+                reason_kind,
+                message,
+            })
         }
     }
 

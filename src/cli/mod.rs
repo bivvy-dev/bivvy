@@ -11,6 +11,7 @@
 
 pub mod args;
 pub mod commands;
+pub mod exit_code;
 pub mod session_wrapper;
 
 pub use args::{
@@ -18,6 +19,11 @@ pub use args::{
     StatusArgs,
 };
 pub use commands::{Command, CommandDispatcher, CommandResult};
+pub use exit_code::{
+    error_kind_for_error, exit_code_for_error, exit_code_for_workflow, EXIT_CONFIG_ERROR,
+    EXIT_DETECTION_ERROR, EXIT_INTERNAL_ERROR, EXIT_INTERRUPTED, EXIT_STEP_BLOCKED,
+    EXIT_STEP_FAILURE, EXIT_SUCCESS, EXIT_TEMPLATE_ERROR,
+};
 pub use session_wrapper::SessionWrapper;
 
 use std::path::PathBuf;

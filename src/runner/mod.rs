@@ -6,6 +6,7 @@ pub mod diagnostic;
 pub mod display;
 pub mod engine;
 mod execution;
+pub mod json_report;
 mod orchestrate;
 mod parallel;
 mod parallel_ui;

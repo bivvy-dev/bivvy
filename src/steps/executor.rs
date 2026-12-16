@@ -6,6 +6,7 @@
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::error::{BivvyError, Result};
+use crate::runner::json_report::{build_json_secret_masker, SENSITIVE_COMMAND_PLACEHOLDER};
 use crate::runner::run_lock::process::{
     begin_cancelled_teardown, is_signal_cancelled, set_active_child_pgid,
 };
@@ -15,6 +16,7 @@ use crate::shell::{
     execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
 };
 use crate::steps::resolved::ResolvedStep;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -166,6 +168,21 @@ pub struct StepResult {
     /// Captured output (if available).
     pub output: Option<String>,
 
+    /// Captured standard output stream (secret-masked, `None` for sensitive steps or non-executed steps).
+    pub stdout: Option<String>,
+
+    /// Captured standard error stream (secret-masked, `None` for sensitive steps or non-executed steps).
+    pub stderr: Option<String>,
+
+    /// UTC timestamp when the step started executing, if executed.
+    pub started_at: Option<DateTime<Utc>>,
+
+    /// Number of execution attempts (`0` if not executed, `1+` if executed).
+    pub attempts: u32,
+
+    /// Resolved command string (redacted if `sensitive`, secret-masked otherwise).
+    pub resolved_command: Option<String>,
+
     /// Recovery detail (e.g., "succeeded on retry (attempt 2)", "skipped by user").
     pub recovery_detail: Option<String>,
 
@@ -193,6 +210,11 @@ impl StepResult {
             check_result: Some(check_result),
             error: None,
             output: None,
+            stdout: None,
+            stderr: None,
+            started_at: None,
+            attempts: 0,
+            resolved_command: None,
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
@@ -216,6 +238,11 @@ impl StepResult {
             check_result: Some(check_result),
             error: None,
             output: None,
+            stdout: None,
+            stderr: None,
+            started_at: None,
+            attempts: 0,
+            resolved_command: None,
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
@@ -241,6 +268,11 @@ impl StepResult {
             check_result: None,
             error: None,
             output,
+            stdout: None,
+            stderr: None,
+            started_at: None,
+            attempts: 1,
+            resolved_command: None,
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
@@ -261,6 +293,11 @@ impl StepResult {
             check_result: None,
             error: Some(error),
             output,
+            stdout: None,
+            stderr: None,
+            started_at: None,
+            attempts: 1,
+            resolved_command: None,
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
@@ -286,10 +323,40 @@ impl StepResult {
             check_result: None,
             error: None,
             output: None,
+            stdout: None,
+            stderr: None,
+            started_at: None,
+            attempts: 1,
+            resolved_command: None,
             recovery_detail: detail,
             termination_reason: None,
             after_hook_errors: Vec::new(),
         }
+    }
+
+    /// Attach captured stdout and stderr streams to this step result.
+    pub fn with_streams(mut self, stdout: Option<String>, stderr: Option<String>) -> Self {
+        self.stdout = stdout;
+        self.stderr = stderr;
+        self
+    }
+
+    /// Attach the UTC start timestamp to this step result.
+    pub fn with_started_at(mut self, started_at: DateTime<Utc>) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+
+    /// Attach the number of execution attempts to this step result.
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    /// Attach the resolved (and masked/redacted) command string to this step result.
+    pub fn with_resolved_command(mut self, command: String) -> Self {
+        self.resolved_command = Some(command);
+        self
     }
 
     /// Attach a timeout or no-output termination reason to this step result.
@@ -444,15 +511,34 @@ pub fn build_step_env(
     base_env: &HashMap<String, String>,
     process_env: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>> {
+    merge_step_env(step, project_root, base_env, process_env, true)
+}
+
+pub(crate) fn build_step_env_lenient(
+    step: &ResolvedStep,
+    project_root: &Path,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    merge_step_env(step, project_root, base_env, process_env, false).unwrap_or_default()
+}
+
+fn merge_step_env(
+    step: &ResolvedStep,
+    project_root: &Path,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    require_env_file: bool,
+) -> Result<HashMap<String, String>> {
     let mut env = base_env.clone();
 
     if let Some(ref env_file_path) = step.env_vars.env_file {
         let resolved_path = project_root.join(env_file_path);
-        if step.env_vars.env_file_optional {
-            let file_env = crate::config::load_env_file_optional(&resolved_path);
+        if require_env_file && !step.env_vars.env_file_optional {
+            let file_env = crate::config::load_env_file(&resolved_path)?;
             env.extend(file_env);
         } else {
-            let file_env = crate::config::load_env_file(&resolved_path)?;
+            let file_env = crate::config::load_env_file_optional(&resolved_path);
             env.extend(file_env);
         }
     }
@@ -489,22 +575,32 @@ pub fn execute_step(
     ctx_with_env.env = env.clone();
     let context = &ctx_with_env;
 
+    let json_masker = build_json_secret_masker(&env, &options.secret_patterns);
+
     if options.dry_run {
-        let display = if step.behavior.sensitive {
-            "Would run: [SENSITIVE]".to_string()
+        let (display, resolved_cmd) = if step.behavior.sensitive {
+            (
+                "Would run: [SENSITIVE]".to_string(),
+                SENSITIVE_COMMAND_PLACEHOLDER.to_string(),
+            )
         } else {
             let command = resolve_string(&step.execution.command, context)?;
-            format!("Would run: {}", command)
+            let masked = json_masker.mask(&command);
+            (format!("Would run: {}", command), masked)
         };
-        return Ok(StepResult::success(
-            &step.name,
-            Duration::ZERO,
-            None,
-            Some(display),
-        ));
+        return Ok(
+            StepResult::success(&step.name, Duration::ZERO, None, Some(display))
+                .with_attempts(0)
+                .with_resolved_command(resolved_cmd),
+        );
     }
 
     let command = resolve_string(&step.execution.command, context)?;
+    let safe_command = if step.behavior.sensitive {
+        SENSITIVE_COMMAND_PLACEHOLDER.to_string()
+    } else {
+        json_masker.mask(&command)
+    };
 
     if command.trim().is_empty() {
         return Err(BivvyError::StepExecutionError {
@@ -513,6 +609,7 @@ pub fn execute_step(
         });
     }
 
+    let started_at = Utc::now();
     let step_start = Instant::now();
     let effective_timeout = options.timeout_override.unwrap_or(step.execution.timeout);
     let effective_no_output_timeout = options
@@ -542,16 +639,17 @@ pub fn execute_step(
     if let Some(early_result) =
         run_before_hooks(&hook_ctx, &mut cancel_state, after_always, step_start)?
     {
-        return Ok(early_result);
+        return Ok(early_result
+            .with_started_at(started_at)
+            .with_resolved_command(safe_command));
     }
 
     if cancel_state.is_cancelled() {
-        return Ok(finish_cancelled(
-            &hook_ctx,
-            &mut cancel_state,
-            after_always,
-            step_start,
-        ));
+        return Ok(
+            finish_cancelled(&hook_ctx, &mut cancel_state, after_always, step_start)
+                .with_started_at(started_at)
+                .with_resolved_command(safe_command),
+        );
     }
 
     let command_timeout = if step.hooks.before.is_empty() {
@@ -565,7 +663,9 @@ pub fn execute_step(
                 format!("Command {}", reason.description()),
                 None,
             )
-            .with_termination_reason(reason);
+            .with_termination_reason(reason)
+            .with_started_at(started_at)
+            .with_resolved_command(safe_command);
             return Ok(finish_failure(
                 &hook_ctx,
                 &mut cancel_state,
@@ -597,12 +697,11 @@ pub fn execute_step(
     cancel_state.clear_active_child();
 
     if cancel_state.is_cancelled() {
-        return Ok(finish_cancelled(
-            &hook_ctx,
-            &mut cancel_state,
-            after_always,
-            step_start,
-        ));
+        return Ok(
+            finish_cancelled(&hook_ctx, &mut cancel_state, after_always, step_start)
+                .with_started_at(started_at)
+                .with_resolved_command(safe_command),
+        );
     }
     if let Err(err) = cancel_state.take_spawn_error(&step.name) {
         return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
@@ -613,6 +712,15 @@ pub fn execute_step(
         Err(err) => {
             return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
         }
+    };
+
+    let (masked_stdout, masked_stderr) = if step.behavior.sensitive {
+        (None, None)
+    } else {
+        (
+            Some(json_masker.mask(&result.stdout)),
+            Some(json_masker.mask(&result.stderr)),
+        )
     };
 
     if let Some(raw_reason) = result.termination_reason {
@@ -629,7 +737,10 @@ pub fn execute_step(
             format!("Command {}", reason.description()),
             captured_stderr,
         )
-        .with_termination_reason(reason);
+        .with_termination_reason(reason)
+        .with_streams(masked_stdout, masked_stderr)
+        .with_started_at(started_at)
+        .with_resolved_command(safe_command);
         return Ok(finish_failure(
             &hook_ctx,
             &mut cancel_state,
@@ -646,7 +757,10 @@ pub fn execute_step(
             format!("Command failed with exit code {:?}", result.exit_code),
             Some(result.stderr),
         )
-        .with_exit_code(result.exit_code);
+        .with_exit_code(result.exit_code)
+        .with_streams(masked_stdout, masked_stderr)
+        .with_started_at(started_at)
+        .with_resolved_command(safe_command);
         return Ok(finish_failure(
             &hook_ctx,
             &mut cancel_state,
@@ -670,7 +784,9 @@ pub fn execute_step(
                 &mut cancel_state,
                 step_start,
                 after_errors,
-            ));
+            )
+            .with_started_at(started_at)
+            .with_resolved_command(safe_command));
         }
         return Ok(StepResult::success(
             &step.name,
@@ -682,13 +798,18 @@ pub fn execute_step(
                 None
             },
         )
+        .with_streams(masked_stdout, masked_stderr)
+        .with_started_at(started_at)
+        .with_resolved_command(safe_command)
         .with_after_hook_errors(after_errors));
     }
 
     if let Some(early_result) =
         run_after_hooks_default(&hook_ctx, &mut cancel_state, step_start, result.exit_code)?
     {
-        return Ok(early_result);
+        return Ok(early_result
+            .with_started_at(started_at)
+            .with_resolved_command(safe_command));
     }
 
     Ok(StepResult::success(
@@ -700,7 +821,10 @@ pub fn execute_step(
         } else {
             None
         },
-    ))
+    )
+    .with_streams(masked_stdout, masked_stderr)
+    .with_started_at(started_at)
+    .with_resolved_command(safe_command))
 }
 
 struct HookExecutionContext<'a> {
@@ -968,15 +1092,43 @@ fn finish_or_err(
                 after_errors,
             ));
         }
-        Ok(StepResult::failure(
-            &hook_ctx.step.name,
-            step_start.elapsed(),
-            err.to_string(),
-            None,
+        let masker = build_json_secret_masker(hook_ctx.env, &hook_ctx.options.secret_patterns);
+        let safe_err = sanitize_step_error(&err, hook_ctx.step.behavior.sensitive, &masker);
+        Ok(
+            StepResult::failure(&hook_ctx.step.name, step_start.elapsed(), safe_err, None)
+                .with_after_hook_errors(after_errors),
         )
-        .with_after_hook_errors(after_errors))
     } else {
         Err(err)
+    }
+}
+
+pub(crate) fn sanitize_step_error(
+    err: &BivvyError,
+    sensitive: bool,
+    masker: &OutputMasker,
+) -> String {
+    match err {
+        BivvyError::CommandFailed {
+            command,
+            code,
+            source,
+        } => {
+            let safe_cmd = if sensitive {
+                SENSITIVE_COMMAND_PLACEHOLDER.to_string()
+            } else {
+                masker.mask(command)
+            };
+            let suffix = source
+                .as_ref()
+                .map(|e| format!(" ({}: {})", e.kind(), masker.mask(&e.to_string())))
+                .unwrap_or_default();
+            format!(
+                "Command failed with exit code {:?}: {}{}",
+                code, safe_cmd, suffix
+            )
+        }
+        _ => masker.mask(&err.to_string()),
     }
 }
 
@@ -3091,5 +3243,102 @@ mod tests {
             "expected [REDACTED] in error: {}",
             result.after_hook_errors[0]
         );
+    }
+
+    #[test]
+    fn sanitize_step_error_redacts_sensitive_command_and_masks_source() {
+        let mut env = HashMap::new();
+        env.insert("API_SECRET".to_string(), "unit-secret-alpha".to_string());
+        let masker = build_json_secret_masker(&env, &[]);
+
+        let err = BivvyError::CommandFailed {
+            command: "deploy-sensitive --flag unit-secret-alpha".to_string(),
+            code: Some(1),
+            source: Some(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing unit-secret-alpha",
+            )),
+        };
+
+        let sanitized = sanitize_step_error(&err, true, &masker);
+        assert!(sanitized.contains(SENSITIVE_COMMAND_PLACEHOLDER));
+        assert!(!sanitized.contains("deploy-sensitive"));
+        assert!(!sanitized.contains("unit-secret-alpha"));
+        assert!(sanitized.contains("***"));
+    }
+
+    #[test]
+    fn sanitize_step_error_masks_non_sensitive_command_and_other_errors() {
+        let mut env = HashMap::new();
+        env.insert("API_TOKEN".to_string(), "unit-secret-beta".to_string());
+        let masker = build_json_secret_masker(&env, &[]);
+
+        let cmd_err = BivvyError::CommandFailed {
+            command: "deploy --token unit-secret-beta".to_string(),
+            code: Some(2),
+            source: Some(std::io::Error::other("io unit-secret-beta")),
+        };
+        let sanitized_cmd = sanitize_step_error(&cmd_err, false, &masker);
+        assert!(sanitized_cmd.contains("deploy --token ***"));
+        assert!(!sanitized_cmd.contains("unit-secret-beta"));
+        assert!(!sanitized_cmd.contains(SENSITIVE_COMMAND_PLACEHOLDER));
+
+        let other_err = BivvyError::StepExecutionError {
+            step: "deploy".to_string(),
+            message: "failed with unit-secret-beta".to_string(),
+        };
+        let sanitized_other = sanitize_step_error(&other_err, true, &masker);
+        assert!(!sanitized_other.contains("unit-secret-beta"));
+        assert!(sanitized_other.contains("***"));
+    }
+
+    #[test]
+    fn build_step_env_lenient_ignores_missing_required_env_file_and_merges_available() {
+        let temp = TempDir::new().unwrap();
+        let mut step = make_step("true");
+        step.env_vars.env_file = Some(std::path::PathBuf::from(".env.missing"));
+        step.env_vars.env_file_optional = false;
+        step.env_vars
+            .env
+            .insert("STEP_VAR".to_string(), "from_step".to_string());
+        step.env_vars
+            .env
+            .insert("SHARED".to_string(), "from_step".to_string());
+
+        let mut base_env = HashMap::new();
+        base_env.insert("BASE_VAR".to_string(), "from_base".to_string());
+        base_env.insert("SHARED".to_string(), "from_base".to_string());
+
+        let mut process_env = HashMap::new();
+        process_env.insert("PROC_VAR".to_string(), "from_proc".to_string());
+
+        assert!(build_step_env(&step, temp.path(), &base_env, &process_env).is_err());
+
+        let lenient = build_step_env_lenient(&step, temp.path(), &base_env, &process_env);
+        assert_eq!(
+            lenient.get("BASE_VAR").map(String::as_str),
+            Some("from_base")
+        );
+        assert_eq!(
+            lenient.get("STEP_VAR").map(String::as_str),
+            Some("from_step")
+        );
+        assert_eq!(
+            lenient.get("PROC_VAR").map(String::as_str),
+            Some("from_proc")
+        );
+        assert_eq!(lenient.get("SHARED").map(String::as_str), Some("from_step"));
+
+        let env_file = temp.path().join(".env.present");
+        std::fs::write(&env_file, "FILE_VAR=from_file\nSHARED=from_file\n").unwrap();
+        step.env_vars.env_file = Some(std::path::PathBuf::from(".env.present"));
+        process_env.insert("SHARED".to_string(), "from_proc".to_string());
+
+        let merged = build_step_env_lenient(&step, temp.path(), &base_env, &process_env);
+        assert_eq!(
+            merged.get("FILE_VAR").map(String::as_str),
+            Some("from_file")
+        );
+        assert_eq!(merged.get("SHARED").map(String::as_str), Some("from_proc"));
     }
 }

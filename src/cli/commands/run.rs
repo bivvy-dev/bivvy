@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::RunArgs;
+use crate::cli::{exit_code_for_workflow, EXIT_CONFIG_ERROR, EXIT_STEP_BLOCKED, EXIT_SUCCESS};
 #[cfg(test)]
 use crate::config::load_merged_config;
 use crate::config::{
@@ -19,10 +20,17 @@ use crate::requirements::checker::GapChecker;
 use crate::requirements::probe::EnvironmentProbe;
 use crate::requirements::registry::RequirementRegistry;
 use crate::runner::display::{
-    NonInteractiveWorkflowDisplay, RunHeader, RunSummary, StepSummary, TerminalWorkflowDisplay,
-    WorkflowDisplay,
+    NonInteractiveWorkflowDisplay, RunHeader, RunSummary, SilentRunUI, SilentWorkflowDisplay,
+    StepSummary, TerminalWorkflowDisplay, WorkflowDisplay,
 };
-use crate::runner::{RunChannels, RunContext, RunInputs, RunOptions, SkipBehavior, WorkflowRunner};
+use crate::runner::json_report::{
+    compute_config_hash, JsonErrorReport, RunJsonReport, RunJsonStatus, RunReportMetadata,
+};
+use crate::runner::{
+    capture_starting_tree, RunChannels, RunContext, RunInputs, RunOptions, SkipBehavior,
+    WorkflowRunner,
+};
+use crate::session::SessionId;
 use crate::state::{ProjectId, StateStore};
 use crate::steps::ResolvedStep;
 use crate::ui::surface::TerminalSurface;
@@ -214,47 +222,79 @@ pub(crate) fn merge_force_directives(
     (force, force_all)
 }
 
+impl RunCommand {
+    fn emit_error(&self, ui: &mut dyn UserInterface, code: i32, kind: &str, message: &str) {
+        if self.args.json {
+            let report = JsonErrorReport::new(code, kind, message, None);
+            match serde_json::to_string_pretty(&report) {
+                Ok(rendered) => eprintln!("{}", rendered),
+                Err(_) => eprintln!("Error: {}", message),
+            }
+        } else {
+            ui.error(message);
+        }
+    }
+
+    fn emit_warning(&self, ui: &mut dyn UserInterface, message: &str) {
+        if !self.args.json {
+            ui.warning(message);
+        }
+    }
+
+    fn effective_trust_policy(&self) -> TrustPolicy {
+        let force_non_interactive = self.args.non_interactive || self.args.json || self.args.ci;
+        if force_non_interactive && self.trust_policy == TrustPolicy::Prompt {
+            TrustPolicy::Reject
+        } else {
+            self.trust_policy
+        }
+    }
+}
+
 impl Command for RunCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Load configuration — use override path if provided, otherwise
-        // perform a two-phase load that resolves the workflow name first
-        // (using only `.bivvy/config.yml`), then deep-merges with only the
-        // named workflow file in the chain.
+        let started_at = chrono::Utc::now();
+        let run_id = SessionId::new().as_str();
+        let effective_trust_policy = self.effective_trust_policy();
+
         let config = if let Some(ref override_path) = self.config_override {
             match crate::config::load_config_file(override_path) {
                 Ok(c) => c,
                 Err(e) => {
-                    ui.error(&format!(
-                        "Failed to load config from {}: {}",
-                        override_path.display(),
-                        e
-                    ));
-                    return Ok(CommandResult::failure(2));
+                    self.emit_error(
+                        ui,
+                        EXIT_CONFIG_ERROR,
+                        "config",
+                        &format!(
+                            "Failed to load config from {}: {}",
+                            override_path.display(),
+                            e
+                        ),
+                    );
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
             }
         } else {
-            // Phase 1: load only `.bivvy/config.yml` so we can resolve the
-            // workflow name against the active environment's `default_workflow`
-            // and surface "workflow not found" errors before walking the
-            // full merge chain.
             let phase1 = match load_project_config(&self.project_root) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
-                    ui.error("No configuration found. Run 'bivvy init' first.");
-                    return Ok(CommandResult::failure(2));
+                    self.emit_error(
+                        ui,
+                        EXIT_CONFIG_ERROR,
+                        "config",
+                        "No configuration found. Run 'bivvy init' first.",
+                    );
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
                 Err(e) => return Err(e),
             };
 
-            // Resolve the workflow name using the project file's environments.
-            // Phase 1 surfaces detection warnings (e.g. ambiguous custom envs)
-            // before phase 2 runs the same resolution against the merged config.
             let (phase1_env, phase1_warnings) = ResolvedEnvironment::resolve_from_config(
                 self.args.env.as_deref(),
                 &phase1.settings,
             );
             for w in &phase1_warnings {
-                ui.warning(w);
+                self.emit_warning(ui, w);
             }
             let resolved_name = if self.args.workflow == "default" {
                 phase1
@@ -268,7 +308,6 @@ impl Command for RunCommand {
                 self.args.workflow.clone()
             };
 
-            // Validate the resolved workflow exists somewhere bivvy will look.
             let discovery = Discovery::new(&self.project_root);
             let workflow_known = phase1.workflows.contains_key(&resolved_name)
                 || discovery
@@ -285,43 +324,56 @@ impl Command for RunCommand {
                 } else {
                     format!(" Available: {}", available.join(", "))
                 };
-                ui.error(&format!("Unknown workflow: {}.{}", resolved_name, hint));
-                return Ok(CommandResult::failure(1));
+                self.emit_error(
+                    ui,
+                    EXIT_CONFIG_ERROR,
+                    "config",
+                    &format!("Unknown workflow: {}.{}", resolved_name, hint),
+                );
+                return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
             }
 
-            // Phase 2: full merge with only the named workflow file in the chain.
             let trust_store_path = TrustStore::default_path();
             let resolver = ExtendsResolver::default();
+            let mut silent_load_ui = SilentRunUI::new();
+            let load_ui: &mut dyn UserInterface = if self.args.json {
+                &mut silent_load_ui
+            } else {
+                ui
+            };
             match load_for_run_with_trust(
                 &self.project_root,
                 &resolved_name,
                 &resolver,
-                self.trust_policy,
+                effective_trust_policy,
                 &trust_store_path,
-                ui,
+                load_ui,
             ) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
-                    ui.error("No configuration found. Run 'bivvy init' first.");
-                    return Ok(CommandResult::failure(2));
+                    self.emit_error(
+                        ui,
+                        EXIT_CONFIG_ERROR,
+                        "config",
+                        "No configuration found. Run 'bivvy init' first.",
+                    );
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
                 Err(e) => return Err(e),
             }
         };
 
-        // Deprecation warning for --ci flag
         if self.args.ci {
-            ui.warning(
+            self.emit_warning(
+                ui,
                 "--ci is deprecated and will be removed in 2.0. \
                  Use --non-interactive and --env ci instead.",
             );
         }
 
-        // Collect and display config deprecation warnings
         let mut deprecation_warnings =
             crate::lint::rules::deprecated_fields::collect_deprecation_warnings(&config);
 
-        // Scan raw YAML for alias-based deprecations (e.g., old field names)
         {
             let config_file_paths: Vec<std::path::PathBuf> =
                 if let Some(ref p) = self.config_override {
@@ -341,41 +393,33 @@ impl Command for RunCommand {
             );
         }
 
-        // Surface nested config typos (e.g. `paralel:`, `comand:`) that serde
-        // silently drops because `deny_unknown_fields` is incompatible with the
-        // flattened `settings`/step sub-structs. These are display-only: unknown
-        // fields are not deprecations, so they stay out of the `ConfigLoaded`
-        // event's `deprecation_warnings` vector.
         let unknown_field_warnings = config.unknown_field_warnings();
 
         for warning in deprecation_warnings.iter().chain(&unknown_field_warnings) {
-            ui.warning(warning);
+            self.emit_warning(ui, warning);
         }
 
-        // Apply config default_output when no CLI flag was explicitly set.
-        // OutputMode::Normal means the user didn't pass --verbose or --quiet.
-        if ui.output_mode() == OutputMode::Normal {
+        if !self.args.json && ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
-        // Resolve environment (before header so we can use resolved workflow).
-        // Phase 2 may surface fresh warnings if the merged config introduces
-        // additional ambiguity not present in phase 1.
         let (resolved_env, env_warnings) = self.resolve_environment(&config);
         for w in &env_warnings {
-            ui.warning(w);
+            self.emit_warning(ui, w);
         }
         let env_name = resolved_env.name.clone();
 
-        // Warn if the environment is not known
         if !resolved_env.is_known(&config) {
-            ui.warning(&format!(
-                "Unknown environment '{}'. It is not defined in settings.environments                  or a built-in. Step overrides for this environment will have no effect.",
-                env_name
-            ));
+            self.emit_warning(
+                ui,
+                &format!(
+                    "Unknown environment '{}'. It is not defined in settings.environments \
+                     or a built-in. Step overrides for this environment will have no effect.",
+                    env_name
+                ),
+            );
         }
 
-        // Get provided_requirements from environment config
         let provided_requirements: HashSet<String> = config
             .settings
             .environment_profiles
@@ -384,7 +428,6 @@ impl Command for RunCommand {
             .map(|env_config| env_config.provided_requirements.iter().cloned().collect())
             .unwrap_or_default();
 
-        // Use environment's default_workflow if no explicit --workflow and config has one
         let workflow_name = if self.args.workflow == "default" {
             config
                 .settings
@@ -397,8 +440,6 @@ impl Command for RunCommand {
             self.args.workflow.clone()
         };
 
-        // Build the run header (header rendering happens through the
-        // workflow display so it stays coordinated with the pinned bar).
         let app_name = config.app_name.as_deref().unwrap_or("project").to_string();
         let step_count = crate::config::resolve_workflow(&config, workflow_name.as_str())
             .map(|r| r.steps.len())
@@ -417,37 +458,34 @@ impl Command for RunCommand {
             env_name: env_name.clone(),
         };
 
-        // Construct the workflow display. Interactive runs get a
-        // TerminalSurface that the UI shares so all output stays
-        // above the pinned bar. `TerminalSurface::try_new` returns
-        // `None` on dumb terminals (TERM=dumb, NO_COLOR, non-TTY stderr)
-        // because indicatif silently hides MultiProgress output in
-        // those cases — falling through to NonInteractiveWorkflowDisplay
-        // ensures plain text output still reaches the user.
-        let surface: Option<std::sync::Arc<TerminalSurface>> = if ui.is_interactive() {
-            TerminalSurface::try_new()
+        let force_non_interactive = self.args.non_interactive || self.args.json || self.args.ci;
+        let surface: Option<std::sync::Arc<TerminalSurface>> =
+            if !self.args.json && !force_non_interactive && ui.is_interactive() {
+                TerminalSurface::try_new()
+            } else {
+                None
+            };
+        let mut workflow_display: Box<dyn WorkflowDisplay> = if self.args.json {
+            Box::new(SilentWorkflowDisplay::new())
         } else {
-            None
-        };
-        let mut workflow_display: Box<dyn WorkflowDisplay> = match surface.as_ref() {
-            Some(s) => Box::new(TerminalWorkflowDisplay::new(
-                std::sync::Arc::clone(s),
-                ui.output_mode(),
-            )),
-            None => Box::new(NonInteractiveWorkflowDisplay::new(ui.output_mode())),
+            match surface.as_ref() {
+                Some(s) => Box::new(TerminalWorkflowDisplay::new(
+                    std::sync::Arc::clone(s),
+                    ui.output_mode(),
+                )),
+                None => Box::new(NonInteractiveWorkflowDisplay::new(ui.output_mode())),
+            }
         };
 
-        // Attach the surface to the existing UI so its output flows
-        // through the surface (above the pinned bar) for the run.
         if let Some(s) = &surface {
             ui.attach_surface(std::sync::Arc::clone(s));
         }
 
-        if !self.args.suppress_header {
+        if !self.args.suppress_header && !self.args.json {
             workflow_display.show_run_header(&run_header);
         }
 
-        if self.args.dry_run {
+        if self.args.dry_run && !self.args.json {
             let theme = if crate::ui::should_use_colors() {
                 crate::ui::BivvyTheme::new()
             } else {
@@ -463,42 +501,32 @@ impl Command for RunCommand {
             ui.message("");
         }
 
-        // Get project identity
         let project_id = ProjectId::from_path(&self.project_root)?;
 
-        // Load state (with any v1→v2 baseline migrations)
         let (mut state, baseline_migrations) = StateStore::load(&project_id)?;
 
-        // Resolve steps with environment
         let steps = self.resolve_steps(&config, Some(&env_name))?;
 
-        // Check workflow exists and resolve any included workflows
         let resolved_workflow = match crate::config::resolve_workflow(&config, &workflow_name) {
             Ok(r) => r,
             Err(BivvyError::ConfigValidationError { message }) => {
-                ui.error(&message);
-                return Ok(CommandResult::failure(1));
+                self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &message);
+                return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
             }
             Err(e) => return Err(e),
         };
 
-        // Per-step non_interactive and overrides are resolved from the workflow
-        // inclusion chain inside `resolved_workflow` (and honored per step in
-        // `WorkflowRunner::run_with_ui`).
-        let workflow_non_interactive = false;
+        let workflow_non_interactive = force_non_interactive;
         let step_overrides = resolved_workflow.step_overrides_map();
 
-        // Build run options with resolved workflow and provided requirements
         let mut options = self.build_options(&config);
         options.force.extend(resolved_workflow.forced_steps());
         options.workflow = Some(workflow_name.clone());
         options.provided_requirements = provided_requirements;
         options.active_environment = Some(env_name.clone());
 
-        // Create runner with project-backed snapshot store for change check baselines
         let mut snapshot_store = crate::snapshots::SnapshotStore::load_for_project(&project_id);
 
-        // Apply v1 baseline migrations into snapshot store
         for migration in &baseline_migrations {
             use crate::snapshots::SnapshotKey;
             let key = SnapshotKey::project(&migration.step_name, "v1_migrated");
@@ -515,22 +543,14 @@ impl Command for RunCommand {
 
         let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
 
-        // Create gap checker for requirement detection
         let probe = EnvironmentProbe::run();
         let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
         let mut gap_checker = GapChecker::new(&req_registry, &probe, &self.project_root);
 
-        // Evaluate user-defined vars
         let resolved_vars = evaluate_vars(&config.vars, &self.project_root)?;
 
-        // Create interpolation context
         let ctx = InterpolationContext::new().with_vars(resolved_vars);
 
-        // Build the YAML-defined base env (settings.env_vars + workflow env),
-        // then snapshot the parent process env. The base env is layered first
-        // and the process env wins last in the executor (see
-        // `bivvy::steps::build_step_env`), so shell-exported variables
-        // override anything declared in YAML.
         let base_env =
             crate::config::build_yaml_env_stack(&config, &workflow_name, &self.project_root)?
                 .resolve();
@@ -540,11 +560,7 @@ impl Command for RunCommand {
         if config.settings.logging.logging {
             if let Ok(mut logger) = crate::logging::EventLogger::new(
                 crate::logging::default_log_dir(),
-                &format!(
-                    "sess_{}_{}",
-                    chrono::Utc::now().format("%Y%m%d%H%M%S"),
-                    &project_id.hash()[..8]
-                ),
+                &run_id,
                 config.settings.logging.to_retention_policy(),
             ) {
                 options.log_path = Some(logger.log_path().to_path_buf());
@@ -559,7 +575,9 @@ impl Command for RunCommand {
             }
         }
 
-        // Emit session started
+        let tree_id = capture_starting_tree(&self.project_root);
+        let config_hash = compute_config_hash(&config)?;
+
         event_bus.emit(&crate::logging::BivvyEvent::SessionStarted {
             command: "run".to_string(),
             args: vec![workflow_name.clone()],
@@ -568,7 +586,6 @@ impl Command for RunCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        // Emit config loaded
         {
             let config_path = if let Some(ref override_path) = self.config_override {
                 override_path.display().to_string()
@@ -592,6 +609,13 @@ impl Command for RunCommand {
             crate::state::SatisfactionCache::load(project_id.satisfaction_path())
         };
 
+        let mut silent_run_ui = SilentRunUI::new();
+        let runner_ui: &mut dyn UserInterface = if self.args.json {
+            &mut silent_run_ui
+        } else {
+            ui
+        };
+
         let run_ctx = RunContext {
             options: &options,
             interpolation: &ctx,
@@ -605,7 +629,7 @@ impl Command for RunCommand {
             satisfaction_cache: &mut satisfaction_cache,
         };
         let run_channels = RunChannels {
-            ui,
+            ui: runner_ui,
             workflow_display: workflow_display.as_mut(),
             event_bus: &mut event_bus,
         };
@@ -643,76 +667,86 @@ impl Command for RunCommand {
             }
         }
 
-        let steps_satisfied = result.steps.iter().filter(|s| s.was_check_passed()).count();
-        let steps_run = result.steps.len();
-        let steps_skipped = result.skipped.len();
-        let failed_steps: Vec<String> = result
-            .steps
-            .iter()
-            .filter(|s| !s.success && !s.skipped && !s.cancelled)
-            .map(|s| s.name.clone())
-            .collect();
-
-        let step_results: Vec<StepSummary> = result
-            .steps
-            .iter()
-            .map(|s| StepSummary {
-                name: s.name.clone(),
-                status: StatusKind::from(s.status()),
-                duration: if s.duration.as_millis() > 0 {
-                    Some(s.duration)
-                } else {
-                    None
-                },
-                detail: if let Some(ref rd) = s.recovery_detail {
-                    Some(rd.clone())
-                } else if s.skipped {
-                    Some(
-                        s.check_result
-                            .as_ref()
-                            .map(|c| c.description.clone())
-                            .unwrap_or_else(|| "already complete".to_string()),
-                    )
-                } else if s.success && s.check_result.is_some() && s.duration.as_millis() == 0 {
-                    Some(
-                        s.check_result
-                            .as_ref()
-                            .map(|c| format!("Check passed ({})", c.description))
-                            .unwrap_or_else(|| "Check passed".to_string()),
-                    )
-                } else if !s.success && !s.skipped {
-                    s.error.clone()
-                } else {
-                    None
-                },
-            })
-            .collect();
-
-        let summary = RunSummary {
-            step_results,
-            total_duration: result.duration,
-            steps_run,
-            steps_skipped,
-            steps_satisfied,
-            success: result.success,
-            failed_steps: failed_steps.clone(),
-        };
-
-        workflow_display.show_run_summary(&summary);
-
-        let (exit_code, cmd_result) = if result.success {
-            workflow_display.hint(hints::after_successful_run());
-            (0, CommandResult::success())
-        } else if result.cancelled {
-            workflow_display.hint("Workflow cancelled.");
-            (130, CommandResult::failure(130))
-        } else if result.aborted {
-            workflow_display.hint("Workflow aborted by user. Re-run to resume.");
-            (1, CommandResult::failure(1))
+        let finished_at = chrono::Utc::now();
+        let exit_code = exit_code_for_workflow(&result);
+        let cmd_result = if exit_code == EXIT_SUCCESS {
+            CommandResult::success()
         } else {
-            workflow_display.hint(&hints::after_failed_run(&failed_steps));
-            (1, CommandResult::failure(1))
+            CommandResult::failure(exit_code)
         };
+
+        if !self.args.json {
+            let steps_satisfied = result.steps.iter().filter(|s| s.was_check_passed()).count();
+            let steps_run = result.steps.len();
+            let steps_skipped = result.skipped.len();
+            let failed_steps: Vec<String> = result
+                .steps
+                .iter()
+                .filter(|s| !s.success && !s.skipped && !s.cancelled)
+                .map(|s| s.name.clone())
+                .collect();
+
+            let step_results: Vec<StepSummary> = result
+                .steps
+                .iter()
+                .map(|s| StepSummary {
+                    name: s.name.clone(),
+                    status: StatusKind::from(s.status()),
+                    duration: if s.duration.as_millis() > 0 {
+                        Some(s.duration)
+                    } else {
+                        None
+                    },
+                    detail: if let Some(ref rd) = s.recovery_detail {
+                        Some(rd.clone())
+                    } else if s.skipped {
+                        Some(
+                            s.check_result
+                                .as_ref()
+                                .map(|c| c.description.clone())
+                                .unwrap_or_else(|| "already complete".to_string()),
+                        )
+                    } else if s.success && s.check_result.is_some() && s.duration.as_millis() == 0 {
+                        Some(
+                            s.check_result
+                                .as_ref()
+                                .map(|c| format!("Check passed ({})", c.description))
+                                .unwrap_or_else(|| "Check passed".to_string()),
+                        )
+                    } else if !s.success && !s.skipped {
+                        s.error.clone()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+
+            let summary = RunSummary {
+                step_results,
+                total_duration: result.duration,
+                steps_run,
+                steps_skipped,
+                steps_satisfied,
+                success: result.success,
+                failed_steps: failed_steps.clone(),
+            };
+
+            workflow_display.show_run_summary(&summary);
+
+            if exit_code == EXIT_SUCCESS {
+                workflow_display.hint(hints::after_successful_run());
+            } else if result.cancelled {
+                workflow_display.hint("Workflow cancelled.");
+            } else if result.aborted {
+                workflow_display.hint("Workflow aborted by user. Re-run to resume.");
+            } else if exit_code == EXIT_STEP_BLOCKED {
+                workflow_display.hint(
+                    "One or more steps were blocked. Resolve the blocking condition and re-run.",
+                );
+            } else {
+                workflow_display.hint(&hints::after_failed_run(&failed_steps));
+            }
+        }
 
         ui.detach_surface();
 
@@ -724,6 +758,38 @@ impl Command for RunCommand {
 
         for lock_id in &result.cancel_lock_ids {
             crate::runner::acknowledge_cancellation(&self.project_root, lock_id);
+        }
+
+        if self.args.json {
+            let run_status = if result.cancelled {
+                RunJsonStatus::Interrupted
+            } else if exit_code == EXIT_SUCCESS {
+                RunJsonStatus::Completed
+            } else if exit_code == EXIT_STEP_BLOCKED {
+                RunJsonStatus::Blocked
+            } else {
+                RunJsonStatus::Failed
+            };
+            let report = RunJsonReport::build(
+                RunReportMetadata {
+                    run_id: &run_id,
+                    status: run_status,
+                    exit_code,
+                    workflow: &workflow_name,
+                    environment: &env_name,
+                    started_at,
+                    finished_at,
+                    duration_ms: result.duration.as_millis() as u64,
+                    config_hash: &config_hash,
+                    tree_id: tree_id.as_deref(),
+                    log_path: options.log_path.as_deref(),
+                    resume_token: None,
+                },
+                result.step_reports,
+            );
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?;
+            ui.message(&rendered);
         }
 
         Ok(cmd_result)
@@ -743,6 +809,60 @@ mod tests {
         fs::create_dir_all(&bivvy_dir).unwrap();
         fs::write(bivvy_dir.join("config.yml"), config_content).unwrap();
         temp
+    }
+
+    #[test]
+    fn effective_trust_policy_rejects_prompt_in_non_interactive_modes() {
+        let temp = TempDir::new().unwrap();
+
+        for args in [
+            RunArgs {
+                non_interactive: true,
+                ..Default::default()
+            },
+            RunArgs {
+                json: true,
+                ..Default::default()
+            },
+            RunArgs {
+                ci: true,
+                ..Default::default()
+            },
+        ] {
+            let prompt_cmd = RunCommand::new(temp.path(), args.clone());
+            assert_eq!(prompt_cmd.effective_trust_policy(), TrustPolicy::Reject);
+
+            let trust_all_cmd =
+                RunCommand::new(temp.path(), args.clone()).with_trust_policy(TrustPolicy::TrustAll);
+            assert_eq!(
+                trust_all_cmd.effective_trust_policy(),
+                TrustPolicy::TrustAll
+            );
+
+            let reject_cmd =
+                RunCommand::new(temp.path(), args).with_trust_policy(TrustPolicy::Reject);
+            assert_eq!(reject_cmd.effective_trust_policy(), TrustPolicy::Reject);
+        }
+
+        let interactive_prompt = RunCommand::new(temp.path(), RunArgs::default());
+        assert_eq!(
+            interactive_prompt.effective_trust_policy(),
+            TrustPolicy::Prompt
+        );
+
+        let interactive_trust_all = RunCommand::new(temp.path(), RunArgs::default())
+            .with_trust_policy(TrustPolicy::TrustAll);
+        assert_eq!(
+            interactive_trust_all.effective_trust_policy(),
+            TrustPolicy::TrustAll
+        );
+
+        let interactive_reject =
+            RunCommand::new(temp.path(), RunArgs::default()).with_trust_policy(TrustPolicy::Reject);
+        assert_eq!(
+            interactive_reject.effective_trust_policy(),
+            TrustPolicy::Reject
+        );
     }
 
     #[test]
@@ -870,7 +990,7 @@ workflows:
         let result = cmd.execute(&mut ui).unwrap();
 
         assert!(!result.success);
-        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.exit_code, 2);
     }
 
     #[test]

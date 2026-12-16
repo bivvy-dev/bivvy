@@ -153,6 +153,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub non_interactive: bool,
 
+    /// Output run result as JSON
+    #[arg(long)]
+    pub json: bool,
+
     /// Deprecated: use --non-interactive and --env ci instead
     #[arg(long, hide = true)]
     pub ci: bool,
@@ -187,6 +191,7 @@ impl Default for RunArgs {
             save_preferences: false,
             dry_run: false,
             non_interactive: false,
+            json: false,
             ci: false,
             env: None,
             diagnostic_funnel: false,
@@ -509,6 +514,16 @@ mod tests {
         let cli = TestRun::parse_from(["test", "--force", "install", "--force-all"]);
         assert!(cli.args.force_all);
         assert_eq!(cli.args.force, vec!["install"]);
+    }
+
+    #[test]
+    fn run_args_json_defaults_false_and_parses_flag() {
+        let default_cli = TestRun::parse_from(["test"]);
+        assert!(!default_cli.args.json);
+
+        let json_cli = TestRun::parse_from(["test", "--json", "--non-interactive"]);
+        assert!(json_cli.args.json);
+        assert!(json_cli.args.non_interactive);
     }
 
     #[test]

@@ -38,7 +38,8 @@ bivvy run -w ci
 | `--env` | `-e` | Set active environment (e.g., `ci`, `staging`) |
 | `--diagnostic-funnel` | | Force diagnostic analysis on (overrides config) |
 | `--no-diagnostic-funnel` | | Disable diagnostic analysis, use legacy pattern matching |
-| `--non-interactive` | | Use defaults, no prompts |
+| `--non-interactive` | | Use defaults, never show prompts |
+| `--json` | | Output a single JSON report on stdout, never show prompts |
 | `--ci` | | Deprecated: use `--non-interactive` and `--env ci` instead |
 
 ## Skip Behaviors
@@ -97,10 +98,16 @@ Run with a specific environment:
 bivvy run --env staging
 ```
 
-Non-interactive mode:
+Run without interactive prompts:
 
 ```bash
 bivvy run --non-interactive
+```
+
+Run and print a machine-readable JSON report:
+
+```bash
+bivvy run --json
 ```
 
 Run with a specific workflow:
@@ -142,11 +149,31 @@ recovery menu with fix suggestions, retry, skip, shell, and abort options. See
 the [Failure Diagnostics guide](/guides/diagnostics/) for details on how Bivvy
 identifies errors and generates fix suggestions.
 
+## JSON Output
+
+Pass `--json` to print a single JSON object to stdout when the run finishes. `--json` overrides `--verbose` and `--quiet`, and never opens interactive prompts.
+
+The report includes:
+
+- Overall run status (`completed`, `failed`, `blocked`, or `interrupted`) and `exit_code`.
+- The starting git `tree_id` (or `null` outside a git repository) and the session `log_path` (or `null` if logging is disabled).
+- A `steps` array with each step's `decision` (`passed`, `failed`, `reused_recorded_result`, `blocked`, `waiting_for_slot`, `skipped`, `cancelled`, or `dry_run`), `ran`, `decision_reason`, `block_reason`, timing, exit code, and masked output.
+
+If a run cannot start because of a configuration or template error, Bivvy writes a JSON error object to stderr and exits with the matching error code.
+
+## Non-Interactive Runs
+
+When `--non-interactive` or `--json` is set, Bivvy never waits for keyboard input. Confirmation prompts, sensitive-step checks, rerun prompts, and failure recovery menus are skipped automatically, even inside a terminal.
+
 ## Exit Codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | All steps completed successfully |
-| 1 | One or more steps failed |
-| 2 | Configuration not found |
+| 0 | All steps completed, reused a recorded result, or were skipped |
+| 1 | One or more steps failed during execution |
+| 2 | Configuration not found or invalid |
+| 3 | Project folder could not be found or read |
+| 5 | Template could not be resolved |
+| 6 | One or more steps were blocked and could not run (for example, a failed precondition, unsatisfied dependency, unmet requirement, or active worktree run lock) |
+| 10 | Unexpected internal error |
 | 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

@@ -1,11 +1,11 @@
 //! Non-interactive UI for CI/headless environments.
 
-use crate::error::{BivvyError, Result};
+use crate::error::Result;
 
 use super::theme::BivvyTheme;
 use super::{
-    OutputMode, OutputWriter, ProgressDisplay, Prompt, PromptResult, PromptType, Prompter,
-    SpinnerFactory, SpinnerHandle, UiState,
+    OutputMode, OutputWriter, ProgressDisplay, Prompt, PromptResult, Prompter, SpinnerFactory,
+    SpinnerHandle, UiState,
 };
 
 /// UI implementation for non-interactive mode.
@@ -75,31 +75,7 @@ impl OutputWriter for NonInteractiveUI {
 
 impl Prompter for NonInteractiveUI {
     fn prompt(&mut self, prompt: &Prompt) -> Result<PromptResult> {
-        let is_multiselect = matches!(prompt.prompt_type, PromptType::MultiSelect { .. });
-
-        // Check environment override (KEY=value, e.g. BUMP=minor).
-        // This is handled by prompt_user for TerminalUI, but
-        // NonInteractiveUI doesn't call prompt_user, so check here too.
-        if let Some(result) = super::prompts::env_override(prompt) {
-            return Ok(result);
-        }
-
-        // Use default
-        if let Some(default) = &prompt.default {
-            if is_multiselect {
-                let values: Vec<String> =
-                    default.split(',').map(|s| s.trim().to_string()).collect();
-                return Ok(PromptResult::Strings(values));
-            }
-            return Ok(PromptResult::String(default.clone()));
-        }
-
-        Err(BivvyError::ConfigValidationError {
-            message: format!(
-                "Cannot prompt for '{}' in non-interactive mode (no default value)",
-                prompt.key
-            ),
-        })
+        super::prompts::resolve_non_interactive_prompt(prompt)
     }
 }
 
@@ -182,6 +158,7 @@ impl SpinnerHandle for NoopSpinner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::PromptType;
 
     #[test]
     fn non_interactive_is_not_interactive() {

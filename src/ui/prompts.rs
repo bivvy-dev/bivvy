@@ -41,6 +41,27 @@ pub(crate) fn env_override(prompt: &Prompt) -> Option<PromptResult> {
     }
 }
 
+/// Resolve a prompt without interactive input using environment overrides or defaults.
+pub(crate) fn resolve_non_interactive_prompt(prompt: &Prompt) -> Result<PromptResult> {
+    let is_multiselect = matches!(prompt.prompt_type, PromptType::MultiSelect { .. });
+    if let Some(result) = env_override(prompt) {
+        return Ok(result);
+    }
+    if let Some(default) = &prompt.default {
+        if is_multiselect {
+            let values: Vec<String> = default.split(',').map(|s| s.trim().to_string()).collect();
+            return Ok(PromptResult::Strings(values));
+        }
+        return Ok(PromptResult::String(default.clone()));
+    }
+    Err(BivvyError::ConfigValidationError {
+        message: format!(
+            "Cannot prompt for '{}' in non-interactive mode (no default value)",
+            prompt.key
+        ),
+    })
+}
+
 /// Prompt the user for input.
 ///
 /// Before showing any interactive prompt, checks for an environment variable

@@ -421,6 +421,8 @@ impl<'a> WorkflowRunner<'a> {
             aborted: false,
             cancelled: workflow_cancelled,
             cancel_lock_ids,
+            step_reports: Vec::new(),
+            has_blocked_steps: false,
         })
     }
 }

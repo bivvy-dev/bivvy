@@ -559,28 +559,7 @@ impl OutputWriter for NonInteractiveStepDisplay {
 
 impl Prompter for NonInteractiveStepDisplay {
     fn prompt(&mut self, prompt: &Prompt) -> Result<PromptResult> {
-        // Non-interactive: reuse env override or default logic.
-        let is_multiselect = matches!(
-            prompt.prompt_type,
-            crate::ui::PromptType::MultiSelect { .. }
-        );
-        if let Some(result) = crate::ui::prompts::env_override(prompt) {
-            return Ok(result);
-        }
-        if let Some(default) = &prompt.default {
-            if is_multiselect {
-                let values: Vec<String> =
-                    default.split(',').map(|s| s.trim().to_string()).collect();
-                return Ok(PromptResult::Strings(values));
-            }
-            return Ok(PromptResult::String(default.clone()));
-        }
-        Err(crate::error::BivvyError::ConfigValidationError {
-            message: format!(
-                "Cannot prompt for '{}' in non-interactive mode (no default value)",
-                prompt.key
-            ),
-        })
+        crate::ui::prompts::resolve_non_interactive_prompt(prompt)
     }
 }
 

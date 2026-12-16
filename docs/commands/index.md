@@ -56,6 +56,10 @@ Bivvy supports three output modes:
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | General error or validation failure |
-| 2 | Configuration error |
+| 1 | Step execution failure or command error |
+| 2 | Configuration error (missing, malformed, or invalid) |
+| 3 | Project folder could not be found or read |
+| 5 | Template error |
+| 6 | One or more steps were blocked and could not run |
+| 10 | Unexpected internal error |
 | 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

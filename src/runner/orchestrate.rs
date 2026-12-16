@@ -8,18 +8,25 @@
 //! is in [`super::execution::config_prompt_to_ui_prompt`].
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
+use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::config::resolve_workflow;
 use crate::config::schema::StepOverride;
 use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, StepOutcomeKind};
 use crate::state::satisfaction::SatisfactionRecord;
+use crate::steps::{ResolvedStep, StepResult};
 use crate::ui::theme::BivvyTheme;
 
 use super::decision::effective_after_always;
+use super::json_report::{
+    build_json_secret_masker, format_utc_millis, BlockReasonKind, PlannedAction, StepJsonStatus,
+    StepOutputJson, StepRunDecision, StepRunReport, SENSITIVE_COMMAND_PLACEHOLDER,
+};
 use super::plan::build_execution_plan;
 use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
@@ -69,6 +76,7 @@ impl<'a> WorkflowRunner<'a> {
         let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
         let graph = self.build_graph_from_resolved(&resolved_workflow)?;
         let workflow_steps = resolved_workflow.step_names();
+        let topo_order = graph.topological_order_stable(&workflow_steps)?;
         let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
         let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
 
@@ -82,6 +90,8 @@ impl<'a> WorkflowRunner<'a> {
 
         let total = plan.steps_to_run.len();
         let theme = BivvyTheme::new();
+        let secret_patterns = &self.config.settings.env_vars.secret_env;
+        let mut reports_by_name: HashMap<String, StepRunReport> = HashMap::new();
 
         event_bus.emit(&BivvyEvent::WorkflowStarted {
             name: workflow_name.to_string(),
@@ -103,6 +113,38 @@ impl<'a> WorkflowRunner<'a> {
                 "    {}",
                 theme.format_skipped(&format!("{} skipped", skip_name))
             ));
+            if let Some(step) = self.steps.get(skip_name) {
+                let is_explicit = options.skip.contains(skip_name);
+                let (planned_action, skip_reason, decision_reason) = if is_explicit {
+                    (
+                        PlannedAction::SkipExplicit,
+                        "skip_flag",
+                        "Skipped by --skip flag".to_string(),
+                    )
+                } else {
+                    (
+                        PlannedAction::SkipDependency,
+                        "dependency_skipped",
+                        "Skipped because a dependency was skipped".to_string(),
+                    )
+                };
+                let step_base_env = step_base_envs.get(skip_name).unwrap_or(base_env);
+                reports_by_name.insert(
+                    skip_name.clone(),
+                    build_filtered_report(
+                        step,
+                        project_root,
+                        &effective_overrides,
+                        planned_action,
+                        skip_reason,
+                        decision_reason,
+                        &context,
+                        step_base_env,
+                        process_env,
+                        secret_patterns,
+                    ),
+                );
+            }
         }
         for skip_name in &plan.env_skipped {
             event_bus.emit(&BivvyEvent::StepFilteredOut {
@@ -123,6 +165,24 @@ impl<'a> WorkflowRunner<'a> {
                     skip_name, env_label
                 ))
             ));
+            if let Some(step) = self.steps.get(skip_name) {
+                let step_base_env = step_base_envs.get(skip_name).unwrap_or(base_env);
+                reports_by_name.insert(
+                    skip_name.clone(),
+                    build_filtered_report(
+                        step,
+                        project_root,
+                        &effective_overrides,
+                        PlannedAction::SkipEnvironment,
+                        "environment",
+                        format!("Not in {} environment", env_label),
+                        &context,
+                        step_base_env,
+                        process_env,
+                        secret_patterns,
+                    ),
+                );
+            }
         }
 
         if self.config.settings.execution.parallel {
@@ -132,6 +192,8 @@ impl<'a> WorkflowRunner<'a> {
                     workflow_name,
                     resolved_workflow: &resolved_workflow,
                     plan,
+                    ordered_names: topo_order,
+                    reports_by_name,
                     step_base_envs: &step_base_envs,
                     workflow_non_interactive,
                     effective_overrides: &effective_overrides,
@@ -154,7 +216,9 @@ impl<'a> WorkflowRunner<'a> {
 
         let mut results = Vec::new();
         let mut all_success = true;
+        let mut has_blocked_steps = false;
         let mut failed_steps: HashSet<String> = HashSet::new();
+        let mut blocked_steps: HashSet<String> = HashSet::new();
         let mut user_skipped_steps: HashSet<String> = HashSet::new();
         let mut satisfied_steps: HashSet<String> = HashSet::new();
         let mut named_check_results: HashMap<String, CheckResult> = HashMap::new();
@@ -204,7 +268,7 @@ impl<'a> WorkflowRunner<'a> {
                 force_all: options.force_all,
                 provided_requirements: &options.provided_requirements,
                 after_always: step_after_always,
-                secret_patterns: &self.config.settings.env_vars.secret_env,
+                secret_patterns,
             };
 
             let exec_state = StepExecState {
@@ -220,6 +284,7 @@ impl<'a> WorkflowRunner<'a> {
                 steps: &self.steps,
                 results: &results,
                 failed_steps: &failed_steps,
+                blocked_steps: &blocked_steps,
                 user_skipped_steps: &user_skipped_steps,
                 satisfied_steps: &satisfied_steps,
             };
@@ -260,6 +325,20 @@ impl<'a> WorkflowRunner<'a> {
                         }
                     }
 
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_completed_report(
+                            step,
+                            project_root,
+                            &result,
+                            &effective_overrides,
+                            options.dry_run,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
                     results.push(result);
                 }
 
@@ -267,11 +346,78 @@ impl<'a> WorkflowRunner<'a> {
                     match category {
                         SkipCategory::Satisfied => {
                             satisfied_steps.insert(step_name.clone());
+                            reports_by_name.insert(
+                                step_name.clone(),
+                                build_skipped_report(
+                                    step,
+                                    project_root,
+                                    &result,
+                                    category,
+                                    &effective_overrides,
+                                    &context,
+                                    step_base_env,
+                                    process_env,
+                                    secret_patterns,
+                                ),
+                            );
+                        }
+                        SkipCategory::RequirementNotMet => {
+                            all_success = false;
+                            has_blocked_steps = true;
+                            blocked_steps.insert(step_name.clone());
+                            let message = result
+                                .check_result
+                                .as_ref()
+                                .map(|c| c.description.clone())
+                                .unwrap_or_else(|| "Blocked (requirement not met)".to_string());
+                            reports_by_name.insert(
+                                step_name.clone(),
+                                build_blocked_report(
+                                    step,
+                                    project_root,
+                                    &effective_overrides,
+                                    BlockReasonKind::RequirementNotMet,
+                                    message,
+                                    &context,
+                                    step_base_env,
+                                    process_env,
+                                    secret_patterns,
+                                ),
+                            );
                         }
                         SkipCategory::UserDeclined | SkipCategory::DependencySkipped => {
                             user_skipped_steps.insert(step_name.clone());
+                            reports_by_name.insert(
+                                step_name.clone(),
+                                build_skipped_report(
+                                    step,
+                                    project_root,
+                                    &result,
+                                    category,
+                                    &effective_overrides,
+                                    &context,
+                                    step_base_env,
+                                    process_env,
+                                    secret_patterns,
+                                ),
+                            );
                         }
-                        SkipCategory::RecoverySkipped | SkipCategory::Other => {}
+                        SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                            reports_by_name.insert(
+                                step_name.clone(),
+                                build_skipped_report(
+                                    step,
+                                    project_root,
+                                    &result,
+                                    category,
+                                    &effective_overrides,
+                                    &context,
+                                    step_base_env,
+                                    process_env,
+                                    secret_patterns,
+                                ),
+                            );
+                        }
                     }
                     results.push(result);
                 }
@@ -281,18 +427,107 @@ impl<'a> WorkflowRunner<'a> {
                     if !step.behavior.allow_failure {
                         failed_steps.insert(step_name.clone());
                     }
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_failed_report(
+                            step,
+                            project_root,
+                            &result,
+                            &effective_overrides,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
                     results.push(result);
                 }
 
-                StepAction::Blocked => {
+                StepAction::Blocked {
+                    reason_kind,
+                    message,
+                } => {
                     all_success = false;
-                    failed_steps.insert(step_name.clone());
+                    has_blocked_steps = true;
+                    blocked_steps.insert(step_name.clone());
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_blocked_report(
+                            step,
+                            project_root,
+                            &effective_overrides,
+                            reason_kind,
+                            message,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
+                }
+
+                StepAction::RunLocked { message } => {
+                    all_success = false;
+                    has_blocked_steps = true;
+                    blocked_steps.insert(step_name.clone());
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_blocked_report(
+                            step,
+                            project_root,
+                            &effective_overrides,
+                            BlockReasonKind::RunLocked,
+                            message,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
+                    record_remaining_pending(
+                        &plan.steps_to_run[index + 1..],
+                        &self.steps,
+                        project_root,
+                        &effective_overrides,
+                        &context,
+                        &step_base_envs,
+                        base_env,
+                        process_env,
+                        secret_patterns,
+                        &mut reports_by_name,
+                    );
+                    break;
                 }
 
                 StepAction::Aborted(result) => {
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_failed_report(
+                            step,
+                            project_root,
+                            &result,
+                            &effective_overrides,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
                     results.push(result);
                     workflow_aborted = true;
                     all_success = false;
+                    record_remaining_pending(
+                        &plan.steps_to_run[index + 1..],
+                        &self.steps,
+                        project_root,
+                        &effective_overrides,
+                        &context,
+                        &step_base_envs,
+                        base_env,
+                        process_env,
+                        secret_patterns,
+                        &mut reports_by_name,
+                    );
                     break;
                 }
 
@@ -300,9 +535,34 @@ impl<'a> WorkflowRunner<'a> {
                     if let Some(lock_id) = result.cancel_lock_id.clone() {
                         cancel_lock_ids.push(lock_id);
                     }
+                    reports_by_name.insert(
+                        step_name.clone(),
+                        build_cancelled_report(
+                            step,
+                            project_root,
+                            &result,
+                            &effective_overrides,
+                            &context,
+                            step_base_env,
+                            process_env,
+                            secret_patterns,
+                        ),
+                    );
                     results.push(result);
                     workflow_cancelled = true;
                     all_success = false;
+                    record_remaining_pending(
+                        &plan.steps_to_run[index + 1..],
+                        &self.steps,
+                        project_root,
+                        &effective_overrides,
+                        &context,
+                        &step_base_envs,
+                        base_env,
+                        process_env,
+                        secret_patterns,
+                        &mut reports_by_name,
+                    );
                     break;
                 }
             }
@@ -325,6 +585,11 @@ impl<'a> WorkflowRunner<'a> {
         let steps_skipped_count = all_skipped.len();
         let duration = start.elapsed();
 
+        let step_reports: Vec<StepRunReport> = topo_order
+            .iter()
+            .filter_map(|name| reports_by_name.remove(name))
+            .collect();
+
         event_bus.emit(&BivvyEvent::WorkflowCompleted {
             name: workflow_name.to_string(),
             success: all_success,
@@ -344,6 +609,590 @@ impl<'a> WorkflowRunner<'a> {
             aborted: workflow_aborted,
             cancelled: workflow_cancelled,
             cancel_lock_ids,
+            step_reports,
+            has_blocked_steps,
         })
+    }
+}
+
+fn effective_timeout_secs(
+    step: &ResolvedStep,
+    step_overrides: &HashMap<String, StepOverride>,
+) -> Option<u64> {
+    let duration = step_overrides
+        .get(&step.name)
+        .and_then(|o| o.timeout.as_ref())
+        .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv)))
+        .unwrap_or(step.execution.timeout);
+    duration.map(|d| d.as_secs())
+}
+
+fn resolve_safe_command(
+    step: &ResolvedStep,
+    project_root: &Path,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> String {
+    if step.behavior.sensitive {
+        return SENSITIVE_COMMAND_PLACEHOLDER.to_string();
+    }
+    let env =
+        crate::steps::executor::build_step_env_lenient(step, project_root, base_env, process_env);
+    let mut ctx = context.with_step_inputs(&step.inputs);
+    ctx.env = env.clone();
+    let raw = resolve_string(&step.execution.command, &ctx)
+        .unwrap_or_else(|_| step.execution.command.clone());
+    let masker = build_json_secret_masker(&env, secret_patterns);
+    masker.mask(&raw)
+}
+
+fn mask_step_error(
+    step: &ResolvedStep,
+    project_root: &Path,
+    error: Option<&str>,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> Option<String> {
+    let raw_error = error?;
+    let env =
+        crate::steps::executor::build_step_env_lenient(step, project_root, base_env, process_env);
+    let masker = build_json_secret_masker(&env, secret_patterns);
+    let mut sanitized = masker.mask(raw_error);
+    if step.behavior.sensitive {
+        let mut ctx = context.with_step_inputs(&step.inputs);
+        ctx.env = env;
+        if let Ok(resolved) = resolve_string(&step.execution.command, &ctx) {
+            if !resolved.is_empty() {
+                let masked_resolved = masker.mask(&resolved);
+                if !masked_resolved.is_empty() {
+                    sanitized = sanitized.replace(&masked_resolved, SENSITIVE_COMMAND_PLACEHOLDER);
+                }
+                sanitized = sanitized.replace(&resolved, SENSITIVE_COMMAND_PLACEHOLDER);
+            }
+        }
+        if !step.execution.command.is_empty() {
+            let masked_raw = masker.mask(&step.execution.command);
+            if !masked_raw.is_empty() {
+                sanitized = sanitized.replace(&masked_raw, SENSITIVE_COMMAND_PLACEHOLDER);
+            }
+            sanitized = sanitized.replace(&step.execution.command, SENSITIVE_COMMAND_PLACEHOLDER);
+        }
+    }
+    Some(sanitized)
+}
+
+fn step_output_from_result(step: &ResolvedStep, result: &StepResult) -> Option<StepOutputJson> {
+    if step.behavior.sensitive {
+        return None;
+    }
+    if result.stdout.is_some() || result.stderr.is_some() {
+        return Some(StepOutputJson {
+            stdout: result.stdout.clone().unwrap_or_default(),
+            stderr: result.stderr.clone().unwrap_or_default(),
+        });
+    }
+    result.output.as_ref().map(|text| {
+        if result.success {
+            StepOutputJson {
+                stdout: text.clone(),
+                stderr: String::new(),
+            }
+        } else {
+            StepOutputJson {
+                stdout: String::new(),
+                stderr: text.clone(),
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_completed_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    result: &StepResult,
+    step_overrides: &HashMap<String, StepOverride>,
+    dry_run: bool,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = result.resolved_command.clone().unwrap_or_else(|| {
+        resolve_safe_command(
+            step,
+            project_root,
+            context,
+            base_env,
+            process_env,
+            secret_patterns,
+        )
+    });
+    if dry_run {
+        return StepRunReport {
+            name: step.name.clone(),
+            title: step.title.clone(),
+            status: StepJsonStatus::Pending,
+            decision: StepRunDecision::DryRun,
+            ran: false,
+            decision_reason: Some("Dry run".to_string()),
+            planned_action: PlannedAction::Run,
+            skip_reason: None,
+            block_reason: None,
+            started_at: None,
+            duration_ms: 0,
+            exit_code: None,
+            attempts: 0,
+            command,
+            timeout: effective_timeout_secs(step, step_overrides),
+            depends_on: step.depends_on.clone(),
+            output: None,
+        };
+    }
+
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status: StepJsonStatus::Completed,
+        decision: StepRunDecision::Passed,
+        ran: true,
+        decision_reason: result.recovery_detail.clone(),
+        planned_action: PlannedAction::Run,
+        skip_reason: None,
+        block_reason: None,
+        started_at: result.started_at.map(format_utc_millis),
+        duration_ms: result.duration.as_millis() as u64,
+        exit_code: result.exit_code,
+        attempts: result.attempts.max(1),
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: step_output_from_result(step, result),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_skipped_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    result: &StepResult,
+    category: SkipCategory,
+    step_overrides: &HashMap<String, StepOverride>,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = resolve_safe_command(
+        step,
+        project_root,
+        context,
+        base_env,
+        process_env,
+        secret_patterns,
+    );
+    let detail = result
+        .check_result
+        .as_ref()
+        .map(|c| c.description.clone())
+        .or_else(|| result.recovery_detail.clone());
+
+    let (decision, planned_action, skip_reason) = match category {
+        SkipCategory::Satisfied => (
+            StepRunDecision::ReusedRecordedResult,
+            PlannedAction::SkipCompleted,
+            Some("completed".to_string()),
+        ),
+        SkipCategory::DependencySkipped => (
+            StepRunDecision::Skipped,
+            PlannedAction::SkipDependency,
+            Some("dependency_skipped".to_string()),
+        ),
+        SkipCategory::UserDeclined => (
+            StepRunDecision::Skipped,
+            PlannedAction::Run,
+            Some("user_declined".to_string()),
+        ),
+        SkipCategory::RecoverySkipped => (
+            StepRunDecision::Skipped,
+            PlannedAction::Run,
+            Some("recovery_skipped".to_string()),
+        ),
+        SkipCategory::RequirementNotMet | SkipCategory::Other => (
+            StepRunDecision::Skipped,
+            PlannedAction::Run,
+            Some("skipped".to_string()),
+        ),
+    };
+
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status: StepJsonStatus::Skipped,
+        decision,
+        ran: false,
+        decision_reason: detail,
+        planned_action,
+        skip_reason,
+        block_reason: None,
+        started_at: None,
+        duration_ms: 0,
+        exit_code: None,
+        attempts: 0,
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_failed_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    result: &StepResult,
+    step_overrides: &HashMap<String, StepOverride>,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = result.resolved_command.clone().unwrap_or_else(|| {
+        resolve_safe_command(
+            step,
+            project_root,
+            context,
+            base_env,
+            process_env,
+            secret_patterns,
+        )
+    });
+    let status = if result.termination_reason.is_some() {
+        StepJsonStatus::TimedOut
+    } else {
+        StepJsonStatus::Failed
+    };
+    let decision_reason = mask_step_error(
+        step,
+        project_root,
+        result.error.as_deref(),
+        context,
+        base_env,
+        process_env,
+        secret_patterns,
+    );
+
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status,
+        decision: StepRunDecision::Failed,
+        ran: true,
+        decision_reason,
+        planned_action: PlannedAction::Run,
+        skip_reason: None,
+        block_reason: None,
+        started_at: result.started_at.map(format_utc_millis),
+        duration_ms: result.duration.as_millis() as u64,
+        exit_code: result.exit_code,
+        attempts: result.attempts.max(1),
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: step_output_from_result(step, result),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_cancelled_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    result: &StepResult,
+    step_overrides: &HashMap<String, StepOverride>,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = result.resolved_command.clone().unwrap_or_else(|| {
+        resolve_safe_command(
+            step,
+            project_root,
+            context,
+            base_env,
+            process_env,
+            secret_patterns,
+        )
+    });
+
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status: StepJsonStatus::Cancelled,
+        decision: StepRunDecision::Cancelled,
+        ran: true,
+        decision_reason: result
+            .recovery_detail
+            .clone()
+            .or_else(|| Some("Cancelled".to_string())),
+        planned_action: PlannedAction::Run,
+        skip_reason: None,
+        block_reason: None,
+        started_at: result.started_at.map(format_utc_millis),
+        duration_ms: result.duration.as_millis() as u64,
+        exit_code: result.exit_code,
+        attempts: result.attempts.max(1),
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: step_output_from_result(step, result),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_blocked_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    step_overrides: &HashMap<String, StepOverride>,
+    reason_kind: BlockReasonKind,
+    message: String,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = resolve_safe_command(
+        step,
+        project_root,
+        context,
+        base_env,
+        process_env,
+        secret_patterns,
+    );
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status: StepJsonStatus::Blocked,
+        decision: StepRunDecision::Blocked,
+        ran: false,
+        decision_reason: Some(message),
+        planned_action: PlannedAction::Block,
+        skip_reason: None,
+        block_reason: Some(reason_kind),
+        started_at: None,
+        duration_ms: 0,
+        exit_code: None,
+        attempts: 0,
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_filtered_report(
+    step: &ResolvedStep,
+    project_root: &Path,
+    step_overrides: &HashMap<String, StepOverride>,
+    planned_action: PlannedAction,
+    skip_reason: &str,
+    decision_reason: String,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> StepRunReport {
+    let command = resolve_safe_command(
+        step,
+        project_root,
+        context,
+        base_env,
+        process_env,
+        secret_patterns,
+    );
+    StepRunReport {
+        name: step.name.clone(),
+        title: step.title.clone(),
+        status: StepJsonStatus::Skipped,
+        decision: StepRunDecision::Skipped,
+        ran: false,
+        decision_reason: Some(decision_reason),
+        planned_action,
+        skip_reason: Some(skip_reason.to_string()),
+        block_reason: None,
+        started_at: None,
+        duration_ms: 0,
+        exit_code: None,
+        attempts: 0,
+        command,
+        timeout: effective_timeout_secs(step, step_overrides),
+        depends_on: step.depends_on.clone(),
+        output: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_remaining_pending(
+    remaining: &[String],
+    steps: &HashMap<String, ResolvedStep>,
+    project_root: &Path,
+    step_overrides: &HashMap<String, StepOverride>,
+    context: &InterpolationContext,
+    step_base_envs: &HashMap<String, HashMap<String, String>>,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+    reports_by_name: &mut HashMap<String, StepRunReport>,
+) {
+    for name in remaining {
+        if reports_by_name.contains_key(name) {
+            continue;
+        }
+        if let Some(step) = steps.get(name) {
+            let step_base_env = step_base_envs.get(name).unwrap_or(base_env);
+            let command = resolve_safe_command(
+                step,
+                project_root,
+                context,
+                step_base_env,
+                process_env,
+                secret_patterns,
+            );
+            reports_by_name.insert(
+                name.clone(),
+                StepRunReport {
+                    name: step.name.clone(),
+                    title: step.title.clone(),
+                    status: StepJsonStatus::Pending,
+                    decision: StepRunDecision::Skipped,
+                    ran: false,
+                    decision_reason: Some("Not reached because run stopped early".to_string()),
+                    planned_action: PlannedAction::Run,
+                    skip_reason: Some("not_reached".to_string()),
+                    block_reason: None,
+                    started_at: None,
+                    duration_ms: 0,
+                    exit_code: None,
+                    attempts: 0,
+                    command,
+                    timeout: effective_timeout_secs(step, step_overrides),
+                    depends_on: step.depends_on.clone(),
+                    output: None,
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steps::{
+        ResolvedBehavior, ResolvedEnvironmentVars, ResolvedExecution, ResolvedHooks,
+        ResolvedOutput, ResolvedScoping,
+    };
+
+    fn make_resolved_step(name: &str, command: &str, sensitive: bool) -> ResolvedStep {
+        ResolvedStep {
+            name: name.to_string(),
+            title: name.to_string(),
+            description: None,
+            depends_on: Vec::new(),
+            requires: Vec::new(),
+            inputs: HashMap::new(),
+            satisfied_when: Vec::new(),
+            execution: ResolvedExecution {
+                command: command.to_string(),
+                ..Default::default()
+            },
+            env_vars: ResolvedEnvironmentVars::default(),
+            behavior: ResolvedBehavior {
+                sensitive,
+                ..Default::default()
+            },
+            hooks: ResolvedHooks::default(),
+            output: ResolvedOutput::default(),
+            scoping: ResolvedScoping::default(),
+        }
+    }
+
+    #[test]
+    fn mask_step_error_redacts_sensitive_commands_and_env_file_secrets() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join(".env.unit"),
+            "FILE_API_SECRET=unit-env-secret\n",
+        )
+        .unwrap();
+
+        let mut step = make_resolved_step(
+            "secret_op",
+            "sensitive-tool --env ${TARGET_ENV} --key ${FILE_API_SECRET}",
+            true,
+        );
+        step.env_vars.env_file = Some(std::path::PathBuf::from(".env.unit"));
+
+        let mut base_env = HashMap::new();
+        base_env.insert("TARGET_ENV".to_string(), "staging".to_string());
+        let ctx = InterpolationContext::new();
+
+        let err_with_resolved =
+            "Command failed: sensitive-tool --env staging --key unit-env-secret (raw: sensitive-tool --env ${TARGET_ENV} --key ${FILE_API_SECRET})";
+        let masked = mask_step_error(
+            &step,
+            temp.path(),
+            Some(err_with_resolved),
+            &ctx,
+            &base_env,
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
+
+        assert!(masked.contains(SENSITIVE_COMMAND_PLACEHOLDER));
+        assert!(!masked.contains("sensitive-tool"));
+        assert!(!masked.contains("unit-env-secret"));
+        assert!(!masked.contains("${TARGET_ENV}"));
+    }
+
+    #[test]
+    fn mask_step_error_handles_none_and_masks_non_sensitive_secrets() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut step = make_resolved_step("deploy", "deploy-tool --token ${API_TOKEN}", false);
+        step.env_vars
+            .env
+            .insert("API_TOKEN".to_string(), "unit-plain-secret".to_string());
+
+        let ctx = InterpolationContext::new();
+        assert!(mask_step_error(
+            &step,
+            temp.path(),
+            None,
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+        )
+        .is_none());
+
+        let masked = mask_step_error(
+            &step,
+            temp.path(),
+            Some("Command failed: deploy-tool --token unit-plain-secret"),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
+
+        assert!(masked.contains("deploy-tool --token ***"));
+        assert!(!masked.contains("unit-plain-secret"));
+        assert!(!masked.contains(SENSITIVE_COMMAND_PLACEHOLDER));
     }
 }

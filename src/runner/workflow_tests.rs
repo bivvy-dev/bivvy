@@ -47,6 +47,8 @@ fn workflow_result_aborted_defaults_false() {
         aborted: false,
         cancelled: false,
         cancel_lock_ids: vec![],
+        step_reports: vec![],
+        has_blocked_steps: false,
     };
     assert!(!result.aborted);
 }
@@ -2828,7 +2830,6 @@ fn run_with_ui_interactive_warns_on_missing() {
         },
     );
 
-    // Interactive → should warn but proceed
     let mut ui = MockUI::new();
     ui.set_interactive(true);
 
@@ -2859,7 +2860,13 @@ fn run_with_ui_interactive_warns_on_missing() {
         )
         .unwrap();
 
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.has_blocked_steps());
+    assert!(!result.has_failed_steps());
+    assert_eq!(
+        result.step_reports[0].block_reason,
+        Some(crate::runner::json_report::BlockReasonKind::RequirementNotMet)
+    );
     assert!(ui.has_warning("Missing requirement"));
     assert!(ui.has_warning("brew install missing-tool"));
 }
@@ -5949,8 +5956,9 @@ workflows:
 
     assert!(display.has_message("Blocked (dependency 'failing' failed)"));
     assert!(display.has_message("Blocked (precondition failed:"));
-    assert!(display.has_message("Blocked (dependency 'guarded' failed)"));
+    assert!(display.has_message("Blocked (dependency 'guarded' not satisfied)"));
     assert!(display.has_error("[failing] Failed"));
+    assert!(result.has_blocked_steps());
 }
 
 #[cfg(unix)]
@@ -6364,7 +6372,7 @@ workflows:
     let mut cache = SatisfactionCache::empty(temp.path().join("sat.json"));
     let mut events = EventBus::new();
 
-    let err = runner
+    let result = runner
         .run_with_ui(
             &RunContext {
                 options: &options,
@@ -6386,9 +6394,19 @@ workflows:
             false,
             &HashMap::new(),
         )
-        .unwrap_err();
+        .unwrap();
 
-    assert!(matches!(err, BivvyError::RunLocked { .. }));
+    assert!(!result.success);
+    assert!(result.has_blocked_steps());
+    let locked_report = result
+        .step_reports
+        .iter()
+        .find(|r| r.name == "locked_step")
+        .unwrap();
+    assert_eq!(
+        locked_report.block_reason,
+        Some(crate::runner::json_report::BlockReasonKind::RunLocked)
+    );
     let attempts = fs::read_to_string(&retry_log)
         .map(|s| s.lines().count())
         .unwrap_or(0);

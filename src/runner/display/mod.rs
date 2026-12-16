@@ -30,6 +30,7 @@
 //! - Both share an `Arc<TerminalSurface>`; only the surface touches the
 //!   underlying `MultiProgress`.
 
+pub mod silent;
 pub mod step;
 pub mod workflow;
 
@@ -37,6 +38,7 @@ use std::time::Duration;
 
 use crate::ui::StatusKind;
 
+pub use silent::{SilentRunUI, SilentStepDisplay, SilentWorkflowDisplay};
 pub use step::{NonInteractiveStepDisplay, StepDisplay, TerminalStepDisplay};
 pub use workflow::{
     MockState, MockStepDisplay, MockWorkflowDisplay, NonInteractiveWorkflowDisplay,

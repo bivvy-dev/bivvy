@@ -227,8 +227,23 @@ pub(super) fn execute_step_with_recovery(
                 return Err(e);
             }
             Err(e) => {
-                warn!("Step '{}' errored: {}", step_name, e);
-                StepResult::failure(step_name, step_start.elapsed(), e.to_string(), None)
+                let merged_env = crate::steps::executor::build_step_env_lenient(
+                    step,
+                    project_root,
+                    base_env,
+                    process_env,
+                );
+                let masker = crate::runner::json_report::build_json_secret_masker(
+                    &merged_env,
+                    &flags.secret_patterns,
+                );
+                let safe_error = crate::steps::executor::sanitize_step_error(
+                    &e,
+                    step.behavior.sensitive,
+                    &masker,
+                );
+                warn!("Step '{}' errored: {}", step_name, safe_error);
+                StepResult::failure(step_name, step_start.elapsed(), safe_error, None)
             }
         };
 
@@ -397,8 +412,13 @@ pub(super) fn execute_step_with_recovery(
         }
     }
 
+    let mut final_result = final_result.expect("step execution loop must produce a result");
+    if !dry_run {
+        final_result.attempts = retry_count + 1;
+    }
+
     Ok(StepExecutionResult {
-        result: final_result.expect("step execution loop must produce a result"),
+        result: final_result,
         skipped_by_user,
         aborted,
         cancelled,

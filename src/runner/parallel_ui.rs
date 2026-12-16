@@ -28,6 +28,11 @@ use super::execution::{
     FailureContext, RecoveryEnv, RecoveryOutcome, RecoveryStep, StepExecutionResult, StepRunUi,
     MAX_STEP_ATTEMPTS,
 };
+use super::json_report::{build_json_secret_masker, BlockReasonKind, StepRunReport};
+use super::orchestrate::{
+    build_blocked_report, build_cancelled_report, build_completed_report, build_failed_report,
+    build_skipped_report, record_remaining_pending,
+};
 use super::parallel::step_requires_exclusive_guard;
 use super::patterns::StepContext;
 use super::plan::ExecutionPlan;
@@ -44,6 +49,8 @@ pub(super) struct ParallelUiRun<'a> {
     pub workflow_name: &'a str,
     pub resolved_workflow: &'a ResolvedWorkflow,
     pub plan: ExecutionPlan,
+    pub ordered_names: Vec<String>,
+    pub reports_by_name: HashMap<String, StepRunReport>,
     pub step_base_envs: &'a HashMap<String, HashMap<String, String>>,
     pub workflow_non_interactive: bool,
     pub effective_overrides: &'a HashMap<String, StepOverride>,
@@ -131,8 +138,11 @@ struct SharedEnv<'a> {
 
 struct ParallelRunState {
     slot_results: Vec<Option<StepResult>>,
+    reports_by_name: HashMap<String, StepRunReport>,
     all_success: bool,
+    has_blocked_steps: bool,
     failed_steps: HashSet<String>,
+    blocked_steps: HashSet<String>,
     user_skipped_steps: HashSet<String>,
     satisfied_steps: HashSet<String>,
     named_check_results: HashMap<String, CheckResult>,
@@ -144,11 +154,14 @@ struct ParallelRunState {
 }
 
 impl ParallelRunState {
-    fn new(total: usize) -> Self {
+    fn new(total: usize, reports_by_name: HashMap<String, StepRunReport>) -> Self {
         Self {
             slot_results: (0..total).map(|_| None).collect(),
+            reports_by_name,
             all_success: true,
+            has_blocked_steps: false,
             failed_steps: HashSet::new(),
+            blocked_steps: HashSet::new(),
             user_skipped_steps: HashSet::new(),
             satisfied_steps: HashSet::new(),
             named_check_results: HashMap::new(),
@@ -171,6 +184,7 @@ impl ParallelRunState {
     ) {
         let step_name = &env.steps_to_run[idx];
         let step = &env.steps_map[step_name];
+        let step_base_env = env.step_base_envs.get(step_name).unwrap_or(env.base_env);
         match action {
             StepAction::Completed(result) => {
                 self.satisfied_steps.insert(step_name.to_string());
@@ -197,17 +211,98 @@ impl ParallelRunState {
                     }
                 }
 
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_completed_report(
+                        step,
+                        env.project_root,
+                        &result,
+                        env.effective_overrides,
+                        env.dry_run,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
                 self.slot_results[idx] = Some(result);
             }
             StepAction::Skipped(result, category) => {
                 match category {
                     SkipCategory::Satisfied => {
                         self.satisfied_steps.insert(step_name.to_string());
+                        self.reports_by_name.insert(
+                            step_name.clone(),
+                            build_skipped_report(
+                                step,
+                                env.project_root,
+                                &result,
+                                category,
+                                env.effective_overrides,
+                                context,
+                                step_base_env,
+                                env.process_env,
+                                env.secret_patterns,
+                            ),
+                        );
+                    }
+                    SkipCategory::RequirementNotMet => {
+                        self.all_success = false;
+                        self.has_blocked_steps = true;
+                        self.blocked_steps.insert(step_name.to_string());
+                        let message = result
+                            .check_result
+                            .as_ref()
+                            .map(|c| c.description.clone())
+                            .unwrap_or_else(|| "Blocked (requirement not met)".to_string());
+                        self.reports_by_name.insert(
+                            step_name.clone(),
+                            build_blocked_report(
+                                step,
+                                env.project_root,
+                                env.effective_overrides,
+                                BlockReasonKind::RequirementNotMet,
+                                message,
+                                context,
+                                step_base_env,
+                                env.process_env,
+                                env.secret_patterns,
+                            ),
+                        );
                     }
                     SkipCategory::UserDeclined | SkipCategory::DependencySkipped => {
                         self.user_skipped_steps.insert(step_name.to_string());
+                        self.reports_by_name.insert(
+                            step_name.clone(),
+                            build_skipped_report(
+                                step,
+                                env.project_root,
+                                &result,
+                                category,
+                                env.effective_overrides,
+                                context,
+                                step_base_env,
+                                env.process_env,
+                                env.secret_patterns,
+                            ),
+                        );
                     }
-                    SkipCategory::RecoverySkipped | SkipCategory::Other => {}
+                    SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                        self.reports_by_name.insert(
+                            step_name.clone(),
+                            build_skipped_report(
+                                step,
+                                env.project_root,
+                                &result,
+                                category,
+                                env.effective_overrides,
+                                context,
+                                step_base_env,
+                                env.process_env,
+                                env.secret_patterns,
+                            ),
+                        );
+                    }
                 }
                 self.slot_results[idx] = Some(result);
             }
@@ -216,13 +311,77 @@ impl ParallelRunState {
                 if !step.behavior.allow_failure {
                     self.failed_steps.insert(step_name.to_string());
                 }
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_failed_report(
+                        step,
+                        env.project_root,
+                        &result,
+                        env.effective_overrides,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
                 self.slot_results[idx] = Some(result);
             }
-            StepAction::Blocked => {
+            StepAction::Blocked {
+                reason_kind,
+                message,
+            } => {
                 self.all_success = false;
-                self.failed_steps.insert(step_name.to_string());
+                self.has_blocked_steps = true;
+                self.blocked_steps.insert(step_name.to_string());
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_blocked_report(
+                        step,
+                        env.project_root,
+                        env.effective_overrides,
+                        reason_kind,
+                        message,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
+            }
+            StepAction::RunLocked { message } => {
+                self.all_success = false;
+                self.has_blocked_steps = true;
+                self.blocked_steps.insert(step_name.to_string());
+                self.stop_launching = true;
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_blocked_report(
+                        step,
+                        env.project_root,
+                        env.effective_overrides,
+                        BlockReasonKind::RunLocked,
+                        message,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
             }
             StepAction::Aborted(result) => {
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_failed_report(
+                        step,
+                        env.project_root,
+                        &result,
+                        env.effective_overrides,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
                 self.slot_results[idx] = Some(result);
                 self.workflow_aborted = true;
                 self.all_success = false;
@@ -232,6 +391,19 @@ impl ParallelRunState {
                 if let Some(lock_id) = result.cancel_lock_id.clone() {
                     self.cancel_lock_ids.push(lock_id);
                 }
+                self.reports_by_name.insert(
+                    step_name.clone(),
+                    build_cancelled_report(
+                        step,
+                        env.project_root,
+                        &result,
+                        env.effective_overrides,
+                        context,
+                        step_base_env,
+                        env.process_env,
+                        env.secret_patterns,
+                    ),
+                );
                 self.slot_results[idx] = Some(result);
                 self.workflow_cancelled = true;
                 self.all_success = false;
@@ -521,7 +693,12 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
         }
     }
 
-    fn handle_worker_done(&mut self, done: UiWorkerOutcome, comp: &mut CompletionCtx<'_, 'env>) {
+    fn handle_worker_done(
+        &mut self,
+        done: UiWorkerOutcome,
+        ui: &mut dyn UserInterface,
+        comp: &mut CompletionCtx<'_, 'env>,
+    ) {
         let Some(mut active) = self.active_steps.remove(&done.idx) else {
             return;
         };
@@ -543,22 +720,52 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
         let step_header = step_mgr.step_header_text();
         let step_indent = step_mgr.step_indent();
 
-        let result = match done.outcome {
+        let mut result = match done.outcome {
             Ok(result) => result,
             Err(e @ BivvyError::RunLocked { .. }) => {
                 active.step_display.finish_and_clear();
-                if comp.run_state.fatal_error.is_none() {
-                    comp.run_state.fatal_error = Some(e);
-                }
-                comp.run_state.stop_launching = true;
+                let action = step_mgr.handle_run_locked(e.to_string(), ui, comp.event_bus);
+                comp.run_state.apply_action(
+                    done.idx,
+                    action,
+                    comp.env,
+                    comp.context,
+                    comp.snapshot_store,
+                    comp.satisfaction_cache,
+                );
                 comp.scheduler.mark_done(done.idx);
+                comp.workflow_display.update_progress(
+                    comp.scheduler.done_count(),
+                    total,
+                    comp.env.start.elapsed(),
+                );
                 return;
             }
             Err(e) => {
-                warn!("Step '{}' errored: {}", step_name, e);
-                StepResult::failure(step_name, done.elapsed, e.to_string(), None)
+                let step_base_env = comp
+                    .env
+                    .step_base_envs
+                    .get(step_name)
+                    .unwrap_or(comp.env.base_env);
+                let merged_env = crate::steps::executor::build_step_env_lenient(
+                    step,
+                    comp.env.project_root,
+                    step_base_env,
+                    comp.env.process_env,
+                );
+                let masker = build_json_secret_masker(&merged_env, comp.env.secret_patterns);
+                let safe_error = crate::steps::executor::sanitize_step_error(
+                    &e,
+                    step.behavior.sensitive,
+                    &masker,
+                );
+                warn!("Step '{}' errored: {}", step_name, safe_error);
+                StepResult::failure(step_name, done.elapsed, safe_error, None)
             }
         };
+        if !comp.env.dry_run {
+            result.attempts = active.retry_count + 1;
+        }
 
         emit_step_output_events(step_name, result.output.as_deref(), comp.event_bus);
 
@@ -763,6 +970,8 @@ impl<'a> WorkflowRunner<'a> {
             workflow_name,
             resolved_workflow,
             plan,
+            ordered_names,
+            reports_by_name,
             step_base_envs,
             workflow_non_interactive,
             effective_overrides,
@@ -792,7 +1001,7 @@ impl<'a> WorkflowRunner<'a> {
         let total = plan.steps_to_run.len();
         let mut context = interpolation.clone();
         let mut scheduler = ParallelScheduler::new(&plan.steps_to_run, &self.steps);
-        let mut run_state = ParallelRunState::new(total);
+        let mut run_state = ParallelRunState::new(total, reports_by_name);
 
         let env = SharedEnv {
             workflow_name,
@@ -893,6 +1102,7 @@ impl<'a> WorkflowRunner<'a> {
                         steps: env.steps_map,
                         results: &existing_results,
                         failed_steps: &run_state.failed_steps,
+                        blocked_steps: &run_state.blocked_steps,
                         user_skipped_steps: &run_state.user_skipped_steps,
                         satisfied_steps: &run_state.satisfied_steps,
                     };
@@ -1029,7 +1239,7 @@ impl<'a> WorkflowRunner<'a> {
                         event_bus,
                     };
                     for done in completed_batch {
-                        runtime.handle_worker_done(done, &mut comp);
+                        runtime.handle_worker_done(done, ui, &mut comp);
                     }
                 }
 
@@ -1058,6 +1268,19 @@ impl<'a> WorkflowRunner<'a> {
             return Err(err);
         }
 
+        record_remaining_pending(
+            &plan.steps_to_run,
+            &self.steps,
+            project_root,
+            effective_overrides,
+            &context,
+            step_base_envs,
+            base_env,
+            process_env,
+            &self.config.settings.env_vars.secret_env,
+            &mut run_state.reports_by_name,
+        );
+
         let results: Vec<StepResult> = run_state.slot_results.into_iter().flatten().collect();
         let mut all_skipped: Vec<String> = plan.flag_skipped.into_iter().collect();
         all_skipped.extend(plan.env_skipped);
@@ -1076,6 +1299,11 @@ impl<'a> WorkflowRunner<'a> {
             duration_ms: duration.as_millis() as u64,
         });
 
+        let step_reports = ordered_names
+            .iter()
+            .filter_map(|name| run_state.reports_by_name.remove(name))
+            .collect();
+
         Ok(WorkflowResult {
             workflow: workflow_name.to_string(),
             steps: results,
@@ -1085,6 +1313,8 @@ impl<'a> WorkflowRunner<'a> {
             aborted: run_state.workflow_aborted,
             cancelled: run_state.workflow_cancelled,
             cancel_lock_ids: run_state.cancel_lock_ids,
+            step_reports,
+            has_blocked_steps: run_state.has_blocked_steps,
         })
     }
 }

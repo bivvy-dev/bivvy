@@ -57,6 +57,8 @@ pub struct EngineContext<'a> {
     pub evaluated: HashMap<String, EvaluationResult>,
     /// Steps that failed execution (set by the orchestrator after execution).
     pub failed_steps: &'a HashSet<String>,
+    /// Steps that were blocked before executing (set by the orchestrator).
+    pub blocked_steps: &'a HashSet<String>,
     /// Steps the user explicitly skipped.
     pub user_skipped_steps: &'a HashSet<String>,
     /// Steps confirmed as satisfied.
@@ -80,7 +82,6 @@ pub struct EngineContext<'a> {
 /// 5. Satisfied → AutoSkip
 /// 6. Not satisfied → sensitive? Prompt : confirm? Prompt : AutoRun
 pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> EvaluationResult {
-    // 1. Check decision cache
     if let Some(cached) = ctx.evaluated.get(step_name) {
         return cached.clone();
     }
@@ -100,7 +101,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         }
     };
 
-    // 2. Hard blocks — dependency failed
     if let Some(failed_dep) = step
         .depends_on
         .iter()
@@ -119,7 +119,24 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // Hard block — dependency skipped and not satisfied
+    if let Some(blocked_dep) = step
+        .depends_on
+        .iter()
+        .find(|dep| ctx.blocked_steps.contains(*dep))
+    {
+        let result = EvaluationResult {
+            decision: StepDecision::Block {
+                reason: BlockReason::DependencyUnsatisfied {
+                    dependency: blocked_dep.clone(),
+                },
+            },
+            reason: format!("dependency '{}' not satisfied", blocked_dep),
+            satisfaction: None,
+        };
+        ctx.evaluated.insert(step_name.to_string(), result.clone());
+        return result;
+    }
+
     if let Some(skipped_dep) = step
         .depends_on
         .iter()
@@ -138,7 +155,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // Hard block — precondition fails
     if let Some(precondition) = step.execution.effective_precondition() {
         let mut evaluator =
             CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
@@ -162,7 +178,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         }
     }
 
-    // 3. Soft blocks — unresolved requirement gaps (install already attempted)
     if ctx.unresolved_gaps.contains(step_name) {
         let result = EvaluationResult {
             decision: StepDecision::Skip {
@@ -175,7 +190,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // 4. Force override
     if ctx.force_all || ctx.force.contains(step_name) || step.behavior.force {
         let result = EvaluationResult {
             decision: StepDecision::Run,
@@ -186,7 +200,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // 4. Compute satisfaction
     let rerun_window = resolve_effective_rerun_window(step, step_name, ctx.step_overrides);
     let last_success = ctx.state.and_then(|s| {
         let step_state = s.get_step(step_name)?;
@@ -213,9 +226,7 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         last_success,
     );
 
-    // 5. Satisfied → AutoSkip (or Prompt if rerun with prompt_on_rerun)
     if computed.satisfied {
-        // Store in satisfaction cache
         let record = SatisfactionRecord {
             satisfied: true,
             source: computed.source.clone(),
@@ -226,8 +237,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         };
         ctx.satisfaction_cache.store(step_name, record);
 
-        // Check prompt_on_rerun: if satisfied via execution history and
-        // prompt_on_rerun is true, prompt the user instead of auto-skipping.
         let is_rerun =
             computed.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory;
         let prompt_rerun =
@@ -256,8 +265,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // 6. Not satisfied — determine how to proceed
-    // Sensitive steps always prompt
     if step.behavior.sensitive {
         let result = EvaluationResult {
             decision: StepDecision::Prompt {
@@ -270,7 +277,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // Confirm steps always prompt
     if step.behavior.confirm {
         let result = EvaluationResult {
             decision: StepDecision::Prompt {
@@ -283,7 +289,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // auto_run: false → prompt before running
     let effective_auto_run =
         super::decision::effective_auto_run(step, step_name, ctx.step_overrides);
     if !effective_auto_run {
@@ -298,7 +303,6 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    // Default: auto-run
     let result = EvaluationResult {
         decision: StepDecision::AutoRun,
         reason: computed.description.clone(),
@@ -314,7 +318,6 @@ fn resolve_effective_rerun_window(
     step_name: &str,
     step_overrides: &HashMap<String, StepOverride>,
 ) -> RerunWindow {
-    // Check for workflow-level override
     if let Some(override_cfg) = step_overrides.get(step_name) {
         if let Some(ref window_str) = override_cfg.rerun_window {
             if let Ok(w) = window_str.parse() {
@@ -322,7 +325,6 @@ fn resolve_effective_rerun_window(
             }
         }
     }
-    // Use the step's resolved rerun window
     step.behavior.rerun_window.clone()
 }
 
@@ -364,6 +366,8 @@ mod tests {
         std::sync::LazyLock::new(HashMap::new);
     static EMPTY_GAPS: std::sync::LazyLock<HashSet<String>> =
         std::sync::LazyLock::new(HashSet::new);
+    static EMPTY_BLOCKED: std::sync::LazyLock<HashSet<String>> =
+        std::sync::LazyLock::new(HashSet::new);
 
     fn make_context<'a>(
         steps: &'a HashMap<String, ResolvedStep>,
@@ -387,6 +391,7 @@ mod tests {
             satisfaction_cache,
             evaluated: HashMap::new(),
             failed_steps,
+            blocked_steps: &EMPTY_BLOCKED,
             user_skipped_steps,
             satisfied_steps,
             workflow_name: None,
@@ -461,6 +466,44 @@ mod tests {
         } else {
             panic!("expected DependencyFailed with dependency name");
         }
+    }
+
+    #[test]
+    fn blocked_dependency_returns_dependency_unsatisfied() {
+        let mut steps = HashMap::new();
+        steps.insert("a".to_string(), make_step("a", vec![]));
+        steps.insert("b".to_string(), make_step("b", vec!["a".to_string()]));
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut snapshots = SnapshotStore::new(temp.path().to_path_buf());
+        let context = InterpolationContext::new();
+        let mut cache = SatisfactionCache::empty(temp.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let mut blocked = HashSet::new();
+        blocked.insert("a".to_string());
+        let skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        let mut ctx = make_context(
+            &steps,
+            &mut snapshots,
+            &context,
+            &mut cache,
+            &failed,
+            &skipped,
+            &satisfied,
+        );
+        ctx.blocked_steps = &blocked;
+
+        let result = evaluate_step("b", &mut ctx);
+        assert_eq!(
+            result.decision,
+            StepDecision::Block {
+                reason: BlockReason::DependencyUnsatisfied {
+                    dependency: "a".to_string(),
+                },
+            }
+        );
     }
 
     #[test]
@@ -650,6 +693,7 @@ mod tests {
             satisfaction_cache: &mut cache,
             evaluated: HashMap::new(),
             failed_steps: &failed,
+            blocked_steps: &EMPTY_BLOCKED,
             user_skipped_steps: &skipped,
             satisfied_steps: &satisfied,
             workflow_name: None,

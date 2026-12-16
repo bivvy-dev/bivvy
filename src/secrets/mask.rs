@@ -72,10 +72,13 @@ impl OutputMasker {
         }
     }
 
-    /// Mask any secret values in the given string.
+    /// Mask any secret values in the given string, replacing longer secrets first
+    /// so shorter overlapping substrings cannot leave a longer secret partially exposed.
     pub fn mask(&self, input: &str) -> String {
+        let mut secrets: Vec<(&String, &String)> = self.secrets.iter().collect();
+        secrets.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
         let mut result = input.to_string();
-        for (secret, mask) in &self.secrets {
+        for (secret, mask) in secrets {
             result = result.replace(secret, mask);
         }
         result
@@ -241,6 +244,19 @@ mod tests {
         let output = masker.mask("password: password123");
 
         assert_eq!(output, "password: ***");
+    }
+
+    #[test]
+    fn overlapping_secrets_mask_longest_first() {
+        let mut masker = OutputMasker::with_mask("***");
+        masker.add_secret("abc");
+        masker.add_secret("abcdef123");
+
+        assert_eq!(masker.mask("token=abcdef123"), "token=***");
+        assert_eq!(
+            masker.mask("short=abc long=abcdef123"),
+            "short=*** long=***"
+        );
     }
 
     #[test]

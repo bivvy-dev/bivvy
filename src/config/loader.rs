@@ -843,66 +843,81 @@ pub fn load_merged_config_with_trust(
             message: format!("Failed to parse merged config: {}", e),
         })?;
 
-    // Migrate deprecated fields (watches → change checks, etc.)
     config.migrate_deprecated_fields();
 
-    if config.extends.is_some() {
-        let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
-        let mut store_modified = false;
+    resolve_extends_with_trust(config, resolver, trust_policy, trust_store_path, ui)
+}
 
-        let resolved = resolver
-            .resolve_with_trust(&config, &mut |url: &str| {
-                if trust_store.is_trusted(url) {
-                    return Ok(());
+fn resolve_extends_with_trust(
+    config: BivvyConfig,
+    resolver: &ExtendsResolver,
+    trust_policy: TrustPolicy,
+    trust_store_path: &Path,
+    ui: &mut dyn Prompter,
+) -> Result<BivvyConfig> {
+    if config.extends.is_none() {
+        return Ok(config);
+    }
+
+    let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
+    let mut store_modified = false;
+    let mut trust_error: Option<BivvyError> = None;
+
+    let resolved = resolver
+        .resolve_with_trust(&config, &mut |url: &str| {
+            if trust_store.is_trusted(url) {
+                return Ok(());
+            }
+
+            match trust_policy {
+                TrustPolicy::TrustAll => {
+                    trust_store.trust(url);
+                    store_modified = true;
+                    Ok(())
                 }
+                TrustPolicy::Reject => {
+                    let err = BivvyError::UntrustedUrl {
+                        url: url.to_string(),
+                    };
+                    let msg = err.to_string();
+                    trust_error = Some(err);
+                    Err(anyhow::anyhow!(msg))
+                }
+                TrustPolicy::Prompt => {
+                    let prompt = Prompt {
+                        key: format!("trust_url_{}", url),
+                        question: format!("Trust remote config from {}? (y/N)", url),
+                        prompt_type: PromptType::Confirm,
+                        default: Some("false".to_string()),
+                    };
 
-                match trust_policy {
-                    TrustPolicy::TrustAll => {
-                        trust_store.trust(url);
-                        store_modified = true;
-                        Ok(())
-                    }
-                    TrustPolicy::Reject => Err(anyhow::anyhow!(
-                        "Untrusted remote config URL: {}. Use --trust to auto-approve or run interactively to confirm.",
-                        url
-                    )),
-                    TrustPolicy::Prompt => {
-                        let prompt = Prompt {
-                            key: format!("trust_url_{}", url),
-                            question: format!(
-                                "Trust remote config from {}? (y/N)",
-                                url
-                            ),
-                            prompt_type: PromptType::Confirm,
-                            default: Some("false".to_string()),
-                        };
-
-                        match ui.prompt(&prompt) {
-                            Ok(PromptResult::Bool(true)) => {
-                                trust_store.trust(url);
-                                store_modified = true;
-                                Ok(())
-                            }
-                            _ => Err(anyhow::anyhow!(
-                                "Untrusted remote config URL rejected by user: {}",
-                                url
-                            )),
+                    match ui.prompt(&prompt) {
+                        Ok(PromptResult::Bool(true)) => {
+                            trust_store.trust(url);
+                            store_modified = true;
+                            Ok(())
+                        }
+                        _ => {
+                            let msg =
+                                format!("Untrusted remote config URL rejected by user: {}", url);
+                            trust_error = Some(BivvyError::ConfigValidationError {
+                                message: msg.clone(),
+                            });
+                            Err(anyhow::anyhow!(msg))
                         }
                     }
                 }
-            })
+            }
+        })
+        .map_err(|e| trust_error.take().unwrap_or(BivvyError::Other(e)))?;
+
+    if store_modified {
+        trust_store
+            .save(trust_store_path)
             .map_err(BivvyError::Other)?;
-
-        if store_modified {
-            trust_store
-                .save(trust_store_path)
-                .map_err(BivvyError::Other)?;
-        }
-
-        Ok(resolved)
-    } else {
-        Ok(config)
     }
+
+    Ok(resolved)
 }
 
 /// Load config with optional path override.
@@ -1014,63 +1029,7 @@ pub fn load_for_run_with_trust(
 
     config.migrate_deprecated_fields();
 
-    if config.extends.is_some() {
-        let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
-        let mut store_modified = false;
-
-        let resolved = resolver
-            .resolve_with_trust(&config, &mut |url: &str| {
-                if trust_store.is_trusted(url) {
-                    return Ok(());
-                }
-
-                match trust_policy {
-                    TrustPolicy::TrustAll => {
-                        trust_store.trust(url);
-                        store_modified = true;
-                        Ok(())
-                    }
-                    TrustPolicy::Reject => Err(anyhow::anyhow!(
-                        "Untrusted remote config URL: {}. Use --trust to auto-approve or run interactively to confirm.",
-                        url
-                    )),
-                    TrustPolicy::Prompt => {
-                        let prompt = Prompt {
-                            key: format!("trust_url_{}", url),
-                            question: format!(
-                                "Trust remote config from {}? (y/N)",
-                                url
-                            ),
-                            prompt_type: PromptType::Confirm,
-                            default: Some("false".to_string()),
-                        };
-
-                        match ui.prompt(&prompt) {
-                            Ok(PromptResult::Bool(true)) => {
-                                trust_store.trust(url);
-                                store_modified = true;
-                                Ok(())
-                            }
-                            _ => Err(anyhow::anyhow!(
-                                "Untrusted remote config URL rejected by user: {}",
-                                url
-                            )),
-                        }
-                    }
-                }
-            })
-            .map_err(BivvyError::Other)?;
-
-        if store_modified {
-            trust_store
-                .save(trust_store_path)
-                .map_err(BivvyError::Other)?;
-        }
-
-        Ok(resolved)
-    } else {
-        Ok(config)
-    }
+    resolve_extends_with_trust(config, resolver, trust_policy, trust_store_path, ui)
 }
 
 #[cfg(test)]

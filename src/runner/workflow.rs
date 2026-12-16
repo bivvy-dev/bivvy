@@ -21,6 +21,7 @@ use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, Ste
 
 use super::decision;
 use super::dependency::{DependencyGraph, SkipBehavior};
+use super::json_report::{StepRunDecision, StepRunReport};
 use super::plan::build_execution_plan;
 
 /// Progress events emitted during workflow execution.
@@ -101,6 +102,32 @@ pub struct WorkflowResult {
     pub cancelled: bool,
     /// Lock IDs from cancelled steps awaiting acknowledgement after state flush.
     pub cancel_lock_ids: Vec<String>,
+    /// Complete per-step execution and decision reports in plan order.
+    pub step_reports: Vec<StepRunReport>,
+    /// Whether one or more steps were blocked before executing.
+    pub has_blocked_steps: bool,
+}
+
+impl WorkflowResult {
+    /// Return whether at least one step executed and failed.
+    pub fn has_failed_steps(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| !s.success && !s.skipped && !s.cancelled)
+            || self
+                .step_reports
+                .iter()
+                .any(|r| r.decision == StepRunDecision::Failed)
+    }
+
+    /// Return whether at least one step was blocked before executing.
+    pub fn has_blocked_steps(&self) -> bool {
+        self.has_blocked_steps
+            || self
+                .step_reports
+                .iter()
+                .any(|r| r.decision == StepRunDecision::Blocked)
+    }
 }
 
 /// Options for running a workflow.
@@ -427,6 +454,8 @@ impl<'a> WorkflowRunner<'a> {
             aborted: false,
             cancelled: workflow_cancelled,
             cancel_lock_ids,
+            step_reports: Vec::new(),
+            has_blocked_steps: false,
         })
     }
 
