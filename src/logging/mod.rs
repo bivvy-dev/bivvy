@@ -301,14 +301,17 @@ impl EventLogger {
             event,
         };
 
-        // Write JSON + newline. Errors are logged but don't propagate —
-        // logging failures should never break the main workflow.
         if let Err(e) = serde_json::to_writer(&mut self.writer, &entry) {
             tracing::debug!("Failed to write event to log: {}", e);
             return;
         }
         if let Err(e) = writeln!(self.writer) {
             tracing::debug!("Failed to write newline to log: {}", e);
+        }
+        if matches!(event, BivvyEvent::SessionStarted { .. }) {
+            if let Err(e) = self.writer.flush() {
+                tracing::debug!("Failed to flush session start event to log: {}", e);
+            }
         }
     }
 }
@@ -708,6 +711,7 @@ mod tests {
             name: "default".to_string(),
             success: false,
             aborted: true,
+            cancelled: false,
             steps_run: 3,
             steps_skipped: 2,
             duration_ms: 45678,

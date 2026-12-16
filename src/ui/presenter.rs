@@ -102,12 +102,19 @@ impl EventConsumer for EventPresenter {
             BivvyEvent::WorkflowCompleted {
                 name,
                 success,
+                cancelled,
                 steps_run,
                 steps_skipped,
                 duration_ms,
                 ..
             } => {
-                let status = if *success { "succeeded" } else { "failed" };
+                let status = if *success {
+                    "succeeded"
+                } else if *cancelled {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
                 self.messages.push(format!(
                     "Workflow '{}' {}: {} ran, {} skipped ({}ms)",
                     name, status, steps_run, steps_skipped, duration_ms
@@ -204,6 +211,7 @@ mod tests {
             name: "default".to_string(),
             success: true,
             aborted: false,
+            cancelled: false,
             steps_run: 4,
             steps_skipped: 1,
             duration_ms: 5000,

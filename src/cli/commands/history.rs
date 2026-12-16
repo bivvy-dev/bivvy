@@ -72,6 +72,8 @@ impl HistoryCommand {
     fn format_run_line(run: &LogRunRecord, theme: &BivvyTheme) -> String {
         let kind = if run.success {
             StatusKind::Success
+        } else if run.cancelled {
+            StatusKind::Cancelled
         } else {
             StatusKind::Failed
         };
@@ -93,11 +95,16 @@ impl HistoryCommand {
 
     /// Show detailed info for a run.
     fn show_run_detail(ui: &mut dyn OutputWriter, run: &LogRunRecord, theme: &BivvyTheme) {
+        let suffix = if run.cancelled {
+            " (cancelled)"
+        } else if run.aborted {
+            " (aborted)"
+        } else {
+            ""
+        };
         ui.message(&format!(
             "        {} steps run, {} skipped{}",
-            run.steps_run,
-            run.steps_skipped,
-            if run.aborted { " (aborted)" } else { "" },
+            run.steps_run, run.steps_skipped, suffix,
         ));
         if let Some(ref log_file) = run.log_file {
             ui.message(&format!(
@@ -120,6 +127,9 @@ struct LogRunRecord {
     success: bool,
     /// Whether the user aborted.
     aborted: bool,
+    /// Whether the run was cancelled before finishing.
+    #[serde(skip_serializing_if = "crate::config::schema::is_false")]
+    cancelled: bool,
     /// Number of steps that ran.
     steps_run: usize,
     /// Number of steps skipped.
@@ -141,7 +151,6 @@ fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<L
         return Vec::new();
     }
 
-    // Collect and sort JSONL files by name (descending = most recent first)
     let mut files: Vec<PathBuf> = std::fs::read_dir(log_dir)
         .ok()
         .into_iter()
@@ -171,7 +180,6 @@ fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<L
                             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                             .map(|dt| dt.with_timezone(&chrono::Utc))
                             .unwrap_or_else(|| {
-                                // Fall back to parsing filename timestamp
                                 parse_log_filename_timestamp(path).unwrap_or_else(chrono::Utc::now)
                             });
 
@@ -188,6 +196,10 @@ fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<L
                                 .unwrap_or(false),
                             aborted: value
                                 .get("aborted")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            cancelled: value
+                                .get("cancelled")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
                             steps_run: value.get("steps_run").and_then(|v| v.as_u64()).unwrap_or(0)
@@ -479,6 +491,7 @@ mod tests {
             workflow: "default".to_string(),
             success: true,
             aborted: false,
+            cancelled: false,
             steps_run: 3,
             steps_skipped: 1,
             duration_ms: 5000,
@@ -735,5 +748,57 @@ mod tests {
 
         let records = scan_log_dir(log_dir.path(), 100, &canonical);
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn history_parses_and_formats_cancelled_run() {
+        let project = TempDir::new().unwrap();
+        let canonical = project.path().canonicalize().unwrap();
+        let log_dir = TempDir::new().unwrap();
+        let lines = [
+            serde_json::json!({
+                "ts": "2026-12-16T00:00:00.000Z",
+                "session": "sess_canc",
+                "type": "session_started",
+                "command": "run",
+                "args": ["commit-check"],
+                "version": "1.11.1",
+                "working_directory": canonical.display().to_string(),
+            }),
+            serde_json::json!({
+                "ts": "2026-12-16T00:00:01.000Z",
+                "session": "sess_canc",
+                "type": "workflow_completed",
+                "name": "commit-check",
+                "success": false,
+                "aborted": false,
+                "cancelled": true,
+                "steps_run": 1,
+                "steps_skipped": 0,
+                "duration_ms": 1000,
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(
+            log_dir.path().join("2026-12-16T00-00-00_canc.jsonl"),
+            format!("{body}\n"),
+        )
+        .unwrap();
+
+        let records = scan_log_dir(log_dir.path(), 10, &canonical);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].cancelled);
+        assert!(!records[0].success);
+
+        let line = HistoryCommand::format_run_line(&records[0], &BivvyTheme::plain());
+        assert!(line.contains("⊗"));
+
+        let mut ui = crate::ui::MockUI::new();
+        HistoryCommand::show_run_detail(&mut ui, &records[0], &BivvyTheme::plain());
+        assert!(ui.messages().iter().any(|m| m.contains("(cancelled)")));
     }
 }

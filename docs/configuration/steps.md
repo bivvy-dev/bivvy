@@ -120,6 +120,20 @@ steps:
     retry: 2
 ```
 
+## Run Lock
+
+Set `run_lock: true` on a step to hold a worktree lock while the step runs. The lock records the process ID, workflow, step name, and starting git tree.
+
+```yaml
+steps:
+  test-suite:
+    command: "cargo test"
+    run_lock: true
+    rerun_window: "0"
+```
+
+While the step runs, other tools can check `bivvy status --active --json` to detect the active run and call `bivvy cancel` to stop the step and its child processes immediately. The lock is removed when the step finishes, fails, or is cancelled, and stale locks from crashed processes are ignored.
+
 ## Elevated Permissions
 
 Mark steps that require sudo so Bivvy can warn ahead of time and avoid

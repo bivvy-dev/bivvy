@@ -97,6 +97,10 @@ pub struct WorkflowResult {
     pub success: bool,
     /// Whether the workflow was aborted by the user during recovery.
     pub aborted: bool,
+    /// Whether the workflow was cancelled while a step was running.
+    pub cancelled: bool,
+    /// Lock IDs from cancelled steps awaiting acknowledgement after state flush.
+    pub cancel_lock_ids: Vec<String>,
 }
 
 /// Options for running a workflow.
@@ -124,6 +128,8 @@ pub struct RunOptions {
     pub diagnostic_funnel: bool,
     /// Discard all persisted satisfaction records and evaluate everything fresh.
     pub fresh: bool,
+    /// Active JSONL session log path, if structured logging is enabled.
+    pub log_path: Option<std::path::PathBuf>,
 }
 
 impl RunOptions {
@@ -188,7 +194,6 @@ impl<'a> WorkflowRunner<'a> {
         let start = Instant::now();
         let workflow_name = options.workflow.as_deref().unwrap_or("default");
 
-        // Expand workflow (including nested workflows) and build dependency graph
         let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
         let graph = self.build_graph_from_resolved(&resolved_workflow)?;
         let workflow_steps = resolved_workflow.step_names();
@@ -198,7 +203,6 @@ impl<'a> WorkflowRunner<'a> {
 
         let total = plan.steps_to_run.len();
 
-        // Report skipped steps
         for skip_name in &plan.flag_skipped {
             on_progress(RunProgress::StepSkipped { name: skip_name });
         }
@@ -208,7 +212,10 @@ impl<'a> WorkflowRunner<'a> {
 
         let mut results = Vec::new();
         let mut all_success = true;
+        let mut workflow_cancelled = false;
+        let mut cancel_lock_ids = Vec::new();
         let mut failed_steps: HashSet<String> = HashSet::new();
+        let step_overrides = resolved_workflow.step_overrides_map();
 
         for (index, step_name) in plan.steps_to_run.iter().enumerate() {
             let step =
@@ -218,7 +225,6 @@ impl<'a> WorkflowRunner<'a> {
                         message: format!("Step '{}' not found in resolved steps", step_name),
                     })?;
 
-            // Check if any dependency failed
             if decision::blocked_by_failure(step, &failed_steps) {
                 on_progress(RunProgress::StepSkipped { name: step_name });
                 all_success = false;
@@ -226,7 +232,6 @@ impl<'a> WorkflowRunner<'a> {
                 continue;
             }
 
-            // Check requirement gaps (non-UI: any blocking gap is an error)
             if let Some(ref mut checker) = gap_checker {
                 let provided = if options.provided_requirements.is_empty() {
                     None
@@ -251,7 +256,6 @@ impl<'a> WorkflowRunner<'a> {
                 }
             }
 
-            // Evaluate precondition using the new CheckEvaluator (never bypassed by --force)
             if let Some(precondition) = step.execution.effective_precondition() {
                 let mut evaluator =
                     CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
@@ -270,7 +274,6 @@ impl<'a> WorkflowRunner<'a> {
                 || workflow_forced.contains(step_name)
                 || step.behavior.force;
 
-            // Evaluate completed check using the new CheckEvaluator
             if !step_forced {
                 if let Some(check) = step.execution.effective_check() {
                     let mut evaluator =
@@ -300,6 +303,9 @@ impl<'a> WorkflowRunner<'a> {
                 force: step_forced,
                 dry_run: options.dry_run,
                 capture_output: true,
+                run_lock_workflow: Some(workflow_name.to_string()),
+                run_lock_log_path: options.log_path.clone(),
+                run_lock_override: step_overrides.get(step_name).and_then(|o| o.run_lock),
                 ..Default::default()
             };
 
@@ -316,6 +322,7 @@ impl<'a> WorkflowRunner<'a> {
                 None,
             ) {
                 Ok(result) => result,
+                Err(e @ BivvyError::RunLocked { .. }) => return Err(e),
                 Err(e) => {
                     warn!("Step '{}' errored: {}", step_name, e);
                     StepResult::failure(step_name, step_start.elapsed(), e.to_string(), None)
@@ -327,16 +334,12 @@ impl<'a> WorkflowRunner<'a> {
                 result: &result,
             });
 
-            // Record step state if state tracking is available
             if let Some(ref mut state_store) = state {
                 record_step_state(step, step_name, &result, state_store, project_root);
             }
 
             let status = result.status();
 
-            // Record change-check baselines after successful execution so that
-            // the next run can compare against the current state. Skip in dry-run
-            // mode since no commands actually ran.
             if status == StepStatus::Completed && !options.dry_run {
                 if let Some(check) = step.execution.effective_check() {
                     let mut evaluator =
@@ -345,6 +348,16 @@ impl<'a> WorkflowRunner<'a> {
                             .with_workflow(workflow_name);
                     evaluator.record_run_baselines(&check);
                 }
+            }
+
+            if status == StepStatus::Cancelled {
+                all_success = false;
+                workflow_cancelled = true;
+                if let Some(lock_id) = result.cancel_lock_id.clone() {
+                    cancel_lock_ids.push(lock_id);
+                }
+                results.push(result);
+                break;
             }
 
             results.push(result);
@@ -367,6 +380,8 @@ impl<'a> WorkflowRunner<'a> {
             duration: start.elapsed(),
             success: all_success,
             aborted: false,
+            cancelled: workflow_cancelled,
+            cancel_lock_ids,
         })
     }
 
@@ -464,6 +479,7 @@ pub(super) fn record_step_state(
         StepStatus::Completed => crate::state::StepStatus::Success,
         StepStatus::Failed => crate::state::StepStatus::Failed,
         StepStatus::Skipped => crate::state::StepStatus::Skipped,
+        StepStatus::Cancelled => crate::state::StepStatus::Cancelled,
         _ => crate::state::StepStatus::NeverRun,
     };
     state.record_step_result(step_name, state_status, result.duration);

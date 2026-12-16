@@ -32,9 +32,12 @@ bivvy history
 
     ✓  3 minutes ago      default      2 steps  2m 15s
     ✓  yesterday           default      3 steps  5m 30s
+    ⊗  yesterday           commit-check 1 step   12s
     ✗  2 days ago          ci           1 step   45s
     ✓  3 days ago          default      2 steps  3m 10s
 ```
+
+Each row starts with a status icon: `✓` for success, `⊗` for cancelled runs, and `✗` for failed or aborted runs.
 
 ## Filtering by Time
 
@@ -85,7 +88,12 @@ bivvy history --detail
     ✗  yesterday           ci           1 step   45s
         1 steps run, 0 skipped (aborted)
         Log: 2026-04-24T08-12-09_deadbeef.jsonl
+    ⊗  2 days ago          commit-check 1 step   12s
+        1 steps run, 0 skipped (cancelled)
+        Log: 2026-04-23T19-04-11_cafebabe.jsonl
 ```
+
+Cancelled runs show the `⊗` icon and a `(cancelled)` detail suffix; aborted runs show `(aborted)`.
 
 `--detail` does not currently print individual step names or error
 messages. To inspect a specific run's steps, open the JSONL log file shown
@@ -123,6 +131,9 @@ This outputs the filtered run records as a JSON array, suitable for piping to to
   }
 ]
 ```
+
+When a run was stopped by `bivvy cancel` or a cancel signal, the JSON object
+also includes `"cancelled": true` (omitted when `false`).
 
 `steps_run` and `steps_skipped` are integer counts (not arrays of names);
 the source log filename used by `--detail` is not included in JSON output.

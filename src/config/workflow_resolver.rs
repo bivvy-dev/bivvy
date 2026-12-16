@@ -285,6 +285,7 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         auto_run: overlay.auto_run.or(base.auto_run),
         prompt_on_rerun: overlay.prompt_on_rerun.or(base.prompt_on_rerun),
         rerun_window: overlay.rerun_window.or(base.rerun_window),
+        run_lock: overlay.run_lock.or(base.run_lock),
     }
 }
 
@@ -294,6 +295,7 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.auto_run.is_none()
         && ov.prompt_on_rerun.is_none()
         && ov.rerun_window.is_none()
+        && ov.run_lock.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -856,5 +858,58 @@ workflows:
         assert!(find_workflow_cycles(&config).is_empty());
         assert_eq!(collect_reachable_step_names(&config, "w0").len(), 1);
         assert!(build_workflow_tree(&config, "w0").is_some());
+    }
+
+    #[test]
+    fn step_override_run_lock_merges_and_is_not_empty() {
+        let lock_true = StepOverride {
+            run_lock: Some(true),
+            ..Default::default()
+        };
+        let lock_false = StepOverride {
+            run_lock: Some(false),
+            ..Default::default()
+        };
+        let empty = StepOverride::default();
+
+        assert!(!is_empty_override(&lock_true));
+        assert!(!is_empty_override(&lock_false));
+        assert!(is_empty_override(&empty));
+
+        let merged_override = merge_step_override(lock_true.clone(), lock_false.clone());
+        assert_eq!(merged_override.run_lock, Some(false));
+
+        let merged_preserved = merge_step_override(lock_true, empty);
+        assert_eq!(merged_preserved.run_lock, Some(true));
+    }
+
+    #[test]
+    fn resolve_workflow_propagates_run_lock_overrides_across_includes() {
+        let config = parse(
+            r#"
+steps:
+  step-a: { command: "true" }
+  step-b: { command: "true" }
+workflows:
+  inner:
+    steps: [step-a, step-b]
+    overrides:
+      step-a:
+        run_lock: true
+      step-b:
+        run_lock: true
+  outer:
+    steps:
+      - workflow: inner
+    overrides:
+      step-b:
+        run_lock: false
+"#,
+        );
+
+        let resolved = resolve_workflow(&config, "outer").unwrap();
+        let overrides = resolved.step_overrides_map();
+        assert_eq!(overrides["step-a"].run_lock, Some(true));
+        assert_eq!(overrides["step-b"].run_lock, Some(false));
     }
 }

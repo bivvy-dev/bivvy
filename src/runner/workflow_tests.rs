@@ -45,6 +45,8 @@ fn workflow_result_aborted_defaults_false() {
         duration: Duration::from_secs(0),
         success: true,
         aborted: false,
+        cancelled: false,
+        cancel_lock_ids: vec![],
     };
     assert!(!result.aborted);
 }

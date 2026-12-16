@@ -333,6 +333,9 @@ pub enum BivvyEvent {
         success: bool,
         /// Whether the user aborted.
         aborted: bool,
+        /// Whether the run was cancelled before finishing.
+        #[serde(default, skip_serializing_if = "crate::config::schema::is_false")]
+        cancelled: bool,
         /// Number of steps that ran.
         steps_run: usize,
         /// Number of steps skipped.
@@ -397,6 +400,8 @@ pub enum StepOutcomeKind {
     /// Step could not run because a dependency failed, was skipped without
     /// satisfying its purpose, or a precondition failed.
     Blocked,
+    /// Step was cancelled while running.
+    Cancelled,
 }
 
 impl StepOutcomeKind {
@@ -411,6 +416,7 @@ impl StepOutcomeKind {
             Self::Declined => "declined",
             Self::FilteredOut => "filtered_out",
             Self::Blocked => "blocked",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -419,7 +425,7 @@ impl std::str::FromStr for StepOutcomeKind {
     type Err = ();
 
     /// Parse the JSON tag form back into a [`StepOutcomeKind`]. Errors
-    /// for any string that is not one of the six known variant tags.
+    /// for any string that is not one of the known variant tags.
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "completed" => Ok(Self::Completed),
@@ -428,6 +434,7 @@ impl std::str::FromStr for StepOutcomeKind {
             "declined" => Ok(Self::Declined),
             "filtered_out" => Ok(Self::FilteredOut),
             "blocked" => Ok(Self::Blocked),
+            "cancelled" => Ok(Self::Cancelled),
             _ => Err(()),
         }
     }
@@ -1113,6 +1120,7 @@ mod tests {
             name: "default".to_string(),
             success: true,
             aborted: false,
+            cancelled: false,
             steps_run: 4,
             steps_skipped: 1,
             duration_ms: 12345,

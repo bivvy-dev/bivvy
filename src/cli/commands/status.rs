@@ -19,6 +19,7 @@ use crate::requirements::checker::GapChecker;
 use crate::requirements::probe::EnvironmentProbe;
 use crate::requirements::registry::RequirementRegistry;
 use crate::requirements::status::RequirementStatus;
+use crate::runner::{inspect_active_run, RunLockInfo};
 use crate::state::{ProjectId, StateStore, StepStatus};
 use crate::ui::theme::BivvyTheme;
 use crate::ui::{format_relative_time, hints, OutputMode, StatusKind, UserInterface};
@@ -71,6 +72,50 @@ impl StatusCommand {
 }
 
 impl StatusCommand {
+    /// Fast active-run check for worktree hooks (`bivvy status --active`).
+    fn execute_active_only(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
+        let active_run = inspect_active_run(&self.project_root)?;
+        let workflow_filter = self.args.effective_workflow();
+        let step_filter = self.args.step.as_deref();
+
+        let matched = active_run.filter(|info| {
+            workflow_filter.is_none_or(|wf| info.workflow == wf)
+                && step_filter.is_none_or(|step| info.step == step)
+        });
+
+        if self.args.json {
+            let payload = match matched {
+                Some(info) => json!({
+                    "active": true,
+                    "pid": info.pid,
+                    "workflow": info.workflow,
+                    "step": info.step,
+                    "tree": info.tree,
+                    "started_at": info.started_at.to_rfc3339(),
+                    "worktree": info.worktree.display().to_string(),
+                }),
+                None => json!({
+                    "active": false,
+                }),
+            };
+            let json_str = serde_json::to_string_pretty(&payload)
+                .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?;
+            ui.message(&json_str);
+            return Ok(CommandResult::success());
+        }
+
+        match matched {
+            Some(info) => {
+                ui.message(&format!("Active run: {}", format_active_run_summary(&info)));
+            }
+            None => {
+                ui.message("No active run.");
+            }
+        }
+
+        Ok(CommandResult::success())
+    }
+
     /// Produce JSON output for the status command.
     fn execute_json(
         &self,
@@ -78,6 +123,7 @@ impl StatusCommand {
         config: &crate::config::BivvyConfig,
         state: &StateStore,
         resolved_env: &ResolvedEnvironment,
+        active_run: Option<&RunLockInfo>,
     ) -> Result<CommandResult> {
         let app_name = config.app_name.as_deref().unwrap_or("Bivvy Setup");
 
@@ -102,8 +148,9 @@ impl StatusCommand {
             .map(|name| step_status_json(name, config, state, resolved_env))
             .collect();
 
+        let effective_workflow = self.args.effective_workflow();
         let workflow_json = if self.args.step.is_none() {
-            if let Some(ref workflow_name) = self.args.workflow {
+            if let Some(workflow_name) = effective_workflow {
                 let Some(tree) = build_workflow_tree(config, workflow_name) else {
                     let err = json!({ "error": format!("Unknown workflow: {}", workflow_name) });
                     ui.message(
@@ -127,7 +174,7 @@ impl StatusCommand {
         };
 
         let workflows_json = if self.args.step.is_none()
-            && self.args.workflow.is_none()
+            && effective_workflow.is_none()
             && any_workflow_has_includes(config)
         {
             let mut names: Vec<&String> = config.workflows.keys().collect();
@@ -176,13 +223,25 @@ impl StatusCommand {
             Vec::new()
         };
 
-        // Assemble top-level JSON
+        let active_run_json = match active_run {
+            Some(info) => json!({
+                "pid": info.pid,
+                "workflow": info.workflow,
+                "step": info.step,
+                "tree": info.tree,
+                "started_at": info.started_at.to_rfc3339(),
+                "worktree": info.worktree.display().to_string(),
+            }),
+            None => serde_json::Value::Null,
+        };
+
         let mut output = json!({
             "app_name": app_name,
             "environment": {
                 "name": resolved_env.name,
                 "source": resolved_env.source.to_string(),
             },
+            "active_run": active_run_json,
             "steps": steps,
         });
 
@@ -208,7 +267,10 @@ impl StatusCommand {
 
 impl Command for StatusCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Create event bus for structured logging
+        if self.args.active {
+            return self.execute_active_only(ui);
+        }
+
         let mut event_bus = crate::logging::EventBus::new();
         if let Ok(logger) = crate::logging::EventLogger::new(
             crate::logging::default_log_dir(),
@@ -227,9 +289,6 @@ impl Command for StatusCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        // Load configuration. With an explicit workflow, we use the
-        // run-style loader so workflow-bundled steps are visible. Otherwise
-        // the cheap project-only loader is enough for a status overview.
         let config = if let Some(ref override_path) = self.config_override {
             match load_config(&self.project_root, Some(override_path)) {
                 Ok(c) => c,
@@ -243,7 +302,7 @@ impl Command for StatusCommand {
                 }
                 Err(e) => return Err(e),
             }
-        } else if let Some(ref workflow_name) = self.args.workflow {
+        } else if let Some(workflow_name) = self.args.effective_workflow() {
             match load_for_run(&self.project_root, workflow_name) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
@@ -274,26 +333,24 @@ impl Command for StatusCommand {
             }
         };
 
-        // Apply config default_output when no CLI flag was explicitly set
         if ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
-        // Get project identity
         let project_id = ProjectId::from_path(&self.project_root)?;
 
-        // Load state (baseline migrations not needed for status)
         let (state, _) = StateStore::load(&project_id)?;
 
-        // Resolve environment and surface any detection warnings.
         let (resolved_env, env_warnings) = self.resolve_environment(&config);
         for w in &env_warnings {
             ui.warning(w);
         }
 
-        // JSON output mode
+        let active_run = inspect_active_run(&self.project_root)?;
+
         if self.args.json {
-            let result = self.execute_json(ui, &config, &state, &resolved_env)?;
+            let result =
+                self.execute_json(ui, &config, &state, &resolved_env, active_run.as_ref())?;
             event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
                 exit_code: result.exit_code,
                 duration_ms: start.elapsed().as_millis() as u64,
@@ -303,7 +360,6 @@ impl Command for StatusCommand {
 
         let theme = BivvyTheme::new();
 
-        // Show header: ⛺ AppName — Status
         let app_name = config.app_name.as_deref().unwrap_or("Bivvy Setup");
         ui.message(&format!(
             "\n  {} {} {} {}\n",
@@ -313,16 +369,22 @@ impl Command for StatusCommand {
             theme.dim.apply_to("Status"),
         ));
 
-        // Show environment info
         ui.message(&format!(
             "  {} {} ({})",
             theme.key.apply_to("Environment:"),
             theme.highlight.apply_to(&resolved_env.name),
             theme.dim.apply_to(resolved_env.source.to_string()),
         ));
+        if let Some(ref active) = active_run {
+            ui.message(&format!(
+                "  {} {} {}",
+                theme.key.apply_to("Active run:"),
+                StatusKind::Running.styled(&theme),
+                format_active_run_summary(active),
+            ));
+        }
         ui.message("");
 
-        // Show last run info by checking step state timestamps
         let most_recent_step_run = state.steps.values().filter_map(|s| s.last_run).max();
         if let Some(last_ts) = most_recent_step_run {
             ui.message(&format!(
@@ -333,9 +395,8 @@ impl Command for StatusCommand {
             ui.message("");
         }
 
-        // Show step status (nested when targeting a workflow, flat otherwise)
         if self.args.step.is_none() {
-            if let Some(ref workflow_name) = self.args.workflow {
+            if let Some(workflow_name) = self.args.effective_workflow() {
                 let Some(tree) = build_workflow_tree(&config, workflow_name) else {
                     ui.error(&format!("Unknown workflow: {}", workflow_name));
                     event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
@@ -525,6 +586,7 @@ fn step_status_json(
         StepStatus::Success => "success",
         StepStatus::Failed => "failed",
         StepStatus::Skipped => "skipped",
+        StepStatus::Cancelled => "cancelled",
         StepStatus::NeverRun => "pending",
     };
 
@@ -766,6 +828,22 @@ fn format_requirement_status(theme: &BivvyTheme, status: &RequirementStatus) -> 
         RequirementStatus::Unknown => (
             theme.dim.apply_to("?").to_string(),
             theme.dim.apply_to("unknown requirement").to_string(),
+        ),
+    }
+}
+
+fn format_active_run_summary(info: &RunLockInfo) -> String {
+    match info.tree.as_deref() {
+        Some(tree) => {
+            let short_tree: String = tree.chars().take(12).collect();
+            format!(
+                "step '{}' in workflow '{}' (pid {}, tree {})",
+                info.step, info.workflow, info.pid, short_tree
+            )
+        }
+        None => format!(
+            "step '{}' in workflow '{}' (pid {})",
+            info.step, info.workflow, info.pid
         ),
     }
 }
@@ -1293,5 +1371,231 @@ workflows:
             target_parsed["workflow"]["steps"][1]["steps"][0]["name"],
             "test-core"
         );
+    }
+
+    #[test]
+    fn status_active_reports_inactive_and_active_runs_in_json_and_human() {
+        let temp = TempDir::new().unwrap();
+
+        let mut inactive_ui = MockUI::new();
+        let inactive_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(inactive_cmd.execute(&mut inactive_ui).unwrap().success);
+        let inactive_json: serde_json::Value =
+            serde_json::from_str(&inactive_ui.messages().join("\n")).unwrap();
+        assert_eq!(inactive_json["active"], false);
+
+        let _guard =
+            crate::runner::RunLockGuard::acquire(temp.path(), "commit-check", "test-suite", None)
+                .unwrap();
+
+        let mut active_json_ui = MockUI::new();
+        let active_json_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            active_json_cmd
+                .execute(&mut active_json_ui)
+                .unwrap()
+                .success
+        );
+        let active_json: serde_json::Value =
+            serde_json::from_str(&active_json_ui.messages().join("\n")).unwrap();
+        assert_eq!(active_json["active"], true);
+        assert_eq!(active_json["workflow"], "commit-check");
+        assert_eq!(active_json["step"], "test-suite");
+        assert_eq!(active_json["pid"], std::process::id());
+
+        let mut mismatch_ui = MockUI::new();
+        let mismatch_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                json: true,
+                workflow_flag: Some("other".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(mismatch_cmd.execute(&mut mismatch_ui).unwrap().success);
+        let mismatch_json: serde_json::Value =
+            serde_json::from_str(&mismatch_ui.messages().join("\n")).unwrap();
+        assert_eq!(mismatch_json["active"], false);
+
+        let mut active_human_ui = MockUI::new();
+        let active_human_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            active_human_cmd
+                .execute(&mut active_human_ui)
+                .unwrap()
+                .success
+        );
+        let text = active_human_ui.messages().join("\n");
+        assert_eq!(
+            text,
+            format!(
+                "Active run: step 'test-suite' in workflow 'commit-check' (pid {})",
+                std::process::id()
+            )
+        );
+    }
+
+    #[test]
+    fn status_full_reports_active_run_and_cancelled_step_status() {
+        let config = r#"
+app_name: Gate
+steps:
+  test-suite:
+    command: "cargo test"
+    run_lock: true
+workflows:
+  commit-check:
+    steps: [test-suite]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result(
+            "test-suite",
+            StepStatus::Cancelled,
+            std::time::Duration::from_millis(50),
+        );
+        state.save(&project_id).unwrap();
+
+        let _guard =
+            crate::runner::RunLockGuard::acquire(temp.path(), "commit-check", "test-suite", None)
+                .unwrap();
+
+        let mut json_ui = MockUI::new();
+        let json_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(json_cmd.execute(&mut json_ui).unwrap().success);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_ui.messages().join("\n")).unwrap();
+        assert_eq!(parsed["active_run"]["step"], "test-suite");
+        assert_eq!(parsed["steps"][0]["status"], "cancelled");
+
+        let mut human_ui = MockUI::new();
+        let human_cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(human_cmd.execute(&mut human_ui).unwrap().success);
+        let text = human_ui.messages().join("\n");
+        let stripped = console::strip_ansi_codes(&text);
+        let active_line = stripped
+            .lines()
+            .find(|line| line.contains("Active run:"))
+            .expect("expected Active run line in full status output");
+        assert_eq!(
+            active_line,
+            format!(
+                "  Active run: {} step 'test-suite' in workflow 'commit-check' (pid {})",
+                StatusKind::Running.icon(),
+                std::process::id()
+            )
+        );
+    }
+
+    #[test]
+    fn status_active_filters_by_step_match_and_mismatch() {
+        let temp = TempDir::new().unwrap();
+        let _guard =
+            crate::runner::RunLockGuard::acquire(temp.path(), "commit-check", "test-suite", None)
+                .unwrap();
+
+        let mut match_ui = MockUI::new();
+        let match_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                json: true,
+                step: Some("test-suite".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(match_cmd.execute(&mut match_ui).unwrap().success);
+        let match_json: serde_json::Value =
+            serde_json::from_str(&match_ui.messages().join("\n")).unwrap();
+        assert_eq!(match_json["active"], true);
+        assert_eq!(match_json["step"], "test-suite");
+        assert_eq!(match_json["workflow"], "commit-check");
+
+        let mut mismatch_ui = MockUI::new();
+        let mismatch_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                active: true,
+                json: true,
+                step: Some("lint".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(mismatch_cmd.execute(&mut mismatch_ui).unwrap().success);
+        let mismatch_json: serde_json::Value =
+            serde_json::from_str(&mismatch_ui.messages().join("\n")).unwrap();
+        assert_eq!(mismatch_json["active"], false);
+    }
+
+    #[test]
+    fn status_full_workflow_flag_selects_workflow_and_rejects_unknown() {
+        let config = r#"
+app_name: Gate
+steps:
+  test-suite:
+    command: "cargo test"
+    run_lock: true
+workflows:
+  commit-check:
+    steps: [test-suite]
+"#;
+        let temp = setup_project(config);
+
+        let mut ok_ui = MockUI::new();
+        let ok_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                json: true,
+                workflow_flag: Some("commit-check".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(ok_cmd.execute(&mut ok_ui).unwrap().success);
+        let ok_json: serde_json::Value =
+            serde_json::from_str(&ok_ui.messages().join("\n")).unwrap();
+        assert_eq!(ok_json["workflow"]["name"], "commit-check");
+
+        let mut err_ui = MockUI::new();
+        let err_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                json: true,
+                workflow_flag: Some("nonexistent".to_string()),
+                ..Default::default()
+            },
+        );
+        let err_res = err_cmd.execute(&mut err_ui).unwrap();
+        assert!(!err_res.success);
+        let err_json: serde_json::Value =
+            serde_json::from_str(&err_ui.messages().join("\n")).unwrap();
+        assert_eq!(err_json["error"], "Unknown workflow: nonexistent");
     }
 }

@@ -56,6 +56,9 @@ pub enum Commands {
     /// Run setup workflow (default if no command specified)
     Run(RunArgs),
 
+    /// Cancel an active locked run in the current worktree
+    Cancel(CancelArgs),
+
     /// Initialize Bivvy configuration for a project
     Init(InitArgs),
 
@@ -214,12 +217,36 @@ pub struct InitArgs {
     pub force: bool,
 }
 
+/// Arguments for the `cancel` command.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct CancelArgs {
+    /// Cancel only if the active run belongs to this workflow
+    #[arg(short, long)]
+    pub workflow: Option<String>,
+
+    /// Cancel only if the active run is executing this step
+    #[arg(long)]
+    pub step: Option<String>,
+
+    /// Output result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for the `status` command.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct StatusArgs {
     /// Workflow to show status for. When provided, the workflow's
     /// portable steps are visible alongside the project-level ones.
     pub workflow: Option<String>,
+
+    /// Workflow to filter status for (alternative to positional workflow)
+    #[arg(short = 'w', long = "workflow", conflicts_with = "workflow")]
+    pub workflow_flag: Option<String>,
+
+    /// Report only whether a locked run is currently active in this worktree
+    #[arg(long)]
+    pub active: bool,
 
     /// Output as JSON
     #[arg(long)]
@@ -232,6 +259,14 @@ pub struct StatusArgs {
     /// Target environment (e.g., development, ci, staging)
     #[arg(long, value_name = "ENV")]
     pub env: Option<String>,
+}
+
+impl StatusArgs {
+    /// Return the effective workflow filter from either the positional argument
+    /// or the `-w` / `--workflow` flag.
+    pub fn effective_workflow(&self) -> Option<&str> {
+        self.workflow.as_deref().or(self.workflow_flag.as_deref())
+    }
 }
 
 /// Arguments for the `list` command.
@@ -474,5 +509,46 @@ mod tests {
         let cli = TestRun::parse_from(["test", "--force", "install", "--force-all"]);
         assert!(cli.args.force_all);
         assert_eq!(cli.args.force, vec!["install"]);
+    }
+
+    #[test]
+    fn cancel_command_parses_workflow_step_and_json() {
+        let cli = Cli::parse_from([
+            "bivvy",
+            "cancel",
+            "-w",
+            "commit-check",
+            "--step",
+            "test-suite",
+            "--json",
+        ]);
+        match cli.command {
+            Some(Commands::Cancel(args)) => {
+                assert_eq!(args.workflow.as_deref(), Some("commit-check"));
+                assert_eq!(args.step.as_deref(), Some("test-suite"));
+                assert!(args.json);
+            }
+            other => panic!("expected Cancel command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_args_active_and_workflow_flag() {
+        let cli = Cli::parse_from([
+            "bivvy",
+            "status",
+            "-w",
+            "commit-check",
+            "--active",
+            "--json",
+        ]);
+        match cli.command {
+            Some(Commands::Status(args)) => {
+                assert!(args.active);
+                assert!(args.json);
+                assert_eq!(args.effective_workflow(), Some("commit-check"));
+            }
+            other => panic!("expected Status command, got {other:?}"),
+        }
     }
 }

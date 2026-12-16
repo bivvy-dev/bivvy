@@ -65,34 +65,28 @@ impl<'a> WorkflowRunner<'a> {
         let workflow_name = options.workflow.as_deref().unwrap_or("default");
         let mut context = interpolation.clone();
 
-        // Expand workflow (including nested workflows) and build dependency graph.
         let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
         let graph = self.build_graph_from_resolved(&resolved_workflow)?;
         let workflow_steps = resolved_workflow.step_names();
-        // Pre-filter: remove steps excluded by --skip flags or only_environments mismatch.
         let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
         let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
 
-        // Merge resolved workflow-chain overrides with any caller-supplied overrides.
         let mut effective_overrides = resolved_workflow.step_overrides_map();
         for (k, v) in step_overrides {
             effective_overrides.insert(k.clone(), v.clone());
         }
 
-        // Union CLI/outer force steps with steps forced by included workflows.
         let mut effective_force = options.force.clone();
         effective_force.extend(resolved_workflow.forced_steps());
 
         let total = plan.steps_to_run.len();
         let theme = BivvyTheme::new();
 
-        // Emit workflow started
         event_bus.emit(&BivvyEvent::WorkflowStarted {
             name: workflow_name.to_string(),
             step_count: total,
         });
 
-        // Report pre-filtered steps before the loop begins.
         for skip_name in &plan.flag_skipped {
             event_bus.emit(&BivvyEvent::StepFilteredOut {
                 name: skip_name.clone(),
@@ -137,8 +131,9 @@ impl<'a> WorkflowRunner<'a> {
         let mut satisfied_steps: HashSet<String> = HashSet::new();
         let mut named_check_results: HashMap<String, CheckResult> = HashMap::new();
         let mut workflow_aborted = false;
+        let mut workflow_cancelled = false;
+        let mut cancel_lock_ids = Vec::new();
 
-        // Initialize the persistent progress bar (pinned at terminal bottom).
         workflow_display.start_progress(total);
 
         for (index, step_name) in plan.steps_to_run.iter().enumerate() {
@@ -150,14 +145,10 @@ impl<'a> WorkflowRunner<'a> {
                         message: format!("Step '{}' not found in resolved steps", step_name),
                     })?;
 
-            // Update progress bar immediately — before execution, so the user
-            // sees "Step N/M" the moment iteration reaches this step.
             workflow_display.update_progress(index + 1, total, start.elapsed());
 
-            // Hand off to the step display for this iteration.
             let mut step_display = workflow_display.begin_step(index, total);
 
-            // Create StepManager and delegate step-level execution
             let step_mgr = StepManager::new(step, step_name, index, total, &theme);
 
             let step_non_interactive =
@@ -171,6 +162,7 @@ impl<'a> WorkflowRunner<'a> {
                 diagnostic_funnel: options.diagnostic_funnel,
                 project_root,
                 workflow_name,
+                log_path: options.log_path.as_deref(),
                 base_env: step_base_env,
                 process_env,
                 force_steps: &effective_force,
@@ -201,14 +193,10 @@ impl<'a> WorkflowRunner<'a> {
             };
             let action = step_mgr.execute(&exec_opts, exec_state, &snapshot, channels)?;
 
-            // Update workflow state based on step action.
-            // The workflow only tracks aggregate state (satisfied/failed/skipped sets)
-            // — all per-step decisions are made by StepManager via the decision engine.
             match action {
                 StepAction::Completed(result) => {
                     satisfied_steps.insert(step_name.clone());
 
-                    // Record successful execution in satisfaction cache
                     let record = SatisfactionRecord {
                         satisfied: true,
                         source: crate::state::satisfaction::SatisfactionSource::ExecutionHistory,
@@ -222,8 +210,6 @@ impl<'a> WorkflowRunner<'a> {
                     };
                     satisfaction_cache.store(step_name, record);
 
-                    // Record change-check baselines so the next run can compare.
-                    // Skip in dry-run mode since no commands actually ran.
                     if !options.dry_run {
                         if let Some(check) = step.execution.effective_check() {
                             let mut evaluator = CheckEvaluator::new(
@@ -241,8 +227,6 @@ impl<'a> WorkflowRunner<'a> {
                 }
 
                 StepAction::Skipped(result, category) => {
-                    // StepManager classifies the skip reason so the workflow
-                    // doesn't need to inspect StepResult internals.
                     match category {
                         SkipCategory::Satisfied => {
                             satisfied_steps.insert(step_name.clone());
@@ -250,10 +234,7 @@ impl<'a> WorkflowRunner<'a> {
                         SkipCategory::UserDeclined | SkipCategory::DependencySkipped => {
                             user_skipped_steps.insert(step_name.clone());
                         }
-                        SkipCategory::RecoverySkipped | SkipCategory::Other => {
-                            // Recovery-skipped steps do NOT block dependents —
-                            // the user chose to move past the failure.
-                        }
+                        SkipCategory::RecoverySkipped | SkipCategory::Other => {}
                     }
                     results.push(result);
                 }
@@ -277,20 +258,27 @@ impl<'a> WorkflowRunner<'a> {
                     all_success = false;
                     break;
                 }
+
+                StepAction::Cancelled(result) => {
+                    if let Some(lock_id) = result.cancel_lock_id.clone() {
+                        cancel_lock_ids.push(lock_id);
+                    }
+                    results.push(result);
+                    workflow_cancelled = true;
+                    all_success = false;
+                    break;
+                }
             }
 
-            // Update progress bar after step completes (reflects final position)
             workflow_display.update_progress(index + 1, total, start.elapsed());
         }
 
-        // Flush satisfaction cache to disk
         if !options.dry_run {
             if let Err(e) = satisfaction_cache.flush() {
                 tracing::warn!("Failed to flush satisfaction cache: {}", e);
             }
         }
 
-        // Finish progress bar (clear before summary)
         workflow_display.finish_progress();
 
         let mut all_skipped: Vec<String> = plan.flag_skipped.into_iter().collect();
@@ -304,6 +292,7 @@ impl<'a> WorkflowRunner<'a> {
             name: workflow_name.to_string(),
             success: all_success,
             aborted: workflow_aborted,
+            cancelled: workflow_cancelled,
             steps_run,
             steps_skipped: steps_skipped_count,
             duration_ms: duration.as_millis() as u64,
@@ -316,6 +305,8 @@ impl<'a> WorkflowRunner<'a> {
             duration,
             success: all_success,
             aborted: workflow_aborted,
+            cancelled: workflow_cancelled,
+            cancel_lock_ids,
         })
     }
 }

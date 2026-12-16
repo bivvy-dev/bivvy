@@ -28,7 +28,7 @@ pub fn show_step_status(ui: &mut dyn OutputWriter, name: &str, status: &StepStat
     match status {
         StepStatus::Success => ui.success(&line),
         StepStatus::Failed => ui.error(&line),
-        StepStatus::Skipped => ui.warning(&line),
+        StepStatus::Skipped | StepStatus::Cancelled => ui.warning(&line),
         StepStatus::NeverRun => ui.message(&line),
     }
 }

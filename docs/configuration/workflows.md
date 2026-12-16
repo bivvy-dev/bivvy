@@ -90,7 +90,7 @@ the outer workflow overrides the inner workflow:
 |---------|--------------------------------|-------|
 | `env_file` / `env` | `settings.env_file` < `settings.env` < innermost workflow `env_file` < innermost `env` < ... < outer workflow `env_file` < outer `env` < step `env_file` < step `env` < shell process env | Within each workflow, `env` overrides `env_file`. An outer workflow's `env_file` and `env` override any included workflow's values. |
 | `settings.non_interactive` | default (`false`) < innermost explicit value < ... < outermost explicit value < CLI `--non-interactive` | Omitting `non_interactive` inherits from an included workflow; setting `non_interactive: false` on the outer workflow explicitly overrides `non_interactive: true` on an included workflow. |
-| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`); unset fields inherit from the inner workflow. |
+| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`); unset fields inherit from the inner workflow. |
 | `force` and `force_all` | monotonic union across the step's inclusion chain, step `force: true`, and CLI `--force` / `--force-all` | `force_all: true` on an included workflow forces only that included workflow's steps, not unrelated steps in the outer workflow. |
 
 ### Portable Workflow Files and Inclusion
@@ -259,6 +259,7 @@ Supported override fields:
 | `auto_run` | Override the step's auto-run flag for this workflow |
 | `prompt_on_rerun` | Override whether re-runs prompt |
 | `rerun_window` | Override the step's rerun window |
+| `run_lock` | Override whether the step holds the worktree run lock |
 
 ## Forcing Steps in a Workflow
 

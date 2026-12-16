@@ -10,6 +10,7 @@ Bivvy provides the following commands:
 | Command | Description |
 |---------|-------------|
 | [`bivvy run`](./run.md) | Run setup workflow |
+| [`bivvy cancel`](./cancel.md) | Stop an active locked run |
 | [`bivvy init`](./init.md) | Initialize configuration |
 | [`bivvy add`](./add.md) | Add a template step to configuration |
 | [`bivvy templates`](./templates.md) | List available templates |
@@ -57,4 +58,4 @@ Bivvy supports three output modes:
 | 0 | Success |
 | 1 | General error or validation failure |
 | 2 | Configuration error |
-| 130 | Interrupted (Ctrl+C) |
+| 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

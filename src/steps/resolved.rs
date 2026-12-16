@@ -97,6 +97,9 @@ pub struct ResolvedBehavior {
 
     /// Always re-run this step, bypassing its checks.
     pub force: bool,
+
+    /// Hold a worktree run lock while this step runs.
+    pub run_lock: bool,
 }
 
 impl Default for ResolvedBehavior {
@@ -111,6 +114,7 @@ impl Default for ResolvedBehavior {
             sensitive: false,
             rerun_window: crate::runner::RerunWindow::default(),
             force: false,
+            run_lock: false,
         }
     }
 }
@@ -244,6 +248,7 @@ impl ResolvedStep {
                 sensitive: config.behavior.sensitive,
                 rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
                 force: config.behavior.force,
+                run_lock: config.behavior.run_lock,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -306,6 +311,7 @@ impl ResolvedStep {
                 sensitive: config.behavior.sensitive,
                 rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
                 force: config.behavior.force,
+                run_lock: config.behavior.run_lock,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -393,6 +399,9 @@ impl ResolvedStep {
         }
         if let Some(ref w) = overrides.rerun_window {
             self.behavior.rerun_window = resolve_rerun_window(Some(w));
+        }
+        if let Some(v) = overrides.run_lock {
+            self.behavior.run_lock = v;
         }
     }
 }
@@ -1503,5 +1512,37 @@ mod tests {
         let resolved =
             ResolvedStep::from_template("test", &template, &config, &HashMap::new(), None);
         assert_eq!(resolved.satisfied_when.len(), 1);
+    }
+
+    #[test]
+    fn run_lock_propagates_from_config_and_environment_overrides() {
+        let config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("true".to_string()),
+                ..Default::default()
+            },
+            behavior: BehaviorConfig {
+                run_lock: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut resolved = ResolvedStep::from_config("gated", &config, None);
+        assert!(!resolved.behavior.run_lock);
+
+        let enable_override = StepEnvironmentOverride {
+            run_lock: Some(true),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&enable_override);
+        assert!(resolved.behavior.run_lock);
+
+        let disable_override = StepEnvironmentOverride {
+            run_lock: Some(false),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&disable_override);
+        assert!(!resolved.behavior.run_lock);
     }
 }

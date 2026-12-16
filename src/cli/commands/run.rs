@@ -104,6 +104,7 @@ impl RunCommand {
             active_environment: None,
             diagnostic_funnel,
             fresh: self.args.fresh,
+            log_path: None,
         }
     }
 
@@ -519,7 +520,6 @@ impl Command for RunCommand {
                 .resolve();
         let process_env: HashMap<String, String> = std::env::vars().collect();
 
-        // Create event bus with logger for structured event logging
         let mut event_bus = crate::logging::EventBus::new();
         if config.settings.logging.logging {
             if let Ok(mut logger) = crate::logging::EventLogger::new(
@@ -531,7 +531,7 @@ impl Command for RunCommand {
                 ),
                 config.settings.logging.to_retention_policy(),
             ) {
-                // Register sensitive steps for redaction
+                options.log_path = Some(logger.log_path().to_path_buf());
                 let sensitive: Vec<String> = config
                     .steps
                     .iter()
@@ -570,14 +570,12 @@ impl Command for RunCommand {
             });
         }
 
-        // Initialize satisfaction cache (two-layer: persisted + runtime)
         let mut satisfaction_cache = if options.fresh {
             crate::state::SatisfactionCache::empty(project_id.satisfaction_path())
         } else {
             crate::state::SatisfactionCache::load(project_id.satisfaction_path())
         };
 
-        // Run the workflow with UI-driven interactive prompts
         let run_ctx = RunContext {
             options: &options,
             interpolation: &ctx,
@@ -603,12 +601,7 @@ impl Command for RunCommand {
             &step_overrides,
         )?;
 
-        // Update state and snapshots (unless dry-run)
         if !self.args.dry_run {
-            // Record step results into state store. Only steps that actually
-            // executed update state — check-passed and skipped results don't
-            // represent a run, so overwriting `last_run` would mis-report the
-            // last execution time on subsequent runs.
             for step_result in &result.steps {
                 if !step_result.actually_executed() {
                     continue;
@@ -616,6 +609,7 @@ impl Command for RunCommand {
                 let status = match step_result.status() {
                     crate::steps::StepStatus::Completed => crate::state::StepStatus::Success,
                     crate::steps::StepStatus::Failed => crate::state::StepStatus::Failed,
+                    crate::steps::StepStatus::Cancelled => crate::state::StepStatus::Cancelled,
                     _ => crate::state::StepStatus::NeverRun,
                 };
                 state.record_step_result(&step_result.name, status, step_result.duration);
@@ -623,20 +617,18 @@ impl Command for RunCommand {
 
             state.save(&project_id)?;
 
-            // Save snapshot baselines accumulated during check evaluation
             if let Err(e) = runner.snapshot_store_mut().save() {
                 tracing::warn!("Failed to save snapshot store: {}", e);
             }
         }
 
-        // Build and show run summary
         let steps_satisfied = result.steps.iter().filter(|s| s.was_check_passed()).count();
         let steps_run = result.steps.len();
         let steps_skipped = result.skipped.len();
         let failed_steps: Vec<String> = result
             .steps
             .iter()
-            .filter(|s| !s.success && !s.skipped)
+            .filter(|s| !s.success && !s.skipped && !s.cancelled)
             .map(|s| s.name.clone())
             .collect();
 
@@ -661,7 +653,6 @@ impl Command for RunCommand {
                             .unwrap_or_else(|| "already complete".to_string()),
                     )
                 } else if s.success && s.check_result.is_some() && s.duration.as_millis() == 0 {
-                    // check_passed result: show what check determined completion
                     Some(
                         s.check_result
                             .as_ref()
@@ -688,10 +679,12 @@ impl Command for RunCommand {
 
         workflow_display.show_run_summary(&summary);
 
-        // Show contextual hint and emit session ended
         let (exit_code, cmd_result) = if result.success {
             workflow_display.hint(hints::after_successful_run());
             (0, CommandResult::success())
+        } else if result.cancelled {
+            workflow_display.hint("Workflow cancelled.");
+            (130, CommandResult::failure(130))
         } else if result.aborted {
             workflow_display.hint("Workflow aborted by user. Re-run to resume.");
             (1, CommandResult::failure(1))
@@ -700,13 +693,17 @@ impl Command for RunCommand {
             (1, CommandResult::failure(1))
         };
 
-        // Detach the surface from the UI now that the run is complete.
         ui.detach_surface();
 
         event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
             exit_code,
             duration_ms: result.duration.as_millis() as u64,
         });
+        drop(event_bus);
+
+        for lock_id in &result.cancel_lock_ids {
+            crate::runner::acknowledge_cancellation(&self.project_root, lock_id);
+        }
 
         Ok(cmd_result)
     }

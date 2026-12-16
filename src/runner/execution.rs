@@ -35,6 +35,8 @@ pub(super) struct StepExecutionResult {
     pub skipped_by_user: bool,
     /// Whether the user chose to abort in the recovery menu.
     pub aborted: bool,
+    /// Whether the step was cancelled while running.
+    pub cancelled: bool,
 }
 
 /// Identity and display layout for the step being executed.
@@ -48,6 +50,8 @@ pub(super) struct StepIdentity<'a> {
 /// Environment and interpolation context for step execution.
 pub(super) struct StepRunEnv<'a> {
     pub project_root: &'a Path,
+    pub workflow_name: &'a str,
+    pub log_path: Option<&'a Path>,
     pub context: &'a InterpolationContext,
     pub base_env: &'a HashMap<String, String>,
     pub process_env: &'a HashMap<String, String>,
@@ -59,6 +63,7 @@ pub(super) struct StepRunFlags {
     pub dry_run: bool,
     pub interactive: bool,
     pub diagnostic_funnel: bool,
+    pub run_lock_override: Option<bool>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -108,27 +113,15 @@ pub(super) fn execute_step_with_recovery(
     let mut fix_history: HashSet<String> = HashSet::new();
     let mut skipped_by_user = false;
     let mut aborted = false;
-    // Every break out of the 'step_execution loop assigns final_result
-    // first. The four arms that break are: Completed (sets `final_result`
-    // then breaks), Skipped (sets then breaks), Failed (sets and breaks
-    // when `allow_failure`, `!interactive`, or `>= MAX_STEP_ATTEMPTS`;
-    // otherwise calls handle_recovery_menu, which mutates `final_result`
-    // through a &mut and the loop only breaks when `final_result.is_some()`),
-    // and the wildcard `_` (sets then breaks). The trailing `.expect`
-    // below is therefore unreachable in practice and exists only as a
-    // panic-on-bug guard. No `#[allow(unused_assignments)]` is needed.
+    let mut cancelled = false;
     let mut final_result: Option<StepResult> = None;
 
-    // Outer loop: step execution (retry/fix re-enter here)
     'step_execution: loop {
-        // Fresh spinner per attempt — hide command text for sensitive steps
         let display_command = if step.behavior.sensitive {
             "[SENSITIVE]".to_string()
         } else {
             step.execution.command.clone()
         };
-        // Mount the transient region with the spinner. The step display
-        // owns the live-output ring buffer.
         step_display.start_running(&display_command);
         let output_mode = step_display.output_mode();
         let output_callback: Option<OutputCallback> = step_display.live_output_callback();
@@ -137,6 +130,9 @@ pub(super) fn execute_step_with_recovery(
             force: needs_force,
             dry_run,
             capture_output: output_callback.is_none(),
+            run_lock_workflow: Some(env.workflow_name.to_string()),
+            run_lock_log_path: env.log_path.map(Path::to_path_buf),
+            run_lock_override: flags.run_lock_override,
             ..Default::default()
         };
         let _ = step_number;
@@ -152,13 +148,16 @@ pub(super) fn execute_step_with_recovery(
             output_callback,
         ) {
             Ok(result) => result,
+            Err(e @ crate::error::BivvyError::RunLocked { .. }) => {
+                step_display.finish_and_clear();
+                return Err(e);
+            }
             Err(e) => {
                 warn!("Step '{}' errored: {}", step_name, e);
                 StepResult::failure(step_name, step_start.elapsed(), e.to_string(), None)
             }
         };
 
-        // Emit StepOutput events for captured output
         if let Some(ref output) = result.output {
             for line in output.lines() {
                 event_bus.emit(&BivvyEvent::StepOutput {
@@ -178,9 +177,6 @@ pub(super) fn execute_step_with_recovery(
                 } else {
                     None
                 };
-                // Clear the transient region and write the final result
-                // line into scrollback. The label is derived from the
-                // status enum inside `finish`.
                 step_display.finish(
                     StepStatus::Completed,
                     Some(result.duration),
@@ -196,11 +192,16 @@ pub(super) fn execute_step_with_recovery(
                 final_result = Some(result);
                 break 'step_execution;
             }
+            StepStatus::Cancelled => {
+                step_display.finish(StepStatus::Cancelled, Some(result.duration), None);
+                cancelled = true;
+                final_result = Some(result);
+                break 'step_execution;
+            }
             StepStatus::Failed => {
                 step_display.finish(StepStatus::Failed, Some(result.duration), None);
                 let _ = duration_str;
 
-                // Build combined error output for pattern matching and display
                 let combined_output = result
                     .output
                     .as_deref()
@@ -209,7 +210,6 @@ pub(super) fn execute_step_with_recovery(
                     .unwrap_or_else(|| result.error.as_deref().unwrap_or("Command failed"))
                     .to_string();
 
-                // Match against error recovery system
                 let (fix, hint, resolutions) = if diagnostic_funnel {
                     let diag_ctx = diagnostic::StepContext {
                         name: step_ctx.name,
@@ -218,8 +218,6 @@ pub(super) fn execute_step_with_recovery(
                         template: step_ctx.template,
                     };
                     let diag = diagnostic::diagnose(&combined_output, &diag_ctx, workflow_state);
-                    // Collect all resolutions with confidence 0.1–0.29 as hint text
-                    // (shown below error block, not in menu)
                     let hints: Vec<String> = diag
                         .resolutions
                         .iter()
@@ -238,8 +236,6 @@ pub(super) fn execute_step_with_recovery(
                     (fix, hint, Vec::new())
                 };
 
-                // Show error block — skip in non-interactive verbose
-                // where output was already streamed to stdout
                 let output_was_streamed =
                     !step_display.is_interactive() && output_mode == OutputMode::Verbose;
                 if !output_was_streamed {
@@ -251,13 +247,11 @@ pub(super) fn execute_step_with_recovery(
                     );
                 }
 
-                // allow_failure: record and move on, no recovery menu
                 if step.behavior.allow_failure {
                     final_result = Some(result);
                     break 'step_execution;
                 }
 
-                // Auto-retry before showing recovery menu
                 if retry_count < step.execution.retry {
                     retry_count += 1;
                     step_display.message(&format!(
@@ -269,14 +263,11 @@ pub(super) fn execute_step_with_recovery(
                     continue 'step_execution;
                 }
 
-                // Non-interactive: no recovery menu
                 if !interactive {
                     final_result = Some(result);
                     break 'step_execution;
                 }
 
-                // Safety: cap total attempts to prevent infinite loops
-                // (e.g., in tests where MockUI defaults to "retry")
                 if retry_count >= MAX_STEP_ATTEMPTS {
                     warn!(
                         "Step '{}' exceeded max recovery attempts ({})",
@@ -286,7 +277,6 @@ pub(super) fn execute_step_with_recovery(
                     break 'step_execution;
                 }
 
-                // Interactive recovery menu
                 let failure = FailureContext {
                     result,
                     combined_output: &combined_output,
@@ -324,7 +314,6 @@ pub(super) fn execute_step_with_recovery(
                 if final_result.is_some() {
                     break 'step_execution;
                 }
-                // If final_result is still None, recovery chose retry/fix → continue
                 continue 'step_execution;
             }
             _ => {
@@ -338,6 +327,7 @@ pub(super) fn execute_step_with_recovery(
         result: final_result.expect("step execution loop must produce a result"),
         skipped_by_user,
         aborted,
+        cancelled,
     })
 }
 

@@ -77,6 +77,7 @@ Field summary:
 | `workflow` | string | Workflow name |
 | `success` | bool | `true` if every step succeeded |
 | `aborted` | bool | `true` when the user interrupted the run |
+| `cancelled` | bool | `true` when the run was stopped by `bivvy cancel` or a cancel signal (omitted when false) |
 | `steps_run_count` | integer | Total number of steps that ran |
 | `steps_skipped_count` | integer | Total number of steps that were skipped |
 | `duration_ms` | integer | Total wall-clock duration in milliseconds |
@@ -87,10 +88,11 @@ Field summary:
 When combined with `--all`, the output is a JSON array of objects with the
 same shape, ordered most-recent first.
 
-There is no top-level `status` field — derive it from `success` and
-`aborted` (`success: true` → success; `aborted: true` → interrupted; else
-failed). The styled terminal output uses the same logic to decide between
-`✓ Success`, `✗ Failed`, and `Interrupted`.
+There is no top-level `status` field. Derive it from `success`, `cancelled`,
+and `aborted` (`success: true` -> success; `cancelled: true` -> cancelled;
+`aborted: true` -> interrupted; else failed). The styled terminal output uses
+the same logic to decide between `✓ Success`, `⊗ Cancelled`, `✗ Failed`, and
+`Interrupted`, and renders cancelled steps with the `cancelled` outcome.
 
 ## Filtering by Step
 

@@ -923,6 +923,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "run_lock": {
+          "description": "Hold a worktree run lock while this step runs so active runs can be\ndetected by `bivvy status` and stopped immediately by `bivvy cancel`.",
+          "type": "boolean"
+        },
         "satisfied_when": {
           "description": "Declarative satisfaction conditions.\nIf all conditions pass, the step's purpose is already fulfilled.",
           "items": {
@@ -1093,6 +1097,13 @@
             "null"
           ]
         },
+        "run_lock": {
+          "description": "Override run_lock",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "sensitive": {
           "description": "Override sensitive",
           "type": [
@@ -1174,6 +1185,13 @@
           "description": "Override rerun_window.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "run_lock": {
+          "description": "Override run_lock flag.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

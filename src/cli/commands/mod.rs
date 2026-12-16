@@ -13,6 +13,7 @@
 
 pub mod add;
 pub mod cache;
+pub mod cancel;
 pub mod completions;
 pub mod config;
 pub mod dispatcher;

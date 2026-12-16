@@ -40,6 +40,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub diagnostic_funnel: bool,
     pub project_root: &'a Path,
     pub workflow_name: &'a str,
+    pub log_path: Option<&'a Path>,
     /// YAML-defined env (settings + workflow), pre-merged in priority order.
     /// Step-level env layers and `process_env` are applied on top.
     pub base_env: &'a HashMap<String, String>,
@@ -116,6 +117,8 @@ pub(super) enum StepAction {
     Blocked,
     /// User chose to abort the workflow.
     Aborted(StepResult),
+    /// Step was cancelled while running.
+    Cancelled(StepResult),
 }
 
 /// Manages the execution of a single step within a workflow.
@@ -227,19 +230,16 @@ impl<'a> StepManager<'a> {
         let step_pad = self.step_pad();
         let step_header = self.step_header_text();
 
-        // Emit step planned
         event_bus.emit(&BivvyEvent::StepPlanned {
             name: self.step_name.to_string(),
             index: self.index,
             total: self.total,
         });
 
-        // Blank line between steps
         if self.index > 0 {
             ui.message("");
         }
 
-        // ── Pre-engine: requirement gap resolution ──
         let mut unresolved_gaps: HashSet<String> = HashSet::new();
         if let Some(ref mut checker) = gap_checker {
             let provided = if opts.provided_requirements.is_empty() {
@@ -270,7 +270,6 @@ impl<'a> StepManager<'a> {
 
         let needs_force = opts.should_force(self.step_name) || self.step.behavior.force;
 
-        // ── Pre-engine: collect named check results for cross-step refs ──
         if !opts.dry_run {
             if let Some(check) = self.step.execution.effective_check() {
                 if check.has_named_checks() {
@@ -288,7 +287,6 @@ impl<'a> StepManager<'a> {
             }
         }
 
-        // ── Decision Engine ──
         let eval_result = if opts.dry_run {
             EvaluationResult {
                 decision: StepDecision::AutoRun,
@@ -317,10 +315,8 @@ impl<'a> StepManager<'a> {
             engine::evaluate_step(self.step_name, &mut engine_ctx)
         };
 
-        // Emit any baseline events from check evaluation
         emit_baseline_events(snapshot_store, event_bus);
 
-        // ── Act on the engine's decision ──
         match &eval_result.decision {
             StepDecision::Block { reason } => {
                 return self.handle_block(
@@ -361,9 +357,7 @@ impl<'a> StepManager<'a> {
                     if let Some(outcome) = outcome {
                         return Ok(outcome);
                     }
-                    // None means fall through to execution
                 }
-                // Non-interactive: fall through to execution
             }
 
             StepDecision::AutoRun | StepDecision::Run => {
@@ -394,7 +388,6 @@ impl<'a> StepManager<'a> {
             }
         }
 
-        // ── Step-level prompts (template inputs) ──
         if !self.step.output.prompts.is_empty() {
             for prompt_config in &self.step.output.prompts {
                 if context.resolve(&prompt_config.key).is_some() {
@@ -433,7 +426,6 @@ impl<'a> StepManager<'a> {
             }
         }
 
-        // ── Build step context and emit decision to run ──
         let step_ctx = StepContext {
             name: self.step_name,
             command: &self.step.execution.command,
@@ -454,7 +446,6 @@ impl<'a> StepManager<'a> {
             name: self.step_name.to_string(),
         });
 
-        // ── Build workflow state for diagnostic funnel ──
         let workflow_state = {
             let step_refs: Vec<(&str, &ResolvedStep)> = steps
                 .iter()
@@ -480,7 +471,6 @@ impl<'a> StepManager<'a> {
             outcomes: &workflow_state.1,
         };
 
-        // ── Execute step with retry and recovery ──
         let step_number = self.step_number();
         let step_indent = self.step_indent();
         let identity = StepIdentity {
@@ -491,6 +481,8 @@ impl<'a> StepManager<'a> {
         };
         let run_env = StepRunEnv {
             project_root: opts.project_root,
+            workflow_name: opts.workflow_name,
+            log_path: opts.log_path,
             context,
             base_env: opts.base_env,
             process_env: opts.process_env,
@@ -500,6 +492,7 @@ impl<'a> StepManager<'a> {
             dry_run: opts.dry_run,
             interactive: opts.interactive,
             diagnostic_funnel: opts.diagnostic_funnel,
+            run_lock_override: step_overrides.get(self.step_name).and_then(|o| o.run_lock),
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,
@@ -517,7 +510,6 @@ impl<'a> StepManager<'a> {
             },
         )?;
 
-        // ── Emit step completion event ──
         let duration_ms = exec_result.result.duration.as_millis() as u64;
         match exec_result.result.status() {
             StepStatus::Completed => {
@@ -560,8 +552,6 @@ impl<'a> StepManager<'a> {
                     name: self.step_name.to_string(),
                     reason: reason.clone(),
                 });
-                // Reaching this branch means the step ran and the user chose
-                // to skip during recovery — that's a `Declined` outcome.
                 event_bus.emit(&BivvyEvent::StepOutcome {
                     name: self.step_name.to_string(),
                     outcome: StepOutcomeKind::Declined,
@@ -569,10 +559,26 @@ impl<'a> StepManager<'a> {
                     duration_ms: Some(duration_ms),
                 });
             }
+            StepStatus::Cancelled => {
+                let detail = exec_result
+                    .result
+                    .recovery_detail
+                    .clone()
+                    .or_else(|| Some("Cancelled".to_string()));
+                event_bus.emit(&BivvyEvent::StepOutcome {
+                    name: self.step_name.to_string(),
+                    outcome: StepOutcomeKind::Cancelled,
+                    detail,
+                    duration_ms: Some(duration_ms),
+                });
+            }
             _ => {}
         }
 
-        // ── Determine action ──
+        if exec_result.cancelled {
+            return Ok(StepAction::Cancelled(exec_result.result));
+        }
+
         if exec_result.aborted {
             return Ok(StepAction::Aborted(exec_result.result));
         }

@@ -407,6 +407,7 @@ impl StepDisplay for TerminalStepDisplay {
         let styled_body: String = match status {
             StepStatus::Completed => self.theme.success.apply_to(icon_body).to_string(),
             StepStatus::Failed => self.theme.error.apply_to(icon_body).to_string(),
+            StepStatus::Cancelled => self.theme.warning.apply_to(icon_body).to_string(),
             StepStatus::Skipped => self.theme.dim.apply_to(icon_body).to_string(),
             StepStatus::Pending | StepStatus::Running => {
                 self.theme.dim.apply_to(icon_body).to_string()

@@ -347,7 +347,7 @@ fn default_auto_update() -> bool {
     true
 }
 
-fn is_false(v: &bool) -> bool {
+pub(crate) fn is_false(v: &bool) -> bool {
     !v
 }
 
@@ -483,6 +483,11 @@ pub struct BehaviorConfig {
     /// `--force` on every run. Preconditions still apply.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+
+    /// Hold a worktree run lock while this step runs so active runs can be
+    /// detected by `bivvy status` and stopped immediately by `bivvy cancel`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_lock: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -497,6 +502,7 @@ impl Default for BehaviorConfig {
             sensitive: false,
             rerun_window: None,
             force: false,
+            run_lock: false,
         }
     }
 }
@@ -873,6 +879,10 @@ pub struct StepOverride {
     /// Override rerun_window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerun_window: Option<String>,
+
+    /// Override run_lock flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_lock: Option<bool>,
 }
 
 /// Workflow-level settings overrides
@@ -1210,6 +1220,10 @@ pub struct StepEnvironmentOverride {
     /// Override rerun_window
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerun_window: Option<String>,
+
+    /// Override run_lock
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_lock: Option<bool>,
 }
 
 impl BivvyConfig {

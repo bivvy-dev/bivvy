@@ -83,6 +83,7 @@ pub enum StepStatus {
     Success,
     Failed,
     Skipped,
+    Cancelled,
     NeverRun,
 }
 

@@ -21,6 +21,8 @@ pub enum StatusKind {
     Running,
     /// Operation is blocked (dependency failed).
     Blocked,
+    /// Operation was cancelled while running.
+    Cancelled,
     /// Non-fatal warning.
     Warning,
 }
@@ -35,6 +37,7 @@ impl StatusKind {
             Self::Pending => "◌",
             Self::Running => "◆",
             Self::Blocked => "⊘",
+            Self::Cancelled => "⊗",
             Self::Warning => "⚠",
         }
     }
@@ -48,6 +51,7 @@ impl StatusKind {
             Self::Pending => "[pending]",
             Self::Running => "[run]",
             Self::Blocked => "[blocked]",
+            Self::Cancelled => "[cancelled]",
             Self::Warning => "[warn]",
         }
     }
@@ -62,6 +66,7 @@ impl StatusKind {
             Self::Pending => theme.dim.apply_to(icon).to_string(),
             Self::Running => theme.info.apply_to(icon).to_string(),
             Self::Blocked => theme.warning.apply_to(icon).to_string(),
+            Self::Cancelled => theme.warning.apply_to(icon).to_string(),
             Self::Warning => theme.warning.apply_to(icon).to_string(),
         }
     }
@@ -83,6 +88,7 @@ impl From<crate::state::StepStatus> for StatusKind {
             crate::state::StepStatus::Success => Self::Success,
             crate::state::StepStatus::Failed => Self::Failed,
             crate::state::StepStatus::Skipped => Self::Skipped,
+            crate::state::StepStatus::Cancelled => Self::Cancelled,
             crate::state::StepStatus::NeverRun => Self::Pending,
         }
     }
@@ -96,6 +102,7 @@ impl From<crate::steps::StepStatus> for StatusKind {
             crate::steps::StepStatus::Completed => Self::Success,
             crate::steps::StepStatus::Failed => Self::Failed,
             crate::steps::StepStatus::Skipped => Self::Skipped,
+            crate::steps::StepStatus::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -122,6 +129,7 @@ mod tests {
         assert_eq!(StatusKind::Pending.icon(), "◌");
         assert_eq!(StatusKind::Running.icon(), "◆");
         assert_eq!(StatusKind::Blocked.icon(), "⊘");
+        assert_eq!(StatusKind::Cancelled.icon(), "⊗");
         assert_eq!(StatusKind::Warning.icon(), "⚠");
     }
 
@@ -133,6 +141,7 @@ mod tests {
         assert_eq!(StatusKind::Pending.bracketed(), "[pending]");
         assert_eq!(StatusKind::Running.bracketed(), "[run]");
         assert_eq!(StatusKind::Blocked.bracketed(), "[blocked]");
+        assert_eq!(StatusKind::Cancelled.bracketed(), "[cancelled]");
         assert_eq!(StatusKind::Warning.bracketed(), "[warn]");
     }
 
@@ -146,6 +155,7 @@ mod tests {
             StatusKind::Pending,
             StatusKind::Running,
             StatusKind::Blocked,
+            StatusKind::Cancelled,
             StatusKind::Warning,
         ] {
             let styled = kind.styled(&theme);
@@ -178,6 +188,10 @@ mod tests {
         assert_eq!(StatusKind::from(StepStatus::Success), StatusKind::Success);
         assert_eq!(StatusKind::from(StepStatus::Failed), StatusKind::Failed);
         assert_eq!(StatusKind::from(StepStatus::Skipped), StatusKind::Skipped);
+        assert_eq!(
+            StatusKind::from(StepStatus::Cancelled),
+            StatusKind::Cancelled
+        );
         assert_eq!(StatusKind::from(StepStatus::NeverRun), StatusKind::Pending);
     }
 
@@ -190,6 +204,10 @@ mod tests {
         assert_eq!(StatusKind::from(StepStatus::Completed), StatusKind::Success);
         assert_eq!(StatusKind::from(StepStatus::Failed), StatusKind::Failed);
         assert_eq!(StatusKind::from(StepStatus::Skipped), StatusKind::Skipped);
+        assert_eq!(
+            StatusKind::from(StepStatus::Cancelled),
+            StatusKind::Cancelled
+        );
     }
 
     #[test]
@@ -213,13 +231,13 @@ mod tests {
             StatusKind::Pending,
             StatusKind::Running,
             StatusKind::Blocked,
+            StatusKind::Cancelled,
             StatusKind::Warning,
         ]
         .iter()
         .map(|k| k.icon())
         .collect();
 
-        // Warning and Blocked can share ⚠/⊘ — just ensure Success, Failed, etc. are distinct
         let mut unique = icons.clone();
         unique.sort();
         unique.dedup();
@@ -235,6 +253,7 @@ mod tests {
             StatusKind::Pending,
             StatusKind::Running,
             StatusKind::Blocked,
+            StatusKind::Cancelled,
             StatusKind::Warning,
         ]
         .iter()

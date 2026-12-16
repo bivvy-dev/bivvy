@@ -29,6 +29,12 @@ bivvy status --step=name
 bivvy status --env ci
 ```
 
+Check only whether a locked run is active in this worktree.
+
+```bash
+bivvy status --active --json
+```
+
 ## Arguments
 
 | Argument | Description |
@@ -39,6 +45,8 @@ bivvy status --env ci
 
 | Flag | Description |
 |------|-------------|
+| `--active` | Report only whether a locked run is active in this worktree |
+| `-w, --workflow <NAME>` | Filter status for a specific workflow |
 | `--json` | Output status as JSON instead of styled text |
 | `--step <name>` | Show status for a specific step only |
 | `--env <ENV>` | Check status for a specific environment |
@@ -95,6 +103,8 @@ statuses.
 |--------|---------|
 | `✓` | Success - step completed successfully |
 | `✗` | Failed - last run failed |
+| `⊗` | Cancelled - last run was cancelled before finishing |
+| `◆` | Running - step currently holds the worktree run lock |
 | `◌` | Pending - step hasn't been executed yet |
 | `⊘` | Skipped - step is excluded in the current environment |
 
@@ -181,10 +191,11 @@ bivvy status --json
 }
 ```
 
-The top-level keys are `app_name`, `environment`, `steps`, and (only when
-the config declares any `requires:` entries) `requirements`. There is no
-top-level `last_run` field — per-step `last_run` and `duration_ms` are only
-emitted on steps that have run before.
+The top-level keys are `app_name`, `environment`, `active_run`, `steps`, and (only when
+the config declares any `requires:` entries) `requirements`. `active_run` is `null`
+when idle, or an object with `pid`, `workflow`, `step`, `tree`, `started_at`, and
+`worktree` while a locked step is running. Per-step `last_run` and `duration_ms`
+are only emitted on steps that have run before.
 
 When targeting a workflow (`bivvy status <workflow> --json`), a top-level
 `workflow` object is included with `name` and nested `steps` entries (where
@@ -193,8 +204,38 @@ When running `bivvy status --json` without a workflow argument on a config
 that uses workflow inclusion, a top-level `workflows` array is included with
 the same nested structure.
 
-Step statuses in JSON are: `"success"`, `"failed"`, `"pending"`, or
+Step statuses in JSON are: `"success"`, `"failed"`, `"cancelled"`, `"pending"`, or
 `"skipped"`. Steps that the active environment excludes are reported with
 `"status": "skipped"` and a `"reason"` string explaining the exclusion
 (e.g. `"skipped in development"`). Requirement statuses are: `"satisfied"`,
 `"warning"`, `"missing"`, or `"unknown"`, with an optional `"detail"` field.
+
+## Checking for an Active Run
+
+Use `--active` with `--json` when a hook or script needs to check whether a locked run is active in the current worktree without loading project configuration.
+
+```bash
+bivvy status --active --json
+```
+
+When a locked step is running:
+
+```json
+{
+  "active": true,
+  "pid": 12345,
+  "workflow": "commit-check",
+  "step": "test-suite",
+  "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+  "started_at": "2026-12-16T06:46:27+00:00",
+  "worktree": "/path/to/worktree"
+}
+```
+
+When no locked run is active (or only a stale lock from a crashed process exists):
+
+```json
+{
+  "active": false
+}
+```

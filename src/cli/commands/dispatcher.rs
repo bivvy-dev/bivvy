@@ -105,6 +105,10 @@ impl CommandDispatcher {
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
+            Some(Commands::Cancel(args)) => {
+                let cmd = super::cancel::CancelCommand::new(&self.project_root, args.clone());
+                cmd.execute(ui)
+            }
             Some(Commands::Init(args)) => {
                 let cmd = super::init::InitCommand::new(&self.project_root, args.clone());
                 cmd.execute(ui)

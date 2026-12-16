@@ -169,6 +169,7 @@ Overridable fields:
 | `tools` | System requirements (alias `requires`) |
 | `retry` | Retry attempts |
 | `rerun_window` | How long a successful run counts as satisfied |
+| `run_lock` | Hold the worktree run lock while the step runs |
 
 ## Provided requirements
 

@@ -6,11 +6,13 @@
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::error::{BivvyError, Result};
-use crate::shell::{execute, execute_streaming, CommandOptions, OutputCallback};
+use crate::runner::run_lock::{CancelSignalGuard, RunLockGuard};
+use crate::shell::{execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook};
 use crate::steps::resolved::ResolvedStep;
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Status of a step in the workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub enum StepStatus {
 
     /// Step was skipped (already complete or dependency failed).
     Skipped,
+
+    /// Step was cancelled while running.
+    Cancelled,
 }
 
 impl StepStatus {
@@ -36,7 +41,10 @@ impl StepStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            StepStatus::Completed | StepStatus::Failed | StepStatus::Skipped
+            StepStatus::Completed
+                | StepStatus::Failed
+                | StepStatus::Skipped
+                | StepStatus::Cancelled
         )
     }
 
@@ -48,6 +56,7 @@ impl StepStatus {
             StepStatus::Completed => '✓',
             StepStatus::Failed => '✗',
             StepStatus::Skipped => '⊘',
+            StepStatus::Cancelled => '⊗',
         }
     }
 
@@ -63,6 +72,7 @@ impl StepStatus {
             StepStatus::Completed => "Completed",
             StepStatus::Failed => "Failed",
             StepStatus::Skipped => "Skipped",
+            StepStatus::Cancelled => "Cancelled",
         }
     }
 }
@@ -75,6 +85,7 @@ impl std::fmt::Display for StepStatus {
             StepStatus::Completed => "completed",
             StepStatus::Failed => "failed",
             StepStatus::Skipped => "skipped",
+            StepStatus::Cancelled => "cancelled",
         };
         write!(f, "{}", s)
     }
@@ -98,6 +109,15 @@ pub struct StepResult {
     /// Whether step was skipped (already complete).
     pub skipped: bool,
 
+    /// Whether step was cancelled before completing.
+    pub cancelled: bool,
+
+    /// Lock ID associated with a cancelled locked step, acknowledged after
+    /// state and event logs are flushed.
+    pub cancel_lock_id: Option<String>,
+
+    pub(crate) cancel_signal_guard: Option<CancelSignalGuard>,
+
     /// Completion check result (if run).
     pub check_result: Option<CheckResult>,
 
@@ -120,6 +140,9 @@ impl StepResult {
             duration: Duration::ZERO,
             exit_code: None,
             skipped: true,
+            cancelled: false,
+            cancel_lock_id: None,
+            cancel_signal_guard: None,
             check_result: Some(check_result),
             error: None,
             output: None,
@@ -129,7 +152,7 @@ impl StepResult {
 
     /// Create a check-passed result (check passed, step didn't need to run).
     ///
-    /// Unlike `skipped`, this records as a successful completion — dependents
+    /// Unlike `skipped`, this records as a successful completion - dependents
     /// should proceed, and the summary shows ✓ instead of ○.
     pub fn check_passed(name: &str, check_result: CheckResult) -> Self {
         Self {
@@ -138,6 +161,9 @@ impl StepResult {
             duration: Duration::ZERO,
             exit_code: None,
             skipped: false,
+            cancelled: false,
+            cancel_lock_id: None,
+            cancel_signal_guard: None,
             check_result: Some(check_result),
             error: None,
             output: None,
@@ -158,6 +184,9 @@ impl StepResult {
             duration,
             exit_code,
             skipped: false,
+            cancelled: false,
+            cancel_lock_id: None,
+            cancel_signal_guard: None,
             check_result: None,
             error: None,
             output,
@@ -173,6 +202,9 @@ impl StepResult {
             duration,
             exit_code: None,
             skipped: false,
+            cancelled: false,
+            cancel_lock_id: None,
+            cancel_signal_guard: None,
             check_result: None,
             error: Some(error),
             output,
@@ -180,9 +212,39 @@ impl StepResult {
         }
     }
 
+    /// Create a cancelled result.
+    pub fn cancelled(
+        name: &str,
+        duration: Duration,
+        detail: Option<String>,
+        cancel_lock_id: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            success: false,
+            duration,
+            exit_code: None,
+            skipped: false,
+            cancelled: true,
+            cancel_lock_id,
+            cancel_signal_guard: None,
+            check_result: None,
+            error: None,
+            output: None,
+            recovery_detail: detail,
+        }
+    }
+
+    pub(crate) fn with_cancel_signal_guard(mut self, guard: Option<CancelSignalGuard>) -> Self {
+        self.cancel_signal_guard = guard;
+        self
+    }
+
     /// Get the status of this result.
     pub fn status(&self) -> StepStatus {
-        if self.skipped {
+        if self.cancelled {
+            StepStatus::Cancelled
+        } else if self.skipped {
             StepStatus::Skipped
         } else if self.success {
             StepStatus::Completed
@@ -224,6 +286,9 @@ impl StepResult {
                 let error = self.error.as_deref().unwrap_or("unknown error");
                 format!("{} {} - {}", status.display_char(), self.name, error)
             }
+            StepStatus::Cancelled => {
+                format!("{} {} (cancelled)", status.display_char(), self.name)
+            }
             _ => format!("{} {}", status.display_char(), self.name),
         }
     }
@@ -258,6 +323,15 @@ pub struct ExecutionOptions {
 
     /// Additional secret patterns to mask.
     pub secret_patterns: Vec<String>,
+
+    /// Workflow name recorded in the worktree run lock when enabled.
+    pub run_lock_workflow: Option<String>,
+
+    /// Session JSONL log path recorded in the worktree run lock when enabled.
+    pub run_lock_log_path: Option<PathBuf>,
+
+    /// Optional workflow-level override for the step's `run_lock` flag.
+    pub run_lock_override: Option<bool>,
 }
 
 /// Build the merged environment a step will run with.
@@ -319,22 +393,14 @@ pub fn execute_step(
     options: &ExecutionOptions,
     output_callback: Option<OutputCallback>,
 ) -> Result<StepResult> {
-    // Create step-scoped context with template inputs
     let context = &context.with_step_inputs(&step.inputs);
-
-    // Note: Check evaluation and precondition evaluation
-    // are handled by the orchestrator BEFORE calling execute_step().
-    // The executor only executes — it does not make run/skip decisions.
 
     let env = build_step_env(step, project_root, base_env, process_env)?;
 
-    // Make the resolved env available for ${VAR} interpolation in
-    // command/hook strings.
     let mut ctx_with_env = context.clone();
     ctx_with_env.env = env.clone();
     let context = &ctx_with_env;
 
-    // Dry run mode
     if options.dry_run {
         let display = if step.behavior.sensitive {
             "Would run: [SENSITIVE]".to_string()
@@ -350,10 +416,8 @@ pub fn execute_step(
         ));
     }
 
-    // Resolve command with interpolation
     let command = resolve_string(&step.execution.command, context)?;
 
-    // Guard against empty commands
     if command.trim().is_empty() {
         return Err(BivvyError::StepExecutionError {
             step: step.name.clone(),
@@ -361,27 +425,75 @@ pub fn execute_step(
         });
     }
 
-    // Execute before hooks
+    let step_start = Instant::now();
+    let use_run_lock =
+        options.run_lock_override.unwrap_or(step.behavior.run_lock) && !options.dry_run;
+    let lock_guard = if use_run_lock {
+        let workflow_name = options.run_lock_workflow.as_deref().unwrap_or("default");
+        let guard = RunLockGuard::acquire(
+            project_root,
+            workflow_name,
+            &step.name,
+            options.run_lock_log_path.clone(),
+        )?;
+        Some(Arc::new(Mutex::new(guard)))
+    } else {
+        None
+    };
+
+    let spawn_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let spawn_hook = lock_guard
+        .as_ref()
+        .map(|guard| make_spawn_hook(guard, &spawn_error));
+
     for hook in &step.hooks.before {
+        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+            return Ok(cancelled);
+        }
         let hook_cmd = resolve_string(hook, context)?;
-        execute_hook(&hook_cmd, project_root, &env)?;
+        let hook_result = execute_hook(
+            &hook_cmd,
+            project_root,
+            &env,
+            use_run_lock,
+            spawn_hook.clone(),
+        );
+        clear_guard_child(&lock_guard);
+        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+            return Ok(cancelled);
+        }
+        take_spawn_error(&spawn_error, &step.name)?;
+        hook_result?;
     }
 
-    // Execute main command
+    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+        return Ok(cancelled);
+    }
+
     let cmd_options = CommandOptions {
         cwd: Some(project_root.to_path_buf()),
         env: env.clone(),
         capture_stdout: options.capture_output || output_callback.is_none(),
         capture_stderr: options.capture_output || output_callback.is_none(),
         stdin_null: true,
+        isolate_process_group: use_run_lock,
+        on_spawn: spawn_hook.clone(),
         ..Default::default()
     };
 
-    let result = if let Some(callback) = output_callback {
-        execute_streaming(&command, &cmd_options, callback)?
+    let cmd_result = if let Some(callback) = output_callback {
+        execute_streaming(&command, &cmd_options, callback)
     } else {
-        execute(&command, &cmd_options)?
+        execute(&command, &cmd_options)
     };
+    clear_guard_child(&lock_guard);
+
+    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+        return Ok(cancelled);
+    }
+    take_spawn_error(&spawn_error, &step.name)?;
+
+    let result = cmd_result?;
 
     if !result.success {
         return Ok(StepResult::failure(
@@ -392,10 +504,28 @@ pub fn execute_step(
         ));
     }
 
-    // Execute after hooks
     for hook in &step.hooks.after {
+        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+            return Ok(cancelled);
+        }
         let hook_cmd = resolve_string(hook, context)?;
-        execute_hook(&hook_cmd, project_root, &env)?;
+        let hook_result = execute_hook(
+            &hook_cmd,
+            project_root,
+            &env,
+            use_run_lock,
+            spawn_hook.clone(),
+        );
+        clear_guard_child(&lock_guard);
+        if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+            return Ok(cancelled);
+        }
+        take_spawn_error(&spawn_error, &step.name)?;
+        hook_result?;
+    }
+
+    if let Some(cancelled) = check_cancelled(&lock_guard, &step.name, step_start) {
+        return Ok(cancelled);
     }
 
     Ok(StepResult::success(
@@ -410,12 +540,113 @@ pub fn execute_step(
     ))
 }
 
-fn execute_hook(command: &str, cwd: &Path, env: &HashMap<String, String>) -> Result<()> {
+fn make_spawn_hook(
+    guard: &Arc<Mutex<RunLockGuard>>,
+    spawn_error: &Arc<Mutex<Option<String>>>,
+) -> SpawnHook {
+    let guard = Arc::clone(guard);
+    let spawn_error = Arc::clone(spawn_error);
+    SpawnHook::new(move |child_pid: u32| {
+        let mut locked = match guard.lock() {
+            Ok(g) => g,
+            Err(err) => {
+                tracing::warn!(
+                    "Run lock guard mutex poisoned while registering child {child_pid}: {err}"
+                );
+                if let Ok(mut slot) = spawn_error.lock() {
+                    *slot = Some(format!(
+                        "run lock state poisoned while tracking child {child_pid}"
+                    ));
+                }
+                return false;
+            }
+        };
+        let pgid = cfg!(unix).then_some(child_pid);
+        if let Err(err) = locked.register_child(child_pid, pgid) {
+            tracing::warn!(
+                "Failed to record child pid {child_pid} in run lock {}: {err}",
+                locked.path().display()
+            );
+            if let Ok(mut slot) = spawn_error.lock() {
+                *slot = Some(format!("failed to record child process in run lock: {err}"));
+            }
+            return false;
+        }
+        !locked.is_cancelled()
+    })
+}
+
+fn take_spawn_error(spawn_error: &Arc<Mutex<Option<String>>>, step_name: &str) -> Result<()> {
+    let message = match spawn_error.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(err) => Some(format!("run lock spawn error mutex poisoned: {err}")),
+    };
+    if let Some(message) = message {
+        return Err(BivvyError::StepExecutionError {
+            step: step_name.to_string(),
+            message,
+        });
+    }
+    Ok(())
+}
+
+fn clear_guard_child(guard: &Option<Arc<Mutex<RunLockGuard>>>) {
+    if let Some(ref g) = guard {
+        match g.lock() {
+            Ok(mut locked) => locked.clear_child(),
+            Err(err) => {
+                tracing::warn!("Run lock guard mutex poisoned while clearing child: {err}");
+            }
+        }
+    }
+}
+
+fn check_cancelled(
+    guard: &Option<Arc<Mutex<RunLockGuard>>>,
+    step_name: &str,
+    step_start: Instant,
+) -> Option<StepResult> {
+    let g = guard.as_ref()?;
+    let mut locked = match g.lock() {
+        Ok(locked) => locked,
+        Err(err) => {
+            tracing::warn!(
+                "Run lock guard mutex poisoned while checking cancellation for step '{step_name}': {err}"
+            );
+            return None;
+        }
+    };
+    if locked.is_cancelled() {
+        let signal_guard = locked.take_signal_guard();
+        Some(
+            StepResult::cancelled(
+                step_name,
+                step_start.elapsed(),
+                Some("Cancelled".to_string()),
+                Some(locked.lock_id().to_string()),
+            )
+            .with_cancel_signal_guard(signal_guard),
+        )
+    } else {
+        None
+    }
+}
+
+fn execute_hook(
+    command: &str,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    isolate_process_group: bool,
+    on_spawn: Option<SpawnHook>,
+) -> Result<()> {
     let options = CommandOptions {
         cwd: Some(cwd.to_path_buf()),
         env: env.clone(),
         capture_stdout: true,
         capture_stderr: true,
+        stdin_null: true,
+        isolate_process_group,
+        on_spawn,
         ..Default::default()
     };
 
@@ -1089,5 +1320,156 @@ mod tests {
             .output
             .unwrap()
             .contains("cargo set-version --bump patch"),);
+    }
+
+    #[test]
+    fn cancelled_step_status_and_result_properties() {
+        assert!(StepStatus::Cancelled.is_terminal());
+        assert_eq!(StepStatus::Cancelled.display_char(), '⊗');
+        assert_eq!(StepStatus::Cancelled.label(), "Cancelled");
+        assert_eq!(format!("{}", StepStatus::Cancelled), "cancelled");
+
+        let result = StepResult::cancelled(
+            "test-suite",
+            Duration::from_millis(25),
+            Some("Cancelled".to_string()),
+            Some("lock123".to_string()),
+        );
+        assert_eq!(result.status(), StepStatus::Cancelled);
+        assert!(!result.success);
+        assert!(!result.skipped);
+        assert!(result.cancelled);
+        assert!(result.actually_executed());
+        assert!(result.summary_line().contains("cancelled"));
+    }
+
+    fn file_exists_cmd(path: &Path, expected: bool) -> String {
+        #[cfg(unix)]
+        {
+            if expected {
+                format!("test -f '{}'", path.display())
+            } else {
+                format!("test ! -e '{}'", path.display())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if expected {
+                format!("if not exist \"{}\" exit 1", path.display())
+            } else {
+                format!("if exist \"{}\" exit 1", path.display())
+            }
+        }
+    }
+
+    #[test]
+    fn execute_step_with_run_lock_creates_and_removes_lock() {
+        let temp = TempDir::new().unwrap();
+        let lock_file = crate::runner::run_lock_path(temp.path());
+        let mut step = make_step(&file_exists_cmd(&lock_file, true));
+        step.behavior.run_lock = true;
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            run_lock_workflow: Some("commit-check".to_string()),
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(!lock_file.exists());
+    }
+
+    #[test]
+    fn execute_step_run_lock_override_enables_lock_on_unlocked_step() {
+        let temp = TempDir::new().unwrap();
+        let lock_file = crate::runner::run_lock_path(temp.path());
+        let mut step = make_step(&file_exists_cmd(&lock_file, true));
+        step.behavior.run_lock = false;
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            run_lock_workflow: Some("commit-check".to_string()),
+            run_lock_override: Some(true),
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(!lock_file.exists());
+    }
+
+    #[test]
+    fn execute_step_run_lock_override_disables_lock_on_locked_step() {
+        let temp = TempDir::new().unwrap();
+        let lock_file = crate::runner::run_lock_path(temp.path());
+        let mut step = make_step(&file_exists_cmd(&lock_file, false));
+        step.behavior.run_lock = true;
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            run_lock_workflow: Some("commit-check".to_string()),
+            run_lock_override: Some(false),
+            ..Default::default()
+        };
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(!lock_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_step_unlocked_hook_receives_null_stdin() {
+        let temp = TempDir::new().unwrap();
+        let mut step = make_step("true");
+        step.behavior.run_lock = false;
+        step.hooks.before = vec!["if read line; then exit 1; fi".to_string()];
+
+        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions::default();
+
+        let result = execute_step(
+            &step,
+            temp.path(),
+            &ctx,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.success);
     }
 }

@@ -149,4 +149,4 @@ identifies errors and generates fix suggestions.
 | 0 | All steps completed successfully |
 | 1 | One or more steps failed |
 | 2 | Configuration not found |
-| 130 | Interrupted (Ctrl+C) |
+| 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

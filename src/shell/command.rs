@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,31 @@ impl CommandResult {
     }
 }
 
+/// Callback invoked right after a child shell process spawns.
+///
+/// Receives the spawned child's process ID and returns `true` to continue
+/// waiting or `false` if cancellation was already requested and the child
+/// should be terminated immediately.
+#[derive(Clone)]
+pub struct SpawnHook(Arc<dyn Fn(u32) -> bool + Send + Sync>);
+
+impl SpawnHook {
+    /// Wrap a spawn callback closure.
+    pub fn new(callback: impl Fn(u32) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    fn notify(&self, pid: u32) -> bool {
+        (self.0)(pid)
+    }
+}
+
+impl std::fmt::Debug for SpawnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpawnHook(..)")
+    }
+}
+
 /// Options for command execution.
 #[derive(Debug, Clone, Default)]
 pub struct CommandOptions {
@@ -122,6 +147,14 @@ pub struct CommandOptions {
 
     /// Timeout in seconds (None = no timeout).
     pub timeout: Option<u64>,
+
+    /// Start the child in its own session and process group on Unix so the
+    /// entire child process tree can be terminated as a unit without touching
+    /// the controlling terminal.
+    pub isolate_process_group: bool,
+
+    /// Optional callback notified with the child PID immediately after spawn.
+    pub on_spawn: Option<SpawnHook>,
 }
 
 /// Output line from command execution.
@@ -164,30 +197,16 @@ pub fn execute(command: &str, options: &CommandOptions) -> Result<CommandResult>
     cmd.arg(shell_flag);
     cmd.arg(command);
 
-    // Run the child in bivvy's own process group. An earlier attempt
-    // moved the child into its own group via `Command::process_group(0)`
-    // (commit a19bdae) to keep zsh's job control from reclaiming the
-    // foreground when the child exits. That fix exposed a worse hang:
-    // commands whose process trees touch the controlling terminal
-    // (notably `cargo test`, where libtest or its child binaries make
-    // a transient `tcsetpgrp` call and then the temporary foreground
-    // pgid dies) leave every member of the now-background child group
-    // permanently SIGTTOU-stopped. Sharing bivvy's pgroup keeps the
-    // child in the foreground for the duration of its run, and the
-    // `claim_foreground` call after wait still re-asserts ownership
-    // for the zsh edge case.
+    apply_process_group_isolation(&mut cmd, options.isolate_process_group);
 
-    // Set working directory
     if let Some(cwd) = &options.cwd {
         cmd.current_dir(cwd);
     }
 
-    // Set environment
     for (key, value) in &options.env {
         cmd.env(key, value);
     }
 
-    // Configure stdio
     if options.stdin_null {
         cmd.stdin(Stdio::null());
     }
@@ -204,14 +223,22 @@ pub fn execute(command: &str, options: &CommandOptions) -> Result<CommandResult>
         cmd.stderr(Stdio::inherit());
     }
 
-    // Execute
-    let output = cmd.output().map_err(|e| BivvyError::CommandFailed {
+    let mut child = cmd.spawn().map_err(|e| BivvyError::CommandFailed {
         command: command.to_string(),
         code: None,
         source: Some(e),
     })?;
 
-    // Re-claim foreground after the child's process group exits.
+    notify_spawn_or_terminate(&mut child, options);
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| BivvyError::CommandFailed {
+            command: command.to_string(),
+            code: None,
+            source: Some(e),
+        })?;
+
     #[cfg(unix)]
     claim_foreground();
 
@@ -299,18 +326,7 @@ pub fn execute_streaming(
     cmd.arg(shell_flag);
     cmd.arg(command);
 
-    // Run the child in bivvy's own process group. An earlier attempt
-    // moved the child into its own group via `Command::process_group(0)`
-    // (commit a19bdae) to keep zsh's job control from reclaiming the
-    // foreground when the child exits. That fix exposed a worse hang:
-    // commands whose process trees touch the controlling terminal
-    // (notably `cargo test`, where libtest or its child binaries make
-    // a transient `tcsetpgrp` call and then the temporary foreground
-    // pgid dies) leave every member of the now-background child group
-    // permanently SIGTTOU-stopped. Sharing bivvy's pgroup keeps the
-    // child in the foreground for the duration of its run, and the
-    // `claim_foreground` call after wait still re-asserts ownership
-    // for the zsh edge case.
+    apply_process_group_isolation(&mut cmd, options.isolate_process_group);
 
     if let Some(cwd) = &options.cwd {
         cmd.current_dir(cwd);
@@ -333,6 +349,8 @@ pub fn execute_streaming(
         source: Some(e),
     })?;
 
+    notify_spawn_or_terminate(&mut child, options);
+
     let stdout = child
         .stdout
         .take()
@@ -346,7 +364,6 @@ pub fn execute_streaming(
     let tx_stdout = tx.clone();
     let tx_stderr = tx;
 
-    // Spawn threads to read stdout and stderr
     let stdout_handle = thread::spawn(move || {
         let reader = BufReader::new(stdout);
         let mut output = String::new();
@@ -369,7 +386,6 @@ pub fn execute_streaming(
         output
     });
 
-    // Process output through sink
     for line in rx {
         callback.write_line(line);
     }
@@ -383,7 +399,6 @@ pub fn execute_streaming(
         source: Some(e),
     })?;
 
-    // Re-claim foreground after the child's process group exits.
     #[cfg(unix)]
     claim_foreground();
 
@@ -402,6 +417,41 @@ pub fn execute_streaming(
             stderr_output,
             duration,
         ))
+    }
+}
+
+fn apply_process_group_isolation(cmd: &mut Command, isolate: bool) {
+    #[cfg(unix)]
+    if isolate {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cmd, isolate);
+    }
+}
+
+fn notify_spawn_or_terminate(child: &mut std::process::Child, options: &CommandOptions) {
+    if let Some(ref hook) = options.on_spawn {
+        if !hook.notify(child.id()) {
+            #[cfg(unix)]
+            if options.isolate_process_group {
+                crate::runner::run_lock::kill_process_group(child.id());
+            }
+            if let Err(err) = child.kill() {
+                if err.kind() != std::io::ErrorKind::InvalidInput {
+                    tracing::debug!("Failed to terminate child {}: {err}", child.id());
+                }
+            }
+        }
     }
 }
 

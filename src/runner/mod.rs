@@ -11,6 +11,7 @@ pub mod patterns;
 pub mod plan;
 pub mod recovery;
 pub mod rerun_window;
+pub mod run_lock;
 pub mod satisfaction;
 mod step_manager;
 pub mod telemetry;
@@ -19,6 +20,10 @@ pub mod workflow;
 pub use dependency::{DependencyGraph, DependencyGraphBuilder, SkipBehavior};
 pub use plan::{build_execution_plan, ExecutionPlan};
 pub use rerun_window::RerunWindow;
+pub use run_lock::{
+    acknowledge_cancellation, cancel_active_run, capture_starting_tree, inspect_active_run,
+    run_lock_path, CancelOutcome, RunLockGuard, RunLockInfo,
+};
 pub use workflow::{
     RunChannels, RunContext, RunInputs, RunOptions, RunProgress, WorkflowResult, WorkflowRunner,
 };

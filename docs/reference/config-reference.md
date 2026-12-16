@@ -89,6 +89,7 @@ At minimum, a step needs either `command` or `template`.
 | `rerun_window` | string | — | How long a previous run counts as "recent enough" (e.g., `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`) |
 | `sensitive` | bool | `false` | Hide command and suppress output |
 | `force` | bool | `false` | Always re-run, bypassing `check`/`checks`/`satisfied_when` (equivalent to listing the step in `--force` on every run; preconditions still apply) |
+| `run_lock` | bool | `false` | Hold a worktree run lock while the step executes so `bivvy status --active` detects it and `bivvy cancel` can stop it |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |
@@ -202,6 +203,7 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `auto_run` | bool | — | Override step's `auto_run` flag |
 | `prompt_on_rerun` | bool | — | Override step's `prompt_on_rerun` flag |
 | `rerun_window` | string | — | Override step's `rerun_window` |
+| `run_lock` | bool | - | Override step's `run_lock` flag |
 
 > **Note:** The schema also accepts `skip_prompt` (bool) and `required` (bool)
 > for backward compatibility, but these fields are not read by the runner —
@@ -287,6 +289,7 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional — only 
 | `confirm` | bool | Override confirm flag |
 | `auto_run` | bool | Override auto_run flag |
 | `rerun_window` | string | Override rerun window |
+| `run_lock` | bool | Override run_lock flag |
 
 ### Var Definition
 

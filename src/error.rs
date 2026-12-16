@@ -66,6 +66,14 @@ pub enum BivvyError {
     #[error("Untrusted remote config URL: {url}. Use --trust to auto-approve or run interactively to confirm.")]
     UntrustedUrl { url: String },
 
+    /// Another locked run is already active in this worktree.
+    #[error("Another run is active in this worktree (step '{step}' in workflow '{workflow}', pid {pid}). Stop it with 'bivvy cancel' before starting another run.")]
+    RunLocked {
+        step: String,
+        workflow: String,
+        pid: u32,
+    },
+
     /// Shell operation failed (e.g., spawning a debug shell).
     #[error("Shell error: {message}")]
     ShellError { message: String },

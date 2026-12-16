@@ -1,0 +1,569 @@
+//! Process liveness inspection, process-tree termination, and cancel signal guards.
+
+#[cfg(unix)]
+use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::Mutex;
+
+#[cfg(unix)]
+static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+static CANCEL_SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+static SIGNAL_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+struct SavedSignals {
+    sigterm: libc::sigaction,
+    sigint: libc::sigaction,
+}
+
+#[cfg(unix)]
+static SAVED_SIGNALS: Mutex<Option<SavedSignals>> = Mutex::new(None);
+
+#[cfg(unix)]
+extern "C" fn handle_cancel_signal(_sig: libc::c_int) {
+    CANCEL_SIGNALLED.store(true, Ordering::SeqCst);
+    let pgid = ACTIVE_CHILD_PGID.load(Ordering::SeqCst);
+    if pgid > 1 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Scoped guard that intercepts `SIGTERM` and `SIGINT` while a locked step runs.
+///
+/// Receiving either signal records cancellation and immediately kills the active
+/// child process group so the running step unblocks, removes its lock, and
+/// records itself as cancelled.
+#[derive(Debug)]
+pub struct CancelSignalGuard {
+    _private: (),
+}
+
+impl CancelSignalGuard {
+    /// Install the cancellation signal handler for the lifetime of this guard.
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            let mut saved = SAVED_SIGNALS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_count = SIGNAL_GUARD_COUNT.fetch_add(1, Ordering::SeqCst);
+            if prev_count == 0 {
+                CANCEL_SIGNALLED.store(false, Ordering::SeqCst);
+                ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = handle_cancel_signal as *const () as usize;
+                action.sa_flags = 0;
+                unsafe {
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old_term: libc::sigaction = std::mem::zeroed();
+                    let mut old_int: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(libc::SIGTERM, &action, &mut old_term);
+                    libc::sigaction(libc::SIGINT, &action, &mut old_int);
+                    *saved = Some(SavedSignals {
+                        sigterm: old_term,
+                        sigint: old_int,
+                    });
+                }
+            }
+        }
+        Self { _private: () }
+    }
+}
+
+impl Drop for CancelSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
+            let mut saved = SAVED_SIGNALS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let remaining = SIGNAL_GUARD_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
+            if remaining == 0 {
+                if let Some(prev) = saved.take() {
+                    unsafe {
+                        libc::sigaction(libc::SIGTERM, &prev.sigterm, std::ptr::null_mut());
+                        libc::sigaction(libc::SIGINT, &prev.sigint, std::ptr::null_mut());
+                    }
+                }
+                CANCEL_SIGNALLED.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Record the currently running child process group for immediate signal cleanup.
+pub(crate) fn set_active_child_pgid(pgid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        let value = pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+            .unwrap_or(0);
+        ACTIVE_CHILD_PGID.store(value, Ordering::SeqCst);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Return whether the cancellation signal handler has fired.
+pub(crate) fn is_signal_cancelled() -> bool {
+    #[cfg(unix)]
+    {
+        CANCEL_SIGNALLED.load(Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Return whether the given process ID refers to a live (non-zombie) process.
+pub fn is_process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(raw_pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return !is_zombie(pid);
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.contains(&format!("\"{pid}\""))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after_comm) = stat.rfind(')') {
+                if let Some(state) = stat[after_comm + 1..].trim_start().chars().next() {
+                    return state == 'Z';
+                }
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                stat.trim().starts_with('Z')
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Send `SIGKILL` to an entire Unix process group, ignoring our own group.
+pub fn kill_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pgid) = i32::try_from(pgid) else {
+            return;
+        };
+        if raw_pgid <= 1 {
+            return;
+        }
+        let own_pgid = unsafe { libc::getpgrp() };
+        if raw_pgid == own_pgid {
+            return;
+        }
+        unsafe {
+            libc::kill(-raw_pgid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Send `SIGTERM` to a single process ID.
+pub fn signal_process_term(pid: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return Ok(());
+        };
+        if raw_pid <= 1 || pid == std::process::id() {
+            return Ok(());
+        }
+        let rc = unsafe { libc::kill(raw_pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(err)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Ok(())
+    }
+}
+
+/// Send `SIGKILL` to a single process ID, refusing to kill init or self.
+pub fn kill_process_immediate(pid: u32) {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return;
+        };
+        if raw_pid <= 1 || pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            libc::kill(raw_pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if pid > 1 && pid != std::process::id() {
+            if let Err(err) = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                tracing::warn!("Failed to invoke taskkill for pid {pid}: {err}");
+            }
+        }
+    }
+}
+
+/// Stop every child and descendant process belonging to a locked run immediately.
+pub fn kill_process_tree(root_pid: u32, child_pid: Option<u32>, child_pgid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        let mut roots = vec![root_pid];
+        if let Some(cpid) = child_pid {
+            roots.push(cpid);
+        }
+        let descendants = collect_descendants(&roots, child_pgid);
+        if let Some(pgid) = child_pgid {
+            kill_process_group(pgid);
+        }
+        if let Some(cpid) = child_pid {
+            kill_process_immediate(cpid);
+        }
+        for pid in descendants {
+            if pid != root_pid {
+                kill_process_immediate(pid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(cpid) = child_pid {
+            kill_process_immediate(cpid);
+        } else {
+            let _ = (root_pid, child_pgid);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct ProcEntry {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+}
+
+#[cfg(unix)]
+fn collect_descendants(roots: &[u32], target_pgid: Option<u32>) -> Vec<u32> {
+    let entries = list_processes();
+    descendants_from_entries(&entries, roots, target_pgid, std::process::id())
+}
+
+#[cfg(unix)]
+fn descendants_from_entries(
+    entries: &[ProcEntry],
+    roots: &[u32],
+    target_pgid: Option<u32>,
+    self_pid: u32,
+) -> Vec<u32> {
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut ppid_by_pid: HashMap<u32, u32> = HashMap::new();
+    for entry in entries {
+        children_by_ppid
+            .entry(entry.ppid)
+            .or_default()
+            .push(entry.pid);
+        ppid_by_pid.insert(entry.pid, entry.ppid);
+    }
+
+    let mut protected: HashSet<u32> = HashSet::from([0, 1, self_pid]);
+    let mut cursor = self_pid;
+    while let Some(&parent) = ppid_by_pid.get(&cursor) {
+        if !protected.insert(parent) {
+            break;
+        }
+        cursor = parent;
+    }
+
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for &root in roots {
+        if root > 1 && seen.insert(root) {
+            queue.push_back(root);
+        }
+    }
+
+    if let Some(pgid) = target_pgid {
+        if pgid > 1 {
+            for entry in entries {
+                if entry.pgid == pgid && !protected.contains(&entry.pid) && seen.insert(entry.pid) {
+                    queue.push_back(entry.pid);
+                }
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        if !roots.contains(&pid) && !protected.contains(&pid) {
+            result.push(pid);
+        }
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if !protected.contains(&child) && seen.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    result
+}
+
+#[cfg(unix)]
+fn list_processes() -> Vec<ProcEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut entries = Vec::new();
+        if let Ok(read_dir) = std::fs::read_dir("/proc") {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                    if let Some(parsed) = parse_linux_proc_stat(pid, &stat) {
+                        entries.push(parsed);
+                    }
+                }
+            }
+        }
+        entries
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,pgid="])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                parse_ps_output(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parse_ps_output(text: &str) -> Vec<ProcEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse().ok()?;
+            let ppid = parts.next()?.parse().ok()?;
+            let pgid = parts.next()?.parse().ok()?;
+            Some(ProcEntry { pid, ppid, pgid })
+        })
+        .collect()
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn parse_linux_proc_stat(pid: u32, stat: &str) -> Option<ProcEntry> {
+    let after_comm = stat.rfind(')')?;
+    let mut fields = stat[after_comm + 1..].split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgid = fields.next()?.parse().ok()?;
+    Some(ProcEntry { pid, ppid, pgid })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_process_is_alive() {
+        assert!(is_process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn invalid_pids_are_not_alive() {
+        assert!(!is_process_alive(0));
+        assert!(!is_process_alive(u32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_child_is_not_alive() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait().unwrap();
+        assert!(!is_process_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendants_from_entries_finds_nested_children_and_pgid_members() {
+        let entries = vec![
+            ProcEntry {
+                pid: 100,
+                ppid: 1,
+                pgid: 100,
+            },
+            ProcEntry {
+                pid: 101,
+                ppid: 100,
+                pgid: 101,
+            },
+            ProcEntry {
+                pid: 102,
+                ppid: 101,
+                pgid: 101,
+            },
+            ProcEntry {
+                pid: 103,
+                ppid: 1,
+                pgid: 101,
+            },
+            ProcEntry {
+                pid: 200,
+                ppid: 1,
+                pgid: 200,
+            },
+            ProcEntry {
+                pid: 201,
+                ppid: 200,
+                pgid: 200,
+            },
+        ];
+
+        let descendants = descendants_from_entries(&entries, &[100], Some(101), 201);
+        assert!(descendants.contains(&101));
+        assert!(descendants.contains(&102));
+        assert!(descendants.contains(&103));
+        assert!(!descendants.contains(&100));
+        assert!(!descendants.contains(&200));
+        assert!(!descendants.contains(&201));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendants_never_includes_self_or_ancestors() {
+        let entries = vec![
+            ProcEntry {
+                pid: 10,
+                ppid: 1,
+                pgid: 10,
+            },
+            ProcEntry {
+                pid: 20,
+                ppid: 10,
+                pgid: 10,
+            },
+            ProcEntry {
+                pid: 30,
+                ppid: 20,
+                pgid: 10,
+            },
+            ProcEntry {
+                pid: 40,
+                ppid: 10,
+                pgid: 10,
+            },
+        ];
+
+        let descendants = descendants_from_entries(&entries, &[10], Some(10), 30);
+        assert!(!descendants.contains(&30));
+        assert!(!descendants.contains(&20));
+        assert!(!descendants.contains(&10));
+        assert!(descendants.contains(&40));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn parse_ps_output_parses_columns() {
+        let parsed = parse_ps_output("  101   100   101\n  102 101 101\nbad line\n");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].pid, 101);
+        assert_eq!(parsed[0].ppid, 100);
+        assert_eq!(parsed[0].pgid, 101);
+        assert_eq!(parsed[1].pid, 102);
+    }
+
+    #[test]
+    fn cancel_signal_guard_installs_and_restores() {
+        let _guard1 = CancelSignalGuard::install();
+        let _guard2 = CancelSignalGuard::install();
+        set_active_child_pgid(Some(99999));
+        set_active_child_pgid(None);
+        assert!(!is_signal_cancelled());
+    }
+}

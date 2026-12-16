@@ -86,6 +86,9 @@ struct LogLastRun {
     success: bool,
     /// Whether the user aborted.
     aborted: bool,
+    /// Whether the run was cancelled before finishing.
+    #[serde(skip_serializing_if = "crate::config::schema::is_false")]
+    cancelled: bool,
     /// Number of steps that ran (from `WorkflowCompleted.steps_run`).
     steps_run_count: usize,
     /// Number of steps skipped (from `WorkflowCompleted.steps_skipped`).
@@ -232,6 +235,10 @@ fn parse_log_file(path: &Path) -> Option<LogLastRun> {
             .to_string(),
         success,
         aborted: wc.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false),
+        cancelled: wc
+            .get("cancelled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         steps_run_count: wc.get("steps_run").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         steps_skipped_count: wc
             .get("steps_skipped")
@@ -251,6 +258,7 @@ fn outcome_status_kind(kind: StepOutcomeKind) -> StatusKind {
         StepOutcomeKind::Failed => StatusKind::Failed,
         StepOutcomeKind::Declined | StepOutcomeKind::FilteredOut => StatusKind::Skipped,
         StepOutcomeKind::Blocked => StatusKind::Blocked,
+        StepOutcomeKind::Cancelled => StatusKind::Cancelled,
     }
 }
 
@@ -263,6 +271,7 @@ fn outcome_default_label(kind: StepOutcomeKind) -> &'static str {
         StepOutcomeKind::Declined => "skipped",
         StepOutcomeKind::FilteredOut => "filtered out",
         StepOutcomeKind::Blocked => "blocked",
+        StepOutcomeKind::Cancelled => "cancelled",
     }
 }
 
@@ -308,11 +317,15 @@ impl LastCommand {
 
         let status_kind = if run.success {
             StatusKind::Success
+        } else if run.cancelled {
+            StatusKind::Cancelled
         } else {
             StatusKind::Failed
         };
         let status_label = if run.success {
             "Success"
+        } else if run.cancelled {
+            "Cancelled"
         } else if run.aborted {
             "Interrupted"
         } else {
@@ -931,5 +944,73 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].workflow, "second");
         assert_eq!(runs[1].workflow, "first");
+    }
+
+    #[test]
+    fn parse_and_display_cancelled_run() {
+        let project = TempDir::new().unwrap();
+        let canonical = project.path().canonicalize().unwrap();
+        let log_dir = TempDir::new().unwrap();
+        let log_path = log_dir.path().join("2026-12-16T00-00-00_canc.jsonl");
+        let lines = [
+            serde_json::json!({
+                "ts": "2026-12-16T00:00:00.000Z",
+                "session": "sess_canc",
+                "type": "session_started",
+                "command": "run",
+                "args": ["commit-check"],
+                "version": "1.11.1",
+                "working_directory": canonical.display().to_string(),
+            }),
+            serde_json::json!({
+                "ts": "2026-12-16T00:00:01.000Z",
+                "session": "sess_canc",
+                "type": "step_outcome",
+                "name": "test-suite",
+                "outcome": "cancelled",
+                "detail": "Cancelled",
+                "duration_ms": 1000,
+            }),
+            serde_json::json!({
+                "ts": "2026-12-16T00:00:01.000Z",
+                "session": "sess_canc",
+                "type": "workflow_completed",
+                "name": "commit-check",
+                "success": false,
+                "aborted": false,
+                "cancelled": true,
+                "steps_run": 1,
+                "steps_skipped": 0,
+                "duration_ms": 1000,
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&log_path, format!("{body}\n")).unwrap();
+
+        let runs = scan_log_dir(log_dir.path(), false, &canonical);
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].success);
+        assert!(runs[0].cancelled);
+        assert!(runs[0].error.is_none());
+        assert_eq!(runs[0].steps[0].outcome, "cancelled");
+        assert_eq!(
+            outcome_status_kind(StepOutcomeKind::Cancelled),
+            StatusKind::Cancelled
+        );
+        assert_eq!(
+            outcome_default_label(StepOutcomeKind::Cancelled),
+            "cancelled"
+        );
+
+        let cmd = LastCommand::new(project.path(), LastArgs::default());
+        let mut ui = crate::ui::MockUI::new();
+        cmd.display_run(&mut ui, &runs[0], &BivvyTheme::plain(), "Last Run");
+        let rendered = ui.messages().join("\n");
+        assert!(rendered.contains("Cancelled"));
+        assert!(!rendered.contains("Failed"));
     }
 }
