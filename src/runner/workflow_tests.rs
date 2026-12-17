@@ -6794,3 +6794,170 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
         )
         .is_none());
 }
+
+#[test]
+fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip() {
+    use crate::config::{
+        RequiresPassedConfig, StateMode, StepConfig, WorkflowConfig, WorkflowStepEntry,
+    };
+    use crate::runner::json_report::{BlockReasonKind, StepRunDecision};
+    use crate::state::git_tree::test_support::init_sample_repo;
+
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_sample_repo(&repo);
+
+    let test_marker = temp.path().join("test-ran.txt");
+    let results_path = temp.path().join("results.json");
+
+    let mut decline_cfg = BivvyConfig::default();
+    decline_cfg.settings.state.mode = StateMode::Tree;
+    let mut lint_decline = StepConfig::default();
+    lint_decline.execution.command = Some("true".to_string());
+    lint_decline.behavior.auto_run = Some(false);
+    let mut test_cfg = StepConfig::default();
+    test_cfg.execution.command = Some(format!("printf x > '{}'", test_marker.display()));
+    test_cfg.depends_on = vec!["lint".to_string()];
+    test_cfg.requires_passed = Some(RequiresPassedConfig::Steps(vec!["lint".to_string()]));
+    decline_cfg
+        .steps
+        .insert("lint".to_string(), lint_decline.clone());
+    decline_cfg
+        .steps
+        .insert("test".to_string(), test_cfg.clone());
+    decline_cfg.workflows.insert(
+        "default".to_string(),
+        WorkflowConfig {
+            steps: vec![
+                WorkflowStepEntry::step("lint"),
+                WorkflowStepEntry::step("test"),
+            ],
+            ..Default::default()
+        },
+    );
+
+    let mut steps = HashMap::new();
+    steps.insert(
+        "lint".to_string(),
+        ResolvedStep::from_config("lint", &lint_decline, None),
+    );
+    steps.insert(
+        "test".to_string(),
+        ResolvedStep::from_config("test", &test_cfg, None),
+    );
+
+    let mut runner = WorkflowRunner::new(&decline_cfg, steps)
+        .with_tree_result_store(TreeResultStore::load(results_path.clone()));
+    let options = RunOptions::default();
+    let ctx = InterpolationContext::new();
+    let mut ui = MockUI::new();
+    ui.set_interactive(true);
+    ui.set_prompt_response("autorun_lint", "no");
+    let mut display = MockWorkflowDisplay::new();
+    let mut cache = SatisfactionCache::empty(temp.path().join("sat1.json"));
+    let mut events = EventBus::new();
+
+    let res = runner
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: &repo,
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache,
+            },
+            RunChannels {
+                ui: &mut ui,
+                workflow_display: &mut display,
+                event_bus: &mut events,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(!res.success);
+    assert!(res.has_blocked_steps);
+    assert!(!test_marker.exists());
+    let test_report = res.step_reports.iter().find(|r| r.name == "test").unwrap();
+    assert_eq!(test_report.decision, StepRunDecision::Blocked);
+    assert_eq!(
+        test_report.block_reason,
+        Some(BlockReasonKind::RequiredStepsNotPassed)
+    );
+
+    let mut recovery_cfg = decline_cfg.clone();
+    let mut lint_fail = StepConfig::default();
+    lint_fail.execution.command = Some("exit 1".to_string());
+    let mut test_only_rp = test_cfg.clone();
+    test_only_rp.depends_on.clear();
+    recovery_cfg
+        .steps
+        .insert("lint".to_string(), lint_fail.clone());
+    recovery_cfg
+        .steps
+        .insert("test".to_string(), test_only_rp.clone());
+
+    let mut recovery_steps = HashMap::new();
+    recovery_steps.insert(
+        "lint".to_string(),
+        ResolvedStep::from_config("lint", &lint_fail, None),
+    );
+    recovery_steps.insert(
+        "test".to_string(),
+        ResolvedStep::from_config("test", &test_only_rp, None),
+    );
+
+    let mut runner_rec = WorkflowRunner::new(&recovery_cfg, recovery_steps)
+        .with_tree_result_store(TreeResultStore::load(results_path));
+    let mut ui_rec = MockUI::new();
+    ui_rec.set_interactive(true);
+    ui_rec.set_default_prompt_response("skip");
+    let mut display_rec = MockWorkflowDisplay::new();
+    let mut cache_rec = SatisfactionCache::empty(temp.path().join("sat2.json"));
+    let mut events_rec = EventBus::new();
+
+    let res_rec = runner_rec
+        .run_with_ui(
+            &RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: &repo,
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            },
+            RunInputs {
+                gap_checker: None,
+                state: None,
+                satisfaction_cache: &mut cache_rec,
+            },
+            RunChannels {
+                ui: &mut ui_rec,
+                workflow_display: &mut display_rec,
+                event_bus: &mut events_rec,
+            },
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+    assert!(!res_rec.success);
+    assert!(res_rec.has_blocked_steps);
+    assert!(!test_marker.exists());
+    let test_rec_report = res_rec
+        .step_reports
+        .iter()
+        .find(|r| r.name == "test")
+        .unwrap();
+    assert_eq!(test_rec_report.decision, StepRunDecision::Blocked);
+    assert_eq!(
+        test_rec_report.block_reason,
+        Some(BlockReasonKind::RequiredStepsNotPassed)
+    );
+}

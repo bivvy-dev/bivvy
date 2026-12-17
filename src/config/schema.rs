@@ -5,7 +5,7 @@
 
 use crate::checks::{Check, SatisfactionCondition};
 use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
-use crate::config::state::StateSettings;
+use crate::config::state::{RequiresPassedConfig, StateSettings};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -399,6 +399,12 @@ pub struct DefaultsSettings {
     /// Default: `1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_weight: Option<SlotWeight>,
+
+    /// Whether steps whose inputs already passed in tree-keyed state return their
+    /// recorded result without re-running. Defaults to `true` when
+    /// `settings.state.mode` is `tree` and `false` in `folder` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_recorded_result: Option<bool>,
 }
 
 impl Default for DefaultsSettings {
@@ -412,6 +418,7 @@ impl Default for DefaultsSettings {
             no_output_timeout: None,
             after_always: false,
             slot_weight: None,
+            reuse_recorded_result: None,
         }
     }
 }
@@ -426,6 +433,7 @@ impl DefaultsSettings {
             && self.no_output_timeout.is_none()
             && !self.after_always
             && self.slot_weight.is_none()
+            && self.reuse_recorded_result.is_none()
     }
 }
 
@@ -674,6 +682,12 @@ pub struct BehaviorConfig {
     /// Accepts a non-negative integer (`0` skips slot acquisition) or `"all"` / `"full"`.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
+
+    /// Return the recorded tree-keyed passing result without re-running when
+    /// this step's inputs already passed. `None` inherits `settings.defaults.reuse_recorded_result`
+    /// (which defaults to `true` when `settings.state.mode` is `tree`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_recorded_result: Option<bool>,
 }
 
 impl Default for BehaviorConfig {
@@ -690,6 +704,7 @@ impl Default for BehaviorConfig {
             force: false,
             run_lock: false,
             slot_weight: None,
+            reuse_recorded_result: None,
         }
     }
 }
@@ -772,6 +787,11 @@ pub struct StepConfig {
     /// Steps that must complete before this one
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+
+    /// Named steps that must have a recorded pass on their current inputs
+    /// before this step may run (checked on every run including `--only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_passed: Option<RequiresPassedConfig>,
 
     /// System-level prerequisites this step requires (e.g., ruby, node, postgres-server).
     ///
@@ -1096,6 +1116,14 @@ pub struct StepOverride {
     /// Override `input_files` globs for tree-keyed step result evaluation.
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
+
+    /// Override `requires_passed` gate for this step in this workflow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_passed: Option<RequiresPassedConfig>,
+
+    /// Override `reuse_recorded_result` for this step in this workflow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_recorded_result: Option<bool>,
 }
 
 /// Workflow-level settings overrides
@@ -1462,6 +1490,14 @@ pub struct StepEnvironmentOverride {
     /// Override `input_files` globs for tree-keyed step result evaluation.
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
+
+    /// Override `requires_passed` gate for this step in this environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_passed: Option<RequiresPassedConfig>,
+
+    /// Override `reuse_recorded_result` for this step in this environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_recorded_result: Option<bool>,
 }
 
 impl BivvyConfig {
@@ -3644,5 +3680,62 @@ workflows:
             config.workflows["gate"].overrides["test"].input_files,
             Some(vec!["Cargo.toml".to_string()])
         );
+    }
+
+    #[test]
+    fn requires_passed_and_reuse_recorded_result_parse_at_all_levels_and_omit_defaults() {
+        let default_yaml = serde_yaml::to_string(&BivvyConfig::default()).unwrap();
+        assert!(!default_yaml.contains("requires_passed"));
+        assert!(!default_yaml.contains("reuse_recorded_result"));
+
+        let yaml = r#"
+settings:
+  defaults:
+    reuse_recorded_result: false
+steps:
+  lint:
+    command: "cargo clippy"
+    reuse_recorded_result: true
+  test:
+    command: "cargo test"
+    requires_passed: [lint]
+    reuse_recorded_result: true
+    environments:
+      ci:
+        requires_passed:
+          steps: [lint]
+          hard: false
+        reuse_recorded_result: false
+workflows:
+  gate:
+    steps: [lint, test]
+    overrides:
+      test:
+        requires_passed:
+          steps: [lint]
+          hard: true
+        reuse_recorded_result: true
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.settings.defaults.reuse_recorded_result, Some(false));
+        assert_eq!(
+            config.steps["lint"].behavior.reuse_recorded_result,
+            Some(true)
+        );
+        let base_rp = config.steps["test"].requires_passed.as_ref().unwrap();
+        assert_eq!(base_rp.steps(), &["lint".to_string()]);
+        assert!(base_rp.is_hard());
+        let env_rp = config.steps["test"].scoping.environments["ci"]
+            .requires_passed
+            .as_ref()
+            .unwrap();
+        assert!(!env_rp.is_hard());
+        assert_eq!(
+            config.steps["test"].scoping.environments["ci"].reuse_recorded_result,
+            Some(false)
+        );
+        let wf_ov = &config.workflows["gate"].overrides["test"];
+        assert!(wf_ov.requires_passed.as_ref().unwrap().is_hard());
+        assert_eq!(wf_ov.reuse_recorded_result, Some(true));
     }
 }

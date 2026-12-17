@@ -6,6 +6,7 @@
 use crate::checks::{Check, SatisfactionCondition};
 use crate::config::run_slots::SlotWeight;
 use crate::config::schema::{PromptConfig, StepEnvironmentOverride, TimeoutValue};
+use crate::config::state::ResolvedRequiresPassed;
 use crate::config::StepConfig;
 use crate::registry::template::Template;
 use std::collections::HashMap;
@@ -42,6 +43,9 @@ pub struct ResolvedExecution {
     /// Configured file globs used to judge changes against the shared baseline
     /// when `settings.state.mode` is `tree`.
     pub input_files: Vec<String>,
+
+    /// Named steps that must have passed on their current inputs before this step may run.
+    pub requires_passed: ResolvedRequiresPassed,
 }
 
 impl ResolvedExecution {
@@ -115,6 +119,9 @@ pub struct ResolvedBehavior {
 
     /// Machine-wide run-slot weight consumed while this step runs.
     pub slot_weight: Option<SlotWeight>,
+
+    /// Whether to return a recorded passing result from tree-keyed state without re-running.
+    pub reuse_recorded_result: Option<bool>,
 }
 
 impl Default for ResolvedBehavior {
@@ -131,6 +138,7 @@ impl Default for ResolvedBehavior {
             force: false,
             run_lock: false,
             slot_weight: None,
+            reuse_recorded_result: None,
         }
     }
 }
@@ -222,7 +230,6 @@ impl ResolvedStep {
     ) -> Self {
         let step = &template.step;
 
-        // Resolve effective input values: provided value > template default
         let resolved_inputs = resolve_template_inputs(&template.inputs, inputs);
 
         let mut resolved = Self {
@@ -255,6 +262,11 @@ impl ResolvedStep {
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
                 input_files: config.execution.input_files.clone(),
+                requires_passed: config
+                    .requires_passed
+                    .as_ref()
+                    .map(|rp| rp.resolve())
+                    .unwrap_or_default(),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: merge_env(&step.env, &config.env_vars.env),
@@ -273,6 +285,7 @@ impl ResolvedStep {
                 force: config.behavior.force,
                 run_lock: config.behavior.run_lock,
                 slot_weight: config.behavior.slot_weight,
+                reuse_recorded_result: config.behavior.reuse_recorded_result,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -323,6 +336,11 @@ impl ResolvedStep {
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
                 input_files: config.execution.input_files.clone(),
+                requires_passed: config
+                    .requires_passed
+                    .as_ref()
+                    .map(|rp| rp.resolve())
+                    .unwrap_or_default(),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: config.env_vars.env.clone(),
@@ -341,6 +359,7 @@ impl ResolvedStep {
                 force: config.behavior.force,
                 run_lock: config.behavior.run_lock,
                 slot_weight: config.behavior.slot_weight,
+                reuse_recorded_result: config.behavior.reuse_recorded_result,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -447,6 +466,12 @@ impl ResolvedStep {
         }
         if let Some(ref globs) = overrides.input_files {
             self.execution.input_files = globs.clone();
+        }
+        if let Some(ref rp) = overrides.requires_passed {
+            self.execution.requires_passed = rp.resolve();
+        }
+        if let Some(reuse) = overrides.reuse_recorded_result {
+            self.behavior.reuse_recorded_result = Some(reuse);
         }
     }
 }
@@ -1746,5 +1771,50 @@ mod tests {
         config.execution.input_files.clear();
         let empty = ResolvedStep::from_config("empty", &config, None);
         assert!(empty.execution.input_files.is_empty());
+    }
+
+    #[test]
+    fn requires_passed_and_reuse_recorded_result_propagate_from_config_template_and_env() {
+        use crate::config::{RequiresPassedConfig, RequiresPassedSpec};
+
+        let config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("cargo test".to_string()),
+                ..Default::default()
+            },
+            requires_passed: Some(RequiresPassedConfig::Steps(vec!["lint".to_string()])),
+            behavior: crate::config::BehaviorConfig {
+                reuse_recorded_result: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut resolved = ResolvedStep::from_config("test", &config, None);
+        assert_eq!(resolved.execution.requires_passed.steps, vec!["lint"]);
+        assert!(resolved.execution.requires_passed.hard);
+        assert_eq!(resolved.behavior.reuse_recorded_result, Some(true));
+
+        let template = make_template();
+        let from_tpl =
+            ResolvedStep::from_template("from_tpl", &template, &config, &HashMap::new(), None);
+        assert_eq!(from_tpl.execution.requires_passed.steps, vec!["lint"]);
+        assert_eq!(from_tpl.behavior.reuse_recorded_result, Some(true));
+
+        let env_override = StepEnvironmentOverride {
+            requires_passed: Some(RequiresPassedConfig::Detailed(RequiresPassedSpec {
+                steps: vec!["lint".to_string(), "review".to_string()],
+                hard: false,
+            })),
+            reuse_recorded_result: Some(false),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&env_override);
+        assert_eq!(
+            resolved.execution.requires_passed.steps,
+            vec!["lint", "review"]
+        );
+        assert!(!resolved.execution.requires_passed.hard);
+        assert_eq!(resolved.behavior.reuse_recorded_result, Some(false));
     }
 }

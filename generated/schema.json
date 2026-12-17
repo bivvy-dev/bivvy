@@ -442,6 +442,13 @@
             "null"
           ]
         },
+        "reuse_recorded_result": {
+          "description": "Whether steps whose inputs already passed in tree-keyed state return their\nrecorded result without re-running. Defaults to `true` when\n`settings.state.mode` is `tree` and `false` in `folder` mode.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "slot_weight": {
           "anyOf": [
             {
@@ -687,6 +694,41 @@
         "input"
       ],
       "type": "string"
+    },
+    "RequiresPassedConfig": {
+      "anyOf": [
+        {
+          "description": "Shorthand list of step names (hard gate by default).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/RequiresPassedSpec",
+          "description": "Explicit configuration controlling both the required steps and whether\n`--force` can bypass the gate."
+        }
+      ],
+      "description": "Configuration requiring named steps to have passed on their current inputs\nbefore a step may run."
+    },
+    "RequiresPassedSpec": {
+      "additionalProperties": false,
+      "description": "Detailed configuration for a step's `requires_passed` gate.",
+      "properties": {
+        "hard": {
+          "description": "When `true` (default), `--force`, `--force-all`, `force: true`, and skip\nprompts cannot bypass this gate. When `false`, `--force` / `--force-all`\nmay bypass it.",
+          "type": "boolean"
+        },
+        "steps": {
+          "default": [],
+          "description": "Named steps that must have a recorded pass on their current inputs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "ResourceLimitAction": {
       "description": "Action taken when a pre-run disk floor or system load check does not pass.",
@@ -1204,6 +1246,17 @@
           },
           "type": "array"
         },
+        "requires_passed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequiresPassedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named steps that must have a recorded pass on their current inputs\nbefore this step may run (checked on every run including `--only`)."
+        },
         "requires_sudo": {
           "description": "Step requires sudo/elevated permissions",
           "type": "boolean"
@@ -1220,6 +1273,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "reuse_recorded_result": {
+          "description": "Return the recorded tree-keyed passing result without re-running when\nthis step's inputs already passed. `None` inherits `settings.defaults.reuse_recorded_result`\n(which defaults to `true` when `settings.state.mode` is `tree`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "run_lock": {
           "description": "Hold a worktree run lock while this step runs so active runs can be\ndetected by `bivvy status` and stopped immediately by `bivvy cancel`.",
@@ -1422,6 +1482,17 @@
           ],
           "description": "Override precondition"
         },
+        "requires_passed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequiresPassedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override `requires_passed` gate for this step in this environment."
+        },
         "requires_sudo": {
           "description": "Override requires_sudo",
           "type": [
@@ -1442,6 +1513,13 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "reuse_recorded_result": {
+          "description": "Override `reuse_recorded_result` for this step in this environment.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -1579,10 +1657,28 @@
             "null"
           ]
         },
+        "requires_passed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequiresPassedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override `requires_passed` gate for this step in this workflow."
+        },
         "rerun_window": {
           "description": "Override rerun_window.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "reuse_recorded_result": {
+          "description": "Override `reuse_recorded_result` for this step in this workflow.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

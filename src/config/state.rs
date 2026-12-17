@@ -1,10 +1,102 @@
 //! Configuration types for state storage mode and tree-keyed step results.
 
+use std::collections::HashSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Default maximum cached exact-tree results retained per step key scope.
 pub const DEFAULT_MAX_TREE_ENTRIES: usize = 500;
+
+/// Configuration requiring named steps to have passed on their current inputs
+/// before a step may run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RequiresPassedConfig {
+    /// Shorthand list of step names (hard gate by default).
+    Steps(Vec<String>),
+    /// Explicit configuration controlling both the required steps and whether
+    /// `--force` can bypass the gate.
+    Detailed(RequiresPassedSpec),
+}
+
+impl RequiresPassedConfig {
+    /// Return the configured required step names in declaration order.
+    pub fn steps(&self) -> &[String] {
+        match self {
+            Self::Steps(steps) => steps,
+            Self::Detailed(spec) => &spec.steps,
+        }
+    }
+
+    /// Return whether this gate is hard (not bypassable by `--force`,
+    /// `--force-all`, `force: true`, or skip prompts).
+    pub fn is_hard(&self) -> bool {
+        match self {
+            Self::Steps(_) => true,
+            Self::Detailed(spec) => spec.hard,
+        }
+    }
+
+    /// Return whether no required steps are listed.
+    pub fn is_empty(&self) -> bool {
+        self.steps().is_empty()
+    }
+
+    /// Resolve into deduplicated ordered step names and hardness flag.
+    pub fn resolve(&self) -> ResolvedRequiresPassed {
+        let mut seen = HashSet::new();
+        let mut steps = Vec::new();
+        for step in self.steps() {
+            if seen.insert(step.clone()) {
+                steps.push(step.clone());
+            }
+        }
+        ResolvedRequiresPassed {
+            steps,
+            hard: self.is_hard(),
+        }
+    }
+}
+
+/// Detailed configuration for a step's `requires_passed` gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequiresPassedSpec {
+    /// Named steps that must have a recorded pass on their current inputs.
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// When `true` (default), `--force`, `--force-all`, `force: true`, and skip
+    /// prompts cannot bypass this gate. When `false`, `--force` / `--force-all`
+    /// may bypass it.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hard: bool,
+}
+
+/// Resolved cross-run prerequisite pass gate for a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRequiresPassed {
+    /// Ordered, deduplicated step names that must have passed on their current inputs.
+    pub steps: Vec<String>,
+    /// Whether `--force`, `--force-all`, `force: true`, and skip prompts cannot bypass this gate.
+    pub hard: bool,
+}
+
+impl Default for ResolvedRequiresPassed {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            hard: true,
+        }
+    }
+}
+
+impl ResolvedRequiresPassed {
+    /// Return whether this gate requires no steps.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
 
 /// Storage and keying mode for persistent step results.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -283,6 +375,236 @@ pub fn has_configured_input_files(config: &super::schema::BivvyConfig) -> bool {
     })
 }
 
+/// Return whether any step, environment override, or workflow override declares `requires_passed`.
+pub fn has_configured_requires_passed(config: &super::schema::BivvyConfig) -> bool {
+    config.steps.values().any(|step| {
+        step.requires_passed
+            .as_ref()
+            .is_some_and(|rp| !rp.is_empty())
+            || step
+                .scoping
+                .environments
+                .values()
+                .any(|ov| ov.requires_passed.as_ref().is_some_and(|rp| !rp.is_empty()))
+    }) || config.workflows.values().any(|wf| {
+        wf.overrides
+            .values()
+            .any(|ov| ov.requires_passed.as_ref().is_some_and(|rp| !rp.is_empty()))
+    })
+}
+
+/// Return whether any default, step, environment override, or workflow override
+/// explicitly enables `reuse_recorded_result: true`.
+pub fn has_configured_reuse_recorded_result(config: &super::schema::BivvyConfig) -> bool {
+    config.settings.defaults.reuse_recorded_result == Some(true)
+        || config.steps.values().any(|step| {
+            step.behavior.reuse_recorded_result == Some(true)
+                || step
+                    .scoping
+                    .environments
+                    .values()
+                    .any(|ov| ov.reuse_recorded_result == Some(true))
+        })
+        || config.workflows.values().any(|wf| {
+            wf.overrides
+                .values()
+                .any(|ov| ov.reuse_recorded_result == Some(true))
+        })
+}
+
+/// Validate all `requires_passed` declarations across steps, environment overrides,
+/// and workflow overrides (undefined steps, empty names, self-references, and cycles).
+pub fn collect_requires_passed_validation_errors(
+    config: &super::schema::BivvyConfig,
+) -> Vec<StateValidationIssue> {
+    let mut issues = Vec::new();
+
+    let mut step_names: Vec<&String> = config.steps.keys().collect();
+    step_names.sort();
+
+    for step_name in &step_names {
+        let step = &config.steps[*step_name];
+        if let Some(ref rp) = step.requires_passed {
+            validate_requires_passed_list(
+                config,
+                step_name,
+                rp.steps(),
+                &format!("Step '{step_name}'"),
+                None,
+                &mut issues,
+            );
+        }
+
+        let mut env_names: Vec<&String> = step.scoping.environments.keys().collect();
+        env_names.sort();
+        for env_name in env_names {
+            let env_ov = &step.scoping.environments[env_name];
+            if let Some(ref rp) = env_ov.requires_passed {
+                validate_requires_passed_list(
+                    config,
+                    step_name,
+                    rp.steps(),
+                    &format!("Step '{step_name}' environment '{env_name}'"),
+                    None,
+                    &mut issues,
+                );
+            }
+        }
+    }
+
+    let mut wf_names: Vec<&String> = config.workflows.keys().collect();
+    wf_names.sort();
+    for wf_name in wf_names {
+        let wf = &config.workflows[wf_name];
+        let mut ov_names: Vec<&String> = wf.overrides.keys().collect();
+        ov_names.sort();
+        for step_name in ov_names {
+            let step_ov = &wf.overrides[step_name];
+            if let Some(ref rp) = step_ov.requires_passed {
+                validate_requires_passed_list(
+                    config,
+                    step_name,
+                    rp.steps(),
+                    &format!("Workflow '{wf_name}' override for step '{step_name}'"),
+                    Some(wf_name.as_str()),
+                    &mut issues,
+                );
+            }
+        }
+    }
+
+    collect_requires_passed_cycles(config, &step_names, &mut issues);
+
+    issues
+}
+
+fn validate_requires_passed_list(
+    config: &super::schema::BivvyConfig,
+    owner_step: &str,
+    required: &[String],
+    label: &str,
+    workflow: Option<&str>,
+    issues: &mut Vec<StateValidationIssue>,
+) {
+    for (idx, req) in required.iter().enumerate() {
+        if req.trim().is_empty() {
+            issues.push(StateValidationIssue {
+                message: format!("{label} requires_passed[{idx}] must not be empty"),
+                step: Some(owner_step.to_string()),
+                workflow: workflow.map(str::to_string),
+            });
+        } else if req == owner_step {
+            issues.push(StateValidationIssue {
+                message: format!(
+                    "{label} requires_passed cannot reference itself ('{owner_step}')"
+                ),
+                step: Some(owner_step.to_string()),
+                workflow: workflow.map(str::to_string),
+            });
+        } else if !config.steps.contains_key(req) {
+            issues.push(StateValidationIssue {
+                message: format!("{label} requires_passed references undefined step '{req}'"),
+                step: Some(owner_step.to_string()),
+                workflow: workflow.map(str::to_string),
+            });
+        }
+    }
+}
+
+fn collect_requires_passed_cycles(
+    config: &super::schema::BivvyConfig,
+    sorted_steps: &[&String],
+    issues: &mut Vec<StateValidationIssue>,
+) {
+    let mut reported: HashSet<String> = HashSet::new();
+
+    for start in sorted_steps {
+        let mut path: Vec<String> = Vec::new();
+        let mut used_requires_passed: Vec<bool> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        if let Some(cycle) = find_requires_passed_cycle(
+            config,
+            start,
+            &mut visited,
+            &mut path,
+            &mut used_requires_passed,
+        ) {
+            let mut key_nodes: Vec<&str> = cycle[..cycle.len().saturating_sub(1)]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            key_nodes.sort_unstable();
+            let cycle_key = key_nodes.join(",");
+            if reported.insert(cycle_key) {
+                issues.push(StateValidationIssue {
+                    message: format!(
+                        "Circular requires_passed dependency detected: {}",
+                        cycle.join(" -> ")
+                    ),
+                    step: Some((*start).clone()),
+                    workflow: None,
+                });
+            }
+        }
+    }
+}
+
+fn find_requires_passed_cycle(
+    config: &super::schema::BivvyConfig,
+    current: &str,
+    visited: &mut HashSet<String>,
+    path: &mut Vec<String>,
+    edge_is_rp: &mut Vec<bool>,
+) -> Option<Vec<String>> {
+    if let Some(pos) = path.iter().position(|n| n == current) {
+        let cycle_uses_rp = edge_is_rp[pos..].iter().any(|&flag| flag);
+        if cycle_uses_rp {
+            let mut cycle = path[pos..].to_vec();
+            cycle.push(current.to_string());
+            return Some(cycle);
+        }
+        return None;
+    }
+
+    if visited.contains(current) {
+        return None;
+    }
+
+    visited.insert(current.to_string());
+    path.push(current.to_string());
+
+    if let Some(step) = config.steps.get(current) {
+        if let Some(ref rp) = step.requires_passed {
+            for req in rp.steps() {
+                if req != current && config.steps.contains_key(req) {
+                    edge_is_rp.push(true);
+                    if let Some(cycle) =
+                        find_requires_passed_cycle(config, req, visited, path, edge_is_rp)
+                    {
+                        return Some(cycle);
+                    }
+                    edge_is_rp.pop();
+                }
+            }
+        }
+
+        for dep in &step.depends_on {
+            if dep != current && config.steps.contains_key(dep) {
+                edge_is_rp.push(false);
+                if let Some(cycle) =
+                    find_requires_passed_cycle(config, dep, visited, path, edge_is_rp)
+                {
+                    return Some(cycle);
+                }
+                edge_is_rp.pop();
+            }
+        }
+    }
+
+    path.pop();
+    None
+}
+
 /// Validate a single step `input_files` glob pattern.
 pub fn validate_input_pattern(pattern: &str) -> Result<(), String> {
     let trimmed = pattern.trim();
@@ -388,5 +710,26 @@ key:
         assert!(validate_input_pattern("   ").is_err());
         assert!(validate_input_pattern("!").is_err());
         assert!(validate_input_pattern("!   ").is_err());
+    }
+
+    #[test]
+    fn requires_passed_parses_shorthand_and_detailed_forms() {
+        let shorthand: RequiresPassedConfig = serde_yaml::from_str("[lint, review, lint]").unwrap();
+        assert!(shorthand.is_hard());
+        let resolved = shorthand.resolve();
+        assert_eq!(resolved.steps, vec!["lint", "review"]);
+        assert!(resolved.hard);
+
+        let detailed_default_hard: RequiresPassedConfig =
+            serde_yaml::from_str("steps: [lint]\n").unwrap();
+        assert!(detailed_default_hard.is_hard());
+        assert_eq!(detailed_default_hard.steps(), &["lint".to_string()]);
+
+        let soft: RequiresPassedConfig =
+            serde_yaml::from_str("steps: [lint, review]\nhard: false\n").unwrap();
+        assert!(!soft.is_hard());
+        let resolved_soft = soft.resolve();
+        assert_eq!(resolved_soft.steps, vec!["lint", "review"]);
+        assert!(!resolved_soft.hard);
     }
 }

@@ -20,7 +20,10 @@ use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, Ste
 use crate::ui::theme::BivvyTheme;
 use crate::ui::{OutputMode, UserInterface};
 
-use super::decision::{effective_after_always, resolve_step_exec_overrides};
+use super::decision::{
+    effective_after_always, effective_requires_passed, effective_reuse_recorded_result,
+    resolve_step_exec_overrides,
+};
 use super::diagnostic;
 use super::display::{StepDisplay, WorkflowDisplay};
 use super::execution::{
@@ -43,7 +46,8 @@ use super::step_manager::{
     StepRunChannels, WorkflowSnapshot,
 };
 use super::tree_cache::{
-    evaluate_step_tree_outcome, record_step_tree_outcome, PreparedTreeStep, TreeRunSession,
+    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
+    PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
 use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
 
@@ -322,6 +326,15 @@ impl ParallelRunState {
                         );
                     }
                     SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                        if category == SkipCategory::RecoverySkipped {
+                            record_step_tree_outcome(
+                                env.tree_session.as_ref(),
+                                stores.tree_result_store,
+                                self.slot_prepared_tree[idx].as_ref(),
+                                &result,
+                                env.dry_run,
+                            );
+                        }
                         self.reports_by_name.insert(
                             step_name.clone(),
                             build_skipped_report(
@@ -1107,7 +1120,8 @@ impl<'a> WorkflowRunner<'a> {
         let max_parallel = self.config.settings.execution.max_parallel.max(1);
         let total = plan.steps_to_run.len();
         let mut context = interpolation.clone();
-        let mut scheduler = ParallelScheduler::new(&plan.steps_to_run, &self.steps);
+        let mut scheduler =
+            ParallelScheduler::with_overrides(&plan.steps_to_run, &self.steps, effective_overrides);
         let mut run_state = ParallelRunState::new(total, reports_by_name);
 
         let tree_session = TreeRunSession::try_new(
@@ -1137,6 +1151,8 @@ impl<'a> WorkflowRunner<'a> {
         let snapshot_store = &mut self.snapshot_store;
         let tree_result_store = &mut self.tree_result_store;
         let global_after_always = self.config.settings.defaults.after_always;
+        let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
+        let state_settings = &self.config.settings.state;
 
         workflow_display.start_progress(total);
 
@@ -1197,6 +1213,29 @@ impl<'a> WorkflowRunner<'a> {
                     let step_interactive = ui.is_interactive() && !step_non_interactive;
                     let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
 
+                    let step_requires_passed =
+                        effective_requires_passed(step, step_name, effective_overrides);
+                    let required_steps_gate = evaluate_required_steps_gate(
+                        &step_requires_passed,
+                        &RequiredStepsEvalContext {
+                            state_settings,
+                            tree_session: env.tree_session.as_ref(),
+                            all_steps: env.steps_map,
+                            step_overrides: effective_overrides,
+                            interpolation: &context,
+                            step_base_envs,
+                            base_env,
+                            process_env,
+                        },
+                        tree_result_store,
+                    );
+                    let step_reuse_recorded = effective_reuse_recorded_result(
+                        step,
+                        step_name,
+                        effective_overrides,
+                        global_reuse_recorded,
+                        state_settings.is_tree_mode(),
+                    );
                     let prepared_tree = env.tree_session.as_ref().and_then(|session| {
                         session.prepare_step(
                             step,
@@ -1211,6 +1250,7 @@ impl<'a> WorkflowRunner<'a> {
                         tree_result_store,
                         prepared_tree.as_ref(),
                         options.dry_run,
+                        step_reuse_recorded,
                     );
                     run_state.slot_prepared_tree[idx] = prepared_tree;
 
@@ -1230,6 +1270,7 @@ impl<'a> WorkflowRunner<'a> {
                         secret_patterns: env.secret_patterns,
                         run_slots: env.run_slots,
                         tree_outcome: tree_outcome.as_ref(),
+                        required_steps_gate: required_steps_gate.as_ref(),
                         capture_tree_baseline_branch: env
                             .tree_session
                             .as_ref()

@@ -34,7 +34,7 @@ use super::json_report::BlockReasonKind;
 use super::patterns::StepContext;
 use super::run_slots::RunSlotsPolicy;
 use super::satisfaction;
-use super::tree_cache::TreeSatisfactionOutcome;
+use super::tree_cache::{RequiredStepsGateOutcome, TreeSatisfactionOutcome};
 
 /// Options passed from the workflow layer to control step execution.
 pub(super) struct StepExecutionOptions<'a> {
@@ -56,6 +56,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub secret_patterns: &'a [String],
     pub run_slots: Option<&'a RunSlotsPolicy>,
     pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
+    pub required_steps_gate: Option<&'a RequiredStepsGateOutcome>,
     pub capture_tree_baseline_branch: Option<&'a str>,
 }
 
@@ -318,6 +319,7 @@ impl<'a> StepManager<'a> {
                     workflow_name: Some(opts.workflow_name),
                     unresolved_gaps: &empty_gaps,
                     tree_outcome: opts.tree_outcome,
+                    required_steps_gate: opts.required_steps_gate,
                 };
                 engine::evaluate_step(self.step_name, &mut engine_ctx)
             };
@@ -424,6 +426,7 @@ impl<'a> StepManager<'a> {
                 workflow_name: Some(opts.workflow_name),
                 unresolved_gaps: &unresolved_gaps,
                 tree_outcome: opts.tree_outcome,
+                required_steps_gate: opts.required_steps_gate,
             };
             engine::evaluate_step(self.step_name, &mut engine_ctx)
         };
@@ -929,6 +932,10 @@ impl<'a> StepManager<'a> {
             BlockReason::DependencyUnsatisfied { .. } => (
                 "dependency_unsatisfied",
                 BlockReasonKind::DependencyUnsatisfied,
+            ),
+            BlockReason::RequiredStepsNotPassed { .. } => (
+                "required_steps_not_passed",
+                BlockReasonKind::RequiredStepsNotPassed,
             ),
         };
         let message = reason.message();

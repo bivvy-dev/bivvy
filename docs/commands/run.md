@@ -174,6 +174,6 @@ When `--non-interactive` or `--json` is set, Bivvy never waits for keyboard inpu
 | 2 | Configuration not found or invalid |
 | 3 | Project folder could not be found or read |
 | 5 | Template could not be resolved |
-| 6 | One or more steps were blocked and could not run (for example, a failed precondition, unsatisfied dependency, unmet requirement, or active worktree run lock) |
+| 6 | One or more steps were blocked and could not run (for example, a missing `requires_passed` prerequisite, a failed precondition, an unsatisfied dependency, an unmet requirement, or an active worktree run lock) |
 | 10 | Unexpected internal error |
 | 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

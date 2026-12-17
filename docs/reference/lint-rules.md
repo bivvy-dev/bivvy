@@ -918,7 +918,7 @@ Validates `settings.state` and step `input_files` glob patterns.
 - `settings.state.max_entries` is at least `1` when set (Error)
 - Entries in `settings.state.key.env` and `settings.state.key.commands` are not empty (Error)
 - Patterns in `input_files` (on steps, environment overrides, and workflow overrides) are not empty and not a bare `!` (Error)
-- Warns if `input_files` or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
+- Warns if `input_files`, `requires_passed`, `reuse_recorded_result: true`, or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
 
 **Example - Invalid:**
 ```yaml
@@ -946,6 +946,41 @@ steps:
     input_files:
       - "src/**"
       - "!src/generated/**"
+```
+
+---
+
+### requires-passed
+
+**Severity:** Error
+**Auto-fix:** No
+
+Validates `requires_passed` declarations across steps, environment overrides, and workflow overrides.
+
+**Checks:**
+- Every named step in `requires_passed` is non-empty and exists in `steps` (Error)
+- A step does not list itself in `requires_passed` (Error)
+- No circular dependencies exist across `requires_passed` and `depends_on` (Error)
+
+**Example - Invalid:**
+```yaml
+steps:
+  test:
+    command: "cargo test"
+    requires_passed: [missing-step, test]
+```
+
+**Example - Valid:**
+```yaml
+settings:
+  state:
+    mode: tree
+steps:
+  lint:
+    command: "cargo clippy"
+  test:
+    command: "cargo test"
+    requires_passed: [lint]
 ```
 
 ---

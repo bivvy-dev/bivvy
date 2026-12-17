@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use sha2::{Digest, Sha256};
+
 use crate::sys::glob_match_path;
 
 const TEMP_DIR_ATTEMPTS: usize = 32;
@@ -201,11 +203,7 @@ pub fn matching_input_paths(
         return changed_paths.to_vec();
     }
 
-    let parsed: Vec<(bool, String)> = input_globs
-        .iter()
-        .filter_map(|raw| parse_glob_rule(raw, subpath_prefix))
-        .collect();
-
+    let parsed = compile_glob_rules(input_globs, subpath_prefix);
     if parsed.is_empty() {
         return changed_paths.to_vec();
     }
@@ -214,18 +212,91 @@ pub fn matching_input_paths(
 
     changed_paths
         .iter()
-        .filter(|path| {
-            let normalized = normalize_slashes(path);
-            let mut matched = !has_positive;
-            for (is_negated, pattern) in &parsed {
-                if pattern_matches_path(pattern, &normalized) {
-                    matched = !*is_negated;
-                }
-            }
-            matched
-        })
+        .filter(|path| matches_compiled_rules(path, &parsed, has_positive))
         .cloned()
         .collect()
+}
+
+/// Compute a deterministic SHA-256 fingerprint of all entries in `tree_oid`
+/// matching `input_globs`.
+///
+/// Returns `None` when `input_globs` is empty (the full tree OID itself is the
+/// fingerprint) or when git cannot inspect `tree_oid`.
+pub fn compute_inputs_hash(
+    project_root: &Path,
+    tree_oid: &str,
+    input_globs: &[String],
+    subpath_prefix: Option<&str>,
+) -> Option<String> {
+    if input_globs.is_empty() {
+        return None;
+    }
+
+    let parsed = compile_glob_rules(input_globs, subpath_prefix);
+    if parsed.is_empty() {
+        return None;
+    }
+    let has_positive = parsed.iter().any(|(is_negated, _)| !is_negated);
+
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "--full-tree",
+            "-z",
+            tree_oid,
+        ])
+        .current_dir(project_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = &entry[..tab_pos];
+        let raw_path = &entry[tab_pos + 1..];
+        let path = normalize_slashes(&String::from_utf8_lossy(raw_path));
+        if matches_compiled_rules(&path, &parsed, has_positive) {
+            hasher.update(meta);
+            hasher.update(b"\t");
+            hasher.update(path.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn compile_glob_rules(input_globs: &[String], subpath_prefix: Option<&str>) -> Vec<(bool, String)> {
+    input_globs
+        .iter()
+        .filter_map(|raw| parse_glob_rule(raw, subpath_prefix))
+        .collect()
+}
+
+fn matches_compiled_rules(path: &str, parsed: &[(bool, String)], has_positive: bool) -> bool {
+    let normalized = normalize_slashes(path);
+    let mut matched = !has_positive;
+    for (is_negated, pattern) in parsed {
+        if pattern_matches_path(pattern, &normalized) {
+            matched = !*is_negated;
+        }
+    }
+    matched
 }
 
 /// Return whether any path in `changed_paths` matches `input_globs`.
@@ -608,5 +679,40 @@ mod tests {
         let temp = TempDir::new().unwrap();
         assert!(inspect_worktree(temp.path()).is_none());
         assert!(capture_worktree_tree(temp.path()).is_none());
+    }
+
+    #[test]
+    fn compute_inputs_hash_changes_only_when_matching_inputs_change() {
+        let temp = TempDir::new().unwrap();
+        init_sample_repo(temp.path());
+
+        let t1 = capture_worktree_tree(temp.path()).unwrap();
+        let src_globs = vec!["src/**".to_string(), "!src/ignored/**".to_string()];
+        assert!(compute_inputs_hash(temp.path(), &t1, &[], None).is_none());
+
+        let h1 = compute_inputs_hash(temp.path(), &t1, &src_globs, None).unwrap();
+
+        fs::write(temp.path().join("docs/readme.md"), "non-input edit\n").unwrap();
+        fs::create_dir_all(temp.path().join("src/ignored")).unwrap();
+        fs::write(
+            temp.path().join("src/ignored/gen.rs"),
+            "pub fn ignored() {}\n",
+        )
+        .unwrap();
+        let t2 = capture_worktree_tree(temp.path()).unwrap();
+        assert_ne!(t1, t2);
+        let h2 = compute_inputs_hash(temp.path(), &t2, &src_globs, None).unwrap();
+        assert_eq!(h1, h2);
+
+        fs::write(temp.path().join("src/lib.rs"), "pub fn v2() {}\n").unwrap();
+        let t3 = capture_worktree_tree(temp.path()).unwrap();
+        let h3 = compute_inputs_hash(temp.path(), &t3, &src_globs, None).unwrap();
+        assert_ne!(h1, h3);
+
+        let sub_hash_a =
+            compute_inputs_hash(temp.path(), &t3, &["lib.rs".to_string()], Some("src")).unwrap();
+        let sub_hash_b =
+            compute_inputs_hash(temp.path(), &t2, &["lib.rs".to_string()], Some("src")).unwrap();
+        assert_ne!(sub_hash_a, sub_hash_b);
     }
 }

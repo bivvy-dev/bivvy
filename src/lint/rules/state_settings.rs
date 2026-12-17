@@ -1,6 +1,9 @@
 //! Validates `settings.state` and step `input_files` glob patterns.
 
-use crate::config::state::{collect_state_validation_errors, has_configured_input_files};
+use crate::config::state::{
+    collect_state_validation_errors, has_configured_input_files, has_configured_requires_passed,
+    has_configured_reuse_recorded_result,
+};
 use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 
@@ -32,12 +35,14 @@ impl LintRule for StateSettingsRule {
 
         if !config.settings.state.is_tree_mode()
             && (config.settings.state.has_tree_only_customizations()
-                || has_configured_input_files(config))
+                || has_configured_input_files(config)
+                || has_configured_requires_passed(config)
+                || has_configured_reuse_recorded_result(config))
         {
             diagnostics.push(LintDiagnostic::new(
                 self.id(),
                 Severity::Warning,
-                "Tree-keyed state options or step input_files are configured while settings.state.mode is 'folder'; set settings.state.mode: tree to enable shared baselines and diff-based reuse",
+                "Tree-keyed state options, step input_files, requires_passed, or reuse_recorded_result are configured while settings.state.mode is 'folder'; set settings.state.mode: tree to enable shared baselines, cross-run gates, and diff-based reuse",
             ));
         }
 
@@ -110,5 +115,30 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Warning);
         assert!(diags[0].message.contains("settings.state.mode: tree"));
+    }
+
+    #[test]
+    fn warns_when_requires_passed_or_reuse_recorded_result_configured_without_tree_mode() {
+        use crate::config::RequiresPassedConfig;
+
+        let mut config = BivvyConfig::default();
+        let mut lint = StepConfig::default();
+        lint.execution.command = Some("cargo clippy".to_string());
+        config.steps.insert("lint".to_string(), lint);
+
+        let mut test = StepConfig::default();
+        test.execution.command = Some("cargo test".to_string());
+        test.requires_passed = Some(RequiresPassedConfig::Steps(vec!["lint".to_string()]));
+        config.steps.insert("test".to_string(), test);
+
+        let diags = StateSettingsRule.check(&config);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, Severity::Warning);
+
+        let mut reuse_config = BivvyConfig::default();
+        reuse_config.settings.defaults.reuse_recorded_result = Some(true);
+        let reuse_diags = StateSettingsRule.check(&reuse_config);
+        assert_eq!(reuse_diags.len(), 1);
+        assert_eq!(reuse_diags[0].severity, Severity::Warning);
     }
 }

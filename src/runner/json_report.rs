@@ -119,6 +119,8 @@ pub enum BlockReasonKind {
     RequirementNotMet,
     /// No concurrency slot was available to run this step.
     SlotUnavailable,
+    /// One or more steps named in `requires_passed` have not passed on their current inputs.
+    RequiredStepsNotPassed,
 }
 
 /// Captured standard output and standard error streams for an executed step.
@@ -527,6 +529,10 @@ mod tests {
                 "\"requirement_not_met\"",
             ),
             (BlockReasonKind::SlotUnavailable, "\"slot_unavailable\""),
+            (
+                BlockReasonKind::RequiredStepsNotPassed,
+                "\"required_steps_not_passed\"",
+            ),
         ];
         for (variant, expected) in block_reasons {
             let rendered = serde_json::to_string(&variant).unwrap();

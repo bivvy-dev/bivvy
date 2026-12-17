@@ -202,6 +202,11 @@ impl RunCommand {
             {
                 resolved.behavior.slot_weight = defaults.slot_weight;
             }
+            if step_config.behavior.reuse_recorded_result.is_none()
+                && env_override.and_then(|o| o.reuse_recorded_result).is_none()
+            {
+                resolved.behavior.reuse_recorded_result = defaults.reuse_recorded_result;
+            }
 
             steps.insert(name.clone(), resolved);
         }
@@ -415,10 +420,15 @@ impl Command for RunCommand {
             return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
         }
 
-        let state_errors: Vec<String> = crate::config::collect_state_validation_errors(&config)
+        let mut state_errors: Vec<String> = crate::config::collect_state_validation_errors(&config)
             .into_iter()
             .map(|issue| issue.message)
             .collect();
+        state_errors.extend(
+            crate::config::collect_requires_passed_validation_errors(&config)
+                .into_iter()
+                .map(|issue| issue.message),
+        );
         if !state_errors.is_empty() {
             self.emit_error(
                 ui,

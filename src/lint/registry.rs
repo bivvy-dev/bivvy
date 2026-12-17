@@ -11,7 +11,7 @@ use super::rules::{
     CircularRequirementDepRule, CustomEnvironmentShadowsBuiltinRule, DeadEnvironmentRule,
     DeprecatedFieldsRule, EnvironmentCircularDependencyRule, EnvironmentDefaultWorkflowMissingRule,
     InstallTemplateMissingRule, InterpolationSyntaxErrorRule, LocalConfigOverridesSecretRule,
-    RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RequiredFieldsRule,
+    RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RequiredFieldsRule, RequiresPassedRule,
     RerunWindowFormatRule, RunSlotsRule, SecretWithoutHandlerRule, SelfDependencyRule,
     ServiceRequirementWithoutHintRule, StateSettingsRule, StepNameCollisionRule, TimeoutFormatRule,
     UndefinedDependencyRule, UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule,
@@ -76,6 +76,7 @@ impl RuleRegistry {
         registry.register(Box::new(RerunWindowFormatRule));
         registry.register(Box::new(RunSlotsRule));
         registry.register(Box::new(StateSettingsRule));
+        registry.register(Box::new(RequiresPassedRule));
         registry.register(Box::new(TimeoutFormatRule));
 
         // Requirement rules (registered with default RequirementRegistry;

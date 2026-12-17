@@ -5,10 +5,11 @@ use std::path::Path;
 
 use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
+use crate::config::state::ResolvedRequiresPassed;
 use crate::config::StateSettings;
 use crate::state::git_tree::{
-    any_path_matches_inputs, capture_worktree_tree, diff_tree_paths, inspect_worktree,
-    is_clean_on_baseline_branch, WorktreeGitContext,
+    any_path_matches_inputs, capture_worktree_tree, compute_inputs_hash, diff_tree_paths,
+    inspect_worktree, is_clean_on_baseline_branch, WorktreeGitContext,
 };
 use crate::state::tree_results::{
     compute_step_result_key, KeyComputeInputs, StepResultKey, TreeEvaluation, TreeResultStore,
@@ -28,6 +29,58 @@ pub struct TreeSatisfactionOutcome {
     pub baseline_tree: Option<String>,
     /// True when satisfaction came from an unchanged-inputs diff against the baseline.
     pub reused_via_diff: bool,
+}
+
+impl TreeSatisfactionOutcome {
+    /// Construct an unsatisfied outcome when recorded-result reuse is explicitly disabled.
+    pub fn reuse_disabled(tree: String) -> Self {
+        Self {
+            satisfied: false,
+            description: "recorded result reuse disabled; running step".to_string(),
+            tree,
+            baseline_tree: None,
+            reused_via_diff: false,
+        }
+    }
+}
+
+/// Verdict produced by evaluating a step's `requires_passed` rule against recorded tree results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredStepsGateOutcome {
+    /// Whether the gate is hard (not bypassable with `--force`, `--force-all`,
+    /// `force: true`, or skip prompts).
+    pub hard: bool,
+    /// Required step names that have not passed on their current inputs, in declaration order.
+    pub missing_steps: Vec<String>,
+    /// Optional detail explaining why passes could not be verified.
+    pub detail: Option<String>,
+}
+
+impl RequiredStepsGateOutcome {
+    /// Return whether every required step has a valid recorded pass on its current inputs.
+    pub fn is_satisfied(&self) -> bool {
+        self.missing_steps.is_empty()
+    }
+}
+
+/// Context needed to evaluate a step's `requires_passed` prerequisites.
+pub struct RequiredStepsEvalContext<'a> {
+    /// Global state settings (`settings.state`).
+    pub state_settings: &'a StateSettings,
+    /// Active tree session when `settings.state.mode` is `tree` inside a git repo.
+    pub tree_session: Option<&'a TreeRunSession<'a>>,
+    /// All resolved steps in the configuration.
+    pub all_steps: &'a HashMap<String, ResolvedStep>,
+    /// Effective per-step workflow overrides.
+    pub step_overrides: &'a HashMap<String, StepOverride>,
+    /// Interpolation context for key computation.
+    pub interpolation: &'a InterpolationContext,
+    /// Per-step YAML base environments (for included workflows).
+    pub step_base_envs: &'a HashMap<String, HashMap<String, String>>,
+    /// Default workflow YAML base environment.
+    pub base_env: &'a HashMap<String, String>,
+    /// Parent process environment.
+    pub process_env: &'a HashMap<String, String>,
 }
 
 /// Pre-execution snapshot of a step's result key, starting tree OID, and input globs.
@@ -194,6 +247,29 @@ impl<'a> TreeRunSession<'a> {
                     reused_via_diff: true,
                 }
             }
+            TreeEvaluation::PassedMatchingInputs { matched_tree, .. } => {
+                if !dry_run
+                    && is_clean_on_baseline_branch(
+                        self.project_root,
+                        &self.state_settings.baseline_branch,
+                        &prepared.starting_tree,
+                    )
+                {
+                    store.promote_baseline(
+                        &prepared.key,
+                        prepared.starting_tree.clone(),
+                        self.state_settings.baseline_branch.clone(),
+                    );
+                    self.save_store(store);
+                }
+                TreeSatisfactionOutcome {
+                    satisfied: true,
+                    description,
+                    tree: prepared.starting_tree.clone(),
+                    baseline_tree: Some(matched_tree),
+                    reused_via_diff: true,
+                }
+            }
             TreeEvaluation::FailedExactTree { tree, .. } => TreeSatisfactionOutcome {
                 satisfied: false,
                 description,
@@ -278,27 +354,62 @@ impl<'a> TreeRunSession<'a> {
                     }
                 }
 
+                let inputs_hash = if tree_after == starting_tree {
+                    compute_inputs_hash(
+                        self.project_root,
+                        starting_tree,
+                        &prepared.input_files,
+                        self.worktree.project_subpath.as_deref(),
+                    )
+                } else {
+                    None
+                };
+
                 let update_baseline = if started_clean_on_baseline_branch {
                     Some(self.state_settings.baseline_branch.clone())
                 } else {
                     None
                 };
 
-                store.record_pass(
+                store.record_pass_with_inputs(
                     &prepared.key,
                     starting_tree.to_string(),
                     result.duration,
                     result.exit_code,
                     update_baseline,
+                    inputs_hash,
                 );
                 self.save_store(store);
             }
             StepStatus::Failed => {
-                store.record_failure(
+                let inputs_hash = compute_inputs_hash(
+                    self.project_root,
+                    starting_tree,
+                    &prepared.input_files,
+                    self.worktree.project_subpath.as_deref(),
+                );
+                store.record_failure_with_inputs(
                     &prepared.key,
                     starting_tree.to_string(),
                     result.duration,
                     result.exit_code,
+                    inputs_hash,
+                );
+                self.save_store(store);
+            }
+            StepStatus::Skipped if !result.success => {
+                let inputs_hash = compute_inputs_hash(
+                    self.project_root,
+                    starting_tree,
+                    &prepared.input_files,
+                    self.worktree.project_subpath.as_deref(),
+                );
+                store.record_failure_with_inputs(
+                    &prepared.key,
+                    starting_tree.to_string(),
+                    result.duration,
+                    result.exit_code,
+                    inputs_hash,
                 );
                 self.save_store(store);
             }
@@ -314,16 +425,113 @@ impl<'a> TreeRunSession<'a> {
 }
 
 /// Evaluate a prepared step against the shared tree result store when both are active.
+///
+/// When `reuse_recorded_result` is `false`, returns an unsatisfied outcome so
+/// the step executes rather than reusing a recorded pass or falling back to
+/// the time-based rerun window.
 pub fn evaluate_step_tree_outcome(
     session: Option<&TreeRunSession<'_>>,
     store: &mut Option<TreeResultStore>,
     prepared: Option<&PreparedTreeStep>,
     dry_run: bool,
+    reuse_recorded_result: bool,
 ) -> Option<TreeSatisfactionOutcome> {
     let (Some(session), Some(store)) = (session, store.as_mut()) else {
         return None;
     };
+    if !reuse_recorded_result {
+        let tree = prepared
+            .map(|p| p.starting_tree.clone())
+            .unwrap_or_default();
+        return Some(TreeSatisfactionOutcome::reuse_disabled(tree));
+    }
+    store.refresh_from_disk();
     Some(session.evaluate_prepared(store, prepared, dry_run))
+}
+
+/// Evaluate a step's `requires_passed` rule against the shared tree result store.
+///
+/// Returns `None` when `requires_passed` lists no required steps.
+pub fn evaluate_required_steps_gate(
+    requires_passed: &ResolvedRequiresPassed,
+    eval_ctx: &RequiredStepsEvalContext<'_>,
+    store: &mut Option<TreeResultStore>,
+) -> Option<RequiredStepsGateOutcome> {
+    if requires_passed.is_empty() {
+        return None;
+    }
+
+    let (Some(session), Some(store)) = (eval_ctx.tree_session, store.as_mut()) else {
+        let detail = if !eval_ctx.state_settings.is_tree_mode() {
+            "tree-keyed state is not enabled; set settings.state.mode: tree".to_string()
+        } else {
+            "git repository is required to verify tree-keyed step results".to_string()
+        };
+        return Some(RequiredStepsGateOutcome {
+            hard: requires_passed.hard,
+            missing_steps: requires_passed.steps.clone(),
+            detail: Some(detail),
+        });
+    };
+
+    store.refresh_from_disk();
+
+    let Some(current_tree) = capture_worktree_tree(session.project_root) else {
+        return Some(RequiredStepsGateOutcome {
+            hard: requires_passed.hard,
+            missing_steps: requires_passed.steps.clone(),
+            detail: Some("could not capture current git tree".to_string()),
+        });
+    };
+
+    let mut missing_steps = Vec::new();
+    for req_name in &requires_passed.steps {
+        let Some(req_step) = eval_ctx.all_steps.get(req_name) else {
+            missing_steps.push(req_name.clone());
+            continue;
+        };
+        let req_input_files = eval_ctx
+            .step_overrides
+            .get(req_name)
+            .and_then(|ov| ov.input_files.clone())
+            .unwrap_or_else(|| req_step.execution.input_files.clone());
+        let req_base_env = eval_ctx
+            .step_base_envs
+            .get(req_name)
+            .unwrap_or(eval_ctx.base_env);
+        let Some(req_key) = compute_step_result_key(&KeyComputeInputs {
+            step: req_step,
+            input_files: &req_input_files,
+            state_settings: session.state_settings,
+            project_root: session.project_root,
+            interpolation: eval_ctx.interpolation,
+            step_base_env: req_base_env,
+            process_env: eval_ctx.process_env,
+            workflow_name: session.workflow_name,
+            active_environment: session.active_environment,
+            platform_override: None,
+        }) else {
+            missing_steps.push(req_name.clone());
+            continue;
+        };
+
+        let eval = store.evaluate_step(
+            &req_key,
+            &current_tree,
+            &req_input_files,
+            session.project_root,
+            session.worktree.project_subpath.as_deref(),
+        );
+        if !eval.is_passed() {
+            missing_steps.push(req_name.clone());
+        }
+    }
+
+    Some(RequiredStepsGateOutcome {
+        hard: requires_passed.hard,
+        missing_steps,
+        detail: None,
+    })
 }
 
 /// Record a step's execution outcome in the shared tree result store when both are active.
@@ -583,5 +791,125 @@ mod tests {
             failed_entry.outcome,
             crate::state::tree_results::TreeStepOutcome::Failed
         );
+    }
+
+    #[test]
+    fn workflow_runner_sequential_and_parallel_enforce_requires_passed_and_reuse_setting() {
+        use crate::config::RequiresPassedConfig;
+        use std::collections::HashSet;
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let lint_log = temp.path().join("lint.log");
+        let test_log = temp.path().join("test.log");
+        let results_path = temp.path().join("results.json");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        for parallel in [false, true] {
+            let _ = fs::remove_file(&lint_log);
+            let _ = fs::remove_file(&test_log);
+            let _ = fs::remove_file(&results_path);
+
+            let mut config = BivvyConfig::default();
+            config.settings.execution.parallel = parallel;
+            config.settings.state.mode = StateMode::Tree;
+
+            let mut lint_cfg = StepConfig::default();
+            lint_cfg.execution.command = Some(format!("printf x >> '{}'", lint_log.display()));
+            lint_cfg.execution.input_files = vec!["src/**".to_string()];
+            lint_cfg.behavior.reuse_recorded_result = Some(false);
+
+            let mut test_cfg = StepConfig::default();
+            test_cfg.execution.command = Some(format!("printf x >> '{}'", test_log.display()));
+            test_cfg.execution.input_files = vec!["src/**".to_string()];
+            test_cfg.requires_passed = Some(RequiresPassedConfig::Steps(vec!["lint".to_string()]));
+            test_cfg.behavior.reuse_recorded_result = Some(true);
+
+            config.steps.insert("lint".to_string(), lint_cfg.clone());
+            config.steps.insert("test".to_string(), test_cfg.clone());
+            config.workflows.insert(
+                "default".to_string(),
+                WorkflowConfig {
+                    steps: vec![
+                        WorkflowStepEntry::step("test"),
+                        WorkflowStepEntry::step("lint"),
+                    ],
+                    ..Default::default()
+                },
+            );
+
+            let mut steps = HashMap::new();
+            steps.insert(
+                "lint".to_string(),
+                ResolvedStep::from_config("lint", &lint_cfg, None),
+            );
+            steps.insert(
+                "test".to_string(),
+                ResolvedStep::from_config("test", &test_cfg, None),
+            );
+
+            let interp = InterpolationContext::new();
+            let env = HashMap::new();
+
+            let mut only_test = HashSet::new();
+            only_test.insert("test".to_string());
+            let blocked_opts = RunOptions {
+                only: only_test.clone(),
+                force_all: true,
+                ..Default::default()
+            };
+            let mut runner_blocked = WorkflowRunner::new(&config, steps.clone())
+                .with_tree_result_store(TreeResultStore::load(results_path.clone()));
+            let res_blocked = runner_blocked
+                .run(&RunContext {
+                    options: &blocked_opts,
+                    interpolation: &interp,
+                    project_root: &repo,
+                    base_env: &env,
+                    process_env: &env,
+                })
+                .unwrap();
+            assert!(!res_blocked.success);
+            assert!(res_blocked.has_blocked_steps);
+            assert!(res_blocked.steps[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("'lint'"));
+            assert!(!test_log.exists());
+
+            let full_opts = RunOptions::default();
+            let mut runner_full = WorkflowRunner::new(&config, steps.clone())
+                .with_tree_result_store(TreeResultStore::load(results_path.clone()));
+            let res_full = runner_full
+                .run(&RunContext {
+                    options: &full_opts,
+                    interpolation: &interp,
+                    project_root: &repo,
+                    base_env: &env,
+                    process_env: &env,
+                })
+                .unwrap();
+            assert!(res_full.success);
+            assert!(!res_full.has_blocked_steps);
+            assert_eq!(fs::read_to_string(&lint_log).unwrap(), "x");
+            assert_eq!(fs::read_to_string(&test_log).unwrap(), "x");
+
+            let mut runner_again = WorkflowRunner::new(&config, steps)
+                .with_tree_result_store(TreeResultStore::load(results_path.clone()));
+            let res_again = runner_again
+                .run(&RunContext {
+                    options: &full_opts,
+                    interpolation: &interp,
+                    project_root: &repo,
+                    base_env: &env,
+                    process_env: &env,
+                })
+                .unwrap();
+            assert!(res_again.success);
+            assert_eq!(fs::read_to_string(&lint_log).unwrap(), "xx");
+            assert_eq!(fs::read_to_string(&test_log).unwrap(), "x");
+        }
     }
 }

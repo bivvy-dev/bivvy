@@ -92,6 +92,7 @@ Project-wide (or system-wide) defaults for step behavior. Step-level settings ov
 | `no_output_timeout` | int \| string | - | Default no-output watchdog limit for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
 | `after_always` | bool | `false` | Run step `after` hooks even when a step fails, stops in a `before` hook, or is cancelled |
 | `slot_weight` | int \| `"all"` | `1` | Default machine-wide run-slot weight for steps when `settings.run_slots.budget` is set |
+| `reuse_recorded_result` | bool | mode default | Return recorded tree-keyed passing results without re-running (`true` by default in `tree` mode, `false` in `folder` mode) |
 
 ### Step
 
@@ -130,6 +131,8 @@ At minimum, a step needs either `command` or `template`.
 | `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `input_files` | list | `[]` | File globs (with optional `!` exclusions) judged against the shared baseline when `settings.state.mode` is `tree` (alias `input_globs`) |
+| `requires_passed` | list \| object | - | Named steps that must have passed on their current inputs before this step may run (checked on every run including `--only`; hard by default unless `{ steps: [...], hard: false }`) |
+| `reuse_recorded_result` | bool | mode default | Return a recorded passing result from tree-keyed state without re-running when this step's inputs already passed |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |

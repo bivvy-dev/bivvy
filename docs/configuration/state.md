@@ -53,8 +53,9 @@ When `settings.state.mode` is `tree`:
 1. **Shared baseline:** Each clean passing run on `baseline_branch` (default `main`) records that tree as the shared baseline for the repository, step, platform, and settings hash.
 2. **Per-worktree diff:** In any worktree of the repository, Bivvy compares the current tree against the shared baseline. If no changed file matches the step's `input_files` globs, the step counts as passed without running.
 3. **Changed inputs:** If the diff touches any configured `input_files` glob (or if no `input_files` are configured and any file differs), the step runs and records its outcome for that exact tree.
-4. **Exact-tree reuse:** If a worktree matches an exact tree that already passed (for example after rebasing a branch for a merge), Bivvy reuses the pass without re-running.
+4. **Exact-tree and matching-input reuse:** If a worktree matches an exact tree that already passed, or matches the exact input fingerprint of an earlier pass for that step's `input_files`, Bivvy reuses the pass without re-running when `reuse_recorded_result` is enabled (the default in `tree` mode).
 5. **Failures never pass:** Failed runs are recorded as failures, never treated as passes, and never update the shared baseline.
+6. **Cross-run gates:** Steps with `requires_passed` verify each named prerequisite against these recorded results on every run, including `--only`, and refuse to run until every required step has passed on its current inputs.
 
 State for tree-mode repositories is stored once per repository under `~/.bivvy/repos/{repo_hash}/` instead of creating a separate folder under `~/.bivvy/projects/` for each worktree. Repositories that do not opt in keep using per-folder state under `~/.bivvy/projects/`. When an existing repository opts in, Bivvy migrates its prior `state.yml` and `preferences.yml` into `~/.bivvy/repos/{repo_hash}/` without deleting the original files.
 

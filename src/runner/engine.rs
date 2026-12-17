@@ -13,7 +13,7 @@ use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
 use crate::runner::decision::{BlockReason, SkipReason, StepDecision};
 use crate::runner::satisfaction::{self, ComputedSatisfaction};
-use crate::runner::tree_cache::TreeSatisfactionOutcome;
+use crate::runner::tree_cache::{RequiredStepsGateOutcome, TreeSatisfactionOutcome};
 use crate::runner::RerunWindow;
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
@@ -71,6 +71,8 @@ pub struct EngineContext<'a> {
     pub unresolved_gaps: &'a HashSet<String>,
     /// Pre-computed tree-keyed satisfaction verdict when `settings.state.mode` is `tree`.
     pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
+    /// Pre-computed verdict for this step's `requires_passed` prerequisite gate.
+    pub required_steps_gate: Option<&'a RequiredStepsGateOutcome>,
 }
 
 /// Evaluate a step through the full decision matrix.
@@ -103,6 +105,22 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
             };
         }
     };
+
+    if let Some(gate) = ctx.required_steps_gate {
+        if gate.hard && !gate.is_satisfied() {
+            let reason = BlockReason::RequiredStepsNotPassed {
+                missing_steps: gate.missing_steps.clone(),
+                detail: gate.detail.clone(),
+            };
+            let result = EvaluationResult {
+                reason: reason.message(),
+                decision: StepDecision::Block { reason },
+                satisfaction: None,
+            };
+            ctx.evaluated.insert(step_name.to_string(), result.clone());
+            return result;
+        }
+    }
 
     if let Some(failed_dep) = step
         .depends_on
@@ -193,7 +211,25 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         return result;
     }
 
-    if ctx.force_all || ctx.force.contains(step_name) || step.behavior.force {
+    let is_forced = ctx.force_all || ctx.force.contains(step_name) || step.behavior.force;
+
+    if let Some(gate) = ctx.required_steps_gate {
+        if !gate.hard && !gate.is_satisfied() && !is_forced {
+            let reason = BlockReason::RequiredStepsNotPassed {
+                missing_steps: gate.missing_steps.clone(),
+                detail: gate.detail.clone(),
+            };
+            let result = EvaluationResult {
+                reason: reason.message(),
+                decision: StepDecision::Block { reason },
+                satisfaction: None,
+            };
+            ctx.evaluated.insert(step_name.to_string(), result.clone());
+            return result;
+        }
+    }
+
+    if is_forced {
         let result = EvaluationResult {
             decision: StepDecision::Run,
             reason: "forced".to_string(),
@@ -401,6 +437,7 @@ mod tests {
             workflow_name: None,
             unresolved_gaps: &EMPTY_GAPS,
             tree_outcome: None,
+            required_steps_gate: None,
         }
     }
 
@@ -704,6 +741,7 @@ mod tests {
             workflow_name: None,
             unresolved_gaps: &HashSet::new(),
             tree_outcome: None,
+            required_steps_gate: None,
         };
 
         let result = evaluate_step("build", &mut ctx);
@@ -1583,6 +1621,116 @@ mod tests {
                 result.satisfaction.as_ref().unwrap().source,
                 crate::state::satisfaction::SatisfactionSource::ChangeCheck
             );
+        }
+    }
+
+    #[test]
+    fn hard_requires_passed_blocks_even_with_force_and_user_skipped_dep() {
+        let mut steps = HashMap::new();
+        let mut test_step = make_step("test", vec!["lint".to_string()]);
+        test_step.behavior.force = true;
+        steps.insert("lint".to_string(), make_step("lint", vec![]));
+        steps.insert("test".to_string(), test_step);
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut snapshots = SnapshotStore::new(temp.path().to_path_buf());
+        let context = InterpolationContext::new();
+        let mut cache = SatisfactionCache::empty(temp.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let mut user_skipped = HashSet::new();
+        user_skipped.insert("lint".to_string());
+        let satisfied = HashSet::new();
+        let mut force = HashSet::new();
+        force.insert("test".to_string());
+
+        let hard_gate = RequiredStepsGateOutcome {
+            hard: true,
+            missing_steps: vec!["lint".to_string(), "review".to_string()],
+            detail: None,
+        };
+
+        let mut ctx = make_context(
+            &steps,
+            &mut snapshots,
+            &context,
+            &mut cache,
+            &failed,
+            &user_skipped,
+            &satisfied,
+        );
+        ctx.force = &force;
+        ctx.force_all = true;
+        ctx.required_steps_gate = Some(&hard_gate);
+
+        let result = evaluate_step("test", &mut ctx);
+        assert_eq!(
+            result.decision,
+            StepDecision::Block {
+                reason: BlockReason::RequiredStepsNotPassed {
+                    missing_steps: vec!["lint".to_string(), "review".to_string()],
+                    detail: None,
+                },
+            }
+        );
+        assert!(result.reason.contains("'lint'"));
+        assert!(result.reason.contains("'review'"));
+    }
+
+    #[test]
+    fn soft_requires_passed_blocks_without_force_and_allows_with_force() {
+        let mut steps = HashMap::new();
+        steps.insert("test".to_string(), make_step("test", vec![]));
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut snapshots = SnapshotStore::new(temp.path().to_path_buf());
+        let context = InterpolationContext::new();
+        let mut cache = SatisfactionCache::empty(temp.path().join("satisfaction.json"));
+        let failed = HashSet::new();
+        let user_skipped = HashSet::new();
+        let satisfied = HashSet::new();
+
+        let soft_gate = RequiredStepsGateOutcome {
+            hard: false,
+            missing_steps: vec!["lint".to_string()],
+            detail: None,
+        };
+
+        {
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &user_skipped,
+                &satisfied,
+            );
+            ctx.required_steps_gate = Some(&soft_gate);
+            let result = evaluate_step("test", &mut ctx);
+            assert!(matches!(
+                result.decision,
+                StepDecision::Block {
+                    reason: BlockReason::RequiredStepsNotPassed { .. }
+                }
+            ));
+        }
+
+        {
+            let mut force = HashSet::new();
+            force.insert("test".to_string());
+            let mut ctx = make_context(
+                &steps,
+                &mut snapshots,
+                &context,
+                &mut cache,
+                &failed,
+                &user_skipped,
+                &satisfied,
+            );
+            ctx.force = &force;
+            ctx.required_steps_gate = Some(&soft_gate);
+            let result = evaluate_step("test", &mut ctx);
+            assert_eq!(result.decision, StepDecision::Run);
         }
     }
 }

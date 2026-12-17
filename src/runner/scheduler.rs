@@ -3,7 +3,10 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use crate::config::schema::StepOverride;
 use crate::steps::ResolvedStep;
+
+use super::decision::effective_requires_passed;
 
 /// Tracks step readiness and dependency completion during a parallel workflow run.
 ///
@@ -24,7 +27,18 @@ impl ParallelScheduler {
     ///
     /// Dependencies not present in `steps_to_run` (for example, filtered out by
     /// `--only` or `--skip --skip-behavior skip_only`) do not block execution.
+    #[cfg(test)]
     pub(super) fn new(steps_to_run: &[String], steps: &HashMap<String, ResolvedStep>) -> Self {
+        Self::with_overrides(steps_to_run, steps, &HashMap::new())
+    }
+
+    /// Create a scheduler honoring both `depends_on` and workflow-overridden `requires_passed`
+    /// edges for steps present in `steps_to_run`.
+    pub(super) fn with_overrides(
+        steps_to_run: &[String],
+        steps: &HashMap<String, ResolvedStep>,
+        step_overrides: &HashMap<String, StepOverride>,
+    ) -> Self {
         let total = steps_to_run.len();
         let index_by_name: HashMap<&str, usize> = steps_to_run
             .iter()
@@ -38,9 +52,10 @@ impl ParallelScheduler {
         for (idx, step_name) in steps_to_run.iter().enumerate() {
             if let Some(step) = steps.get(step_name) {
                 let mut seen_deps: HashSet<usize> = HashSet::new();
-                for dep in &step.depends_on {
+                let rp = effective_requires_passed(step, step_name, step_overrides);
+                for dep in step.depends_on.iter().chain(rp.steps.iter()) {
                     if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
-                        if seen_deps.insert(dep_idx) {
+                        if dep_idx != idx && seen_deps.insert(dep_idx) {
                             remaining_deps[idx] += 1;
                             dependents[dep_idx].push(idx);
                         }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::config::run_slots::SlotWeight;
 use crate::config::schema::StepOverride;
+use crate::config::state::ResolvedRequiresPassed;
 use crate::steps::ResolvedStep;
 
 /// Resolved per-step execution overrides from a workflow override entry.
@@ -64,6 +65,11 @@ pub enum BlockReason {
     PreconditionFailed { description: String },
     /// A dependency was skipped and its `satisfied_when` conditions failed.
     DependencyUnsatisfied { dependency: String },
+    /// One or more steps named in `requires_passed` have not passed on their current inputs.
+    RequiredStepsNotPassed {
+        missing_steps: Vec<String>,
+        detail: Option<String>,
+    },
 }
 
 impl BlockReason {
@@ -83,7 +89,31 @@ impl BlockReason {
             BlockReason::DependencyUnsatisfied { dependency } => {
                 format!("Blocked (dependency '{}' not satisfied)", dependency)
             }
+            BlockReason::RequiredStepsNotPassed {
+                missing_steps,
+                detail,
+            } => format_required_steps_block_message(missing_steps, detail.as_deref()),
         }
+    }
+}
+
+/// Format the user-facing refusal message for missing `requires_passed` steps.
+pub fn format_required_steps_block_message(
+    missing_steps: &[String],
+    detail: Option<&str>,
+) -> String {
+    let quoted: Vec<String> = missing_steps.iter().map(|s| format!("'{s}'")).collect();
+    let base = match quoted.as_slice() {
+        [] => "required steps have not passed on current inputs".to_string(),
+        [single] => format!("required step {single} has not passed on current inputs"),
+        many => format!(
+            "required steps {} have not passed on current inputs",
+            many.join(", ")
+        ),
+    };
+    match detail {
+        Some(extra) if !extra.is_empty() => format!("Blocked ({base}: {extra})"),
+        _ => format!("Blocked ({base})"),
     }
 }
 
@@ -185,6 +215,41 @@ pub fn effective_after_always(
         .or(step.hooks.after_always)
         .or(workflow_default)
         .unwrap_or(global_default)
+}
+
+/// Resolve the effective `requires_passed` gate for a step, honoring workflow overrides.
+pub fn effective_requires_passed(
+    step: &ResolvedStep,
+    step_name: &str,
+    step_overrides: &std::collections::HashMap<String, StepOverride>,
+) -> ResolvedRequiresPassed {
+    step_overrides
+        .get(step_name)
+        .and_then(|o| o.requires_passed.as_ref())
+        .map(|rp| rp.resolve())
+        .unwrap_or_else(|| step.execution.requires_passed.clone())
+}
+
+/// Resolve whether a step should return a recorded tree-keyed passing result without re-running.
+///
+/// Precedence from highest to lowest:
+/// 1. Workflow per-step override (`workflows.<name>.overrides.<step>.reuse_recorded_result`)
+/// 2. Step-level setting (`steps.<name>.reuse_recorded_result`, including active environment override)
+/// 3. Global default (`settings.defaults.reuse_recorded_result`)
+/// 4. Storage mode default (`true` when `settings.state.mode` is `tree`, `false` otherwise)
+pub fn effective_reuse_recorded_result(
+    step: &ResolvedStep,
+    step_name: &str,
+    step_overrides: &std::collections::HashMap<String, StepOverride>,
+    global_default: Option<bool>,
+    tree_mode: bool,
+) -> bool {
+    step_overrides
+        .get(step_name)
+        .and_then(|o| o.reuse_recorded_result)
+        .or(step.behavior.reuse_recorded_result)
+        .or(global_default)
+        .unwrap_or(tree_mode)
 }
 
 #[cfg(test)]
@@ -513,5 +578,96 @@ mod tests {
             extracted.slot_weight,
             Some(SlotWeight::Keyword(SlotWeightKeyword::All))
         );
+    }
+
+    #[test]
+    fn required_steps_not_passed_block_reason_formats_single_multiple_and_detail() {
+        let single = BlockReason::RequiredStepsNotPassed {
+            missing_steps: vec!["lint".to_string()],
+            detail: None,
+        };
+        assert_eq!(
+            single.message(),
+            "Blocked (required step 'lint' has not passed on current inputs)"
+        );
+
+        let multiple = BlockReason::RequiredStepsNotPassed {
+            missing_steps: vec!["lint".to_string(), "review".to_string()],
+            detail: None,
+        };
+        assert_eq!(
+            multiple.message(),
+            "Blocked (required steps 'lint', 'review' have not passed on current inputs)"
+        );
+
+        let with_detail = BlockReason::RequiredStepsNotPassed {
+            missing_steps: vec!["lint".to_string()],
+            detail: Some("tree-keyed state is not enabled".to_string()),
+        };
+        assert_eq!(
+            with_detail.message(),
+            "Blocked (required step 'lint' has not passed on current inputs: tree-keyed state is not enabled)"
+        );
+    }
+
+    #[test]
+    fn effective_requires_passed_and_reuse_recorded_result_precedence() {
+        use crate::config::{RequiresPassedConfig, RequiresPassedSpec};
+
+        let mut step = make_step("test", vec![]);
+        step.execution.requires_passed = ResolvedRequiresPassed {
+            steps: vec!["lint".to_string()],
+            hard: true,
+        };
+        let mut overrides = HashMap::new();
+
+        let base_rp = effective_requires_passed(&step, "test", &overrides);
+        assert_eq!(base_rp.steps, vec!["lint"]);
+        assert!(base_rp.hard);
+
+        assert!(!effective_reuse_recorded_result(
+            &step, "test", &overrides, None, false
+        ));
+        assert!(effective_reuse_recorded_result(
+            &step, "test", &overrides, None, true
+        ));
+        assert!(!effective_reuse_recorded_result(
+            &step,
+            "test",
+            &overrides,
+            Some(false),
+            true
+        ));
+
+        step.behavior.reuse_recorded_result = Some(true);
+        assert!(effective_reuse_recorded_result(
+            &step,
+            "test",
+            &overrides,
+            Some(false),
+            true
+        ));
+
+        overrides.insert(
+            "test".to_string(),
+            StepOverride {
+                requires_passed: Some(RequiresPassedConfig::Detailed(RequiresPassedSpec {
+                    steps: vec!["review".to_string()],
+                    hard: false,
+                })),
+                reuse_recorded_result: Some(false),
+                ..Default::default()
+            },
+        );
+        let ov_rp = effective_requires_passed(&step, "test", &overrides);
+        assert_eq!(ov_rp.steps, vec!["review"]);
+        assert!(!ov_rp.hard);
+        assert!(!effective_reuse_recorded_result(
+            &step,
+            "test",
+            &overrides,
+            Some(true),
+            true
+        ));
     }
 }

@@ -15,7 +15,7 @@ use crate::config::StateSettings;
 use crate::error::{BivvyError, Result};
 use crate::steps::ResolvedStep;
 
-use super::git_tree::{diff_tree_paths, matching_input_paths};
+use super::git_tree::{compute_inputs_hash, diff_tree_paths, matching_input_paths};
 
 /// Current on-disk schema version for `results.json`.
 pub const TREE_RESULTS_SCHEMA_VERSION: u32 = 1;
@@ -79,6 +79,10 @@ pub struct TreeResultEntry {
     /// Process exit code, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Deterministic SHA-256 fingerprint of the step's matching `input_files` entries
+    /// in the recorded tree, when `input_files` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_hash: Option<String>,
 }
 
 /// Last tree that passed a step on the configured baseline branch (default `main`).
@@ -120,6 +124,11 @@ pub enum TreeEvaluation {
         baseline_tree: String,
         baseline_branch: String,
     },
+    /// A previously recorded pass had the exact same fingerprint for this step's inputs.
+    PassedMatchingInputs {
+        matched_tree: String,
+        entry: TreeResultEntry,
+    },
     /// The exact worktree tree has a recorded failure and must not be treated as a pass.
     FailedExactTree {
         tree: String,
@@ -141,7 +150,9 @@ impl TreeEvaluation {
     pub fn is_passed(&self) -> bool {
         matches!(
             self,
-            Self::PassedExactTree { .. } | Self::PassedUnchangedInputs { .. }
+            Self::PassedExactTree { .. }
+                | Self::PassedUnchangedInputs { .. }
+                | Self::PassedMatchingInputs { .. }
         )
     }
 
@@ -158,6 +169,10 @@ impl TreeEvaluation {
                 "step inputs unchanged relative to {} baseline {}",
                 baseline_branch,
                 short_oid(baseline_tree)
+            ),
+            Self::PassedMatchingInputs { matched_tree, .. } => format!(
+                "reused passed result from tree {} (inputs unchanged)",
+                short_oid(matched_tree)
             ),
             Self::FailedExactTree { tree, .. } => {
                 format!(
@@ -254,6 +269,13 @@ impl TreeResultStore {
         &self.path
     }
 
+    /// Reload scopes from disk when backed by a file and no unsaved mutations exist.
+    pub fn refresh_from_disk(&mut self) {
+        if self.dirty_ops.is_empty() && !self.path.as_os_str().is_empty() && self.path.exists() {
+            self.scopes = read_disk_scopes(&self.path);
+        }
+    }
+
     /// Return the stored baseline record for `key`, if any.
     pub fn baseline(&self, key: &StepResultKey) -> Option<&BaselineRecord> {
         self.scopes
@@ -294,29 +316,58 @@ impl TreeResultStore {
             };
         }
 
-        let Some(ref baseline) = scope.baseline else {
-            return TreeEvaluation::NoBaseline;
-        };
-
-        let Some(changed_paths) = diff_tree_paths(project_root, &baseline.tree, current_tree)
-        else {
-            return TreeEvaluation::BaselineDiffUnavailable {
-                baseline_tree: baseline.tree.clone(),
-            };
-        };
-
-        let matched_paths = matching_input_paths(&changed_paths, input_globs, subpath_prefix);
-        if matched_paths.is_empty() {
-            TreeEvaluation::PassedUnchangedInputs {
-                baseline_tree: baseline.tree.clone(),
-                baseline_branch: baseline.branch.clone(),
+        let baseline_eval = if let Some(ref baseline) = scope.baseline {
+            match diff_tree_paths(project_root, &baseline.tree, current_tree) {
+                Some(changed_paths) => {
+                    let matched_paths =
+                        matching_input_paths(&changed_paths, input_globs, subpath_prefix);
+                    if matched_paths.is_empty() {
+                        return TreeEvaluation::PassedUnchangedInputs {
+                            baseline_tree: baseline.tree.clone(),
+                            baseline_branch: baseline.branch.clone(),
+                        };
+                    }
+                    Some(TreeEvaluation::InputsChanged {
+                        baseline_tree: baseline.tree.clone(),
+                        matched_paths,
+                    })
+                }
+                None => Some(TreeEvaluation::BaselineDiffUnavailable {
+                    baseline_tree: baseline.tree.clone(),
+                }),
             }
         } else {
-            TreeEvaluation::InputsChanged {
-                baseline_tree: baseline.tree.clone(),
-                matched_paths,
+            None
+        };
+
+        if !input_globs.is_empty() {
+            if let Some(current_hash) =
+                compute_inputs_hash(project_root, current_tree, input_globs, subpath_prefix)
+            {
+                let latest_match = scope
+                    .trees
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.inputs_hash.as_deref() == Some(current_hash.as_str())
+                    })
+                    .max_by(|(tree_a, entry_a), (tree_b, entry_b)| {
+                        entry_a
+                            .recorded_at
+                            .cmp(&entry_b.recorded_at)
+                            .then_with(|| tree_a.cmp(tree_b))
+                    });
+                if let Some((matched_tree, entry)) = latest_match {
+                    if entry.outcome == TreeStepOutcome::Passed {
+                        return TreeEvaluation::PassedMatchingInputs {
+                            matched_tree: matched_tree.clone(),
+                            entry: entry.clone(),
+                        };
+                    }
+                }
             }
         }
+
+        baseline_eval.unwrap_or(TreeEvaluation::NoBaseline)
     }
 
     /// Record a passing step execution for `tree`, optionally updating the shared baseline.
@@ -328,6 +379,19 @@ impl TreeResultStore {
         exit_code: Option<i32>,
         update_baseline_branch: Option<String>,
     ) {
+        self.record_pass_with_inputs(key, tree, duration, exit_code, update_baseline_branch, None);
+    }
+
+    /// Record a passing step execution for `tree` along with its input fingerprint.
+    pub fn record_pass_with_inputs(
+        &mut self,
+        key: &StepResultKey,
+        tree: String,
+        duration: Duration,
+        exit_code: Option<i32>,
+        update_baseline_branch: Option<String>,
+        inputs_hash: Option<String>,
+    ) {
         let now = Utc::now();
         let duration_ms = duration.as_millis() as u64;
         let entry = TreeResultEntry {
@@ -335,6 +399,7 @@ impl TreeResultStore {
             recorded_at: now,
             duration_ms,
             exit_code,
+            inputs_hash,
         };
         let baseline = update_baseline_branch.map(|branch| BaselineRecord {
             tree: tree.clone(),
@@ -363,11 +428,24 @@ impl TreeResultStore {
         duration: Duration,
         exit_code: Option<i32>,
     ) {
+        self.record_failure_with_inputs(key, tree, duration, exit_code, None);
+    }
+
+    /// Record a failed step execution for `tree` along with its input fingerprint.
+    pub fn record_failure_with_inputs(
+        &mut self,
+        key: &StepResultKey,
+        tree: String,
+        duration: Duration,
+        exit_code: Option<i32>,
+        inputs_hash: Option<String>,
+    ) {
         let entry = TreeResultEntry {
             outcome: TreeStepOutcome::Failed,
             recorded_at: Utc::now(),
             duration_ms: duration.as_millis() as u64,
             exit_code,
+            inputs_hash,
         };
         let op = PendingTreeOp::RecordFailure {
             key: key.clone(),
@@ -711,6 +789,7 @@ fn apply_op(scopes: &mut HashMap<String, StepScopeData>, op: &PendingTreeOp) {
                     recorded_at: baseline.recorded_at,
                     duration_ms: baseline.duration_ms,
                     exit_code: Some(0),
+                    inputs_hash: None,
                 });
             scope.baseline = Some(baseline.clone());
         }
@@ -1107,5 +1186,70 @@ mod tests {
             .is_some());
         let scope = reloaded.scopes.get(&key.scope_id()).unwrap();
         assert_eq!(scope.trees.len(), 3);
+    }
+
+    #[test]
+    fn evaluate_matches_inputs_hash_after_non_input_edit_without_baseline() {
+        let temp = TempDir::new().unwrap();
+        let repo_dir = temp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        init_sample_repo(&repo_dir);
+
+        let store_path = temp.path().join("results.json");
+        let mut store = TreeResultStore::load(store_path.clone());
+        let key = StepResultKey {
+            step: "lint".to_string(),
+            platform: Some("macos-aarch64".to_string()),
+            settings_hash: Some("hash-lint".to_string()),
+            environment: None,
+            workflow: None,
+        };
+        let inputs = vec!["src/**".to_string()];
+
+        let t1 = super::super::git_tree::capture_worktree_tree(&repo_dir).unwrap();
+        let h1 = compute_inputs_hash(&repo_dir, &t1, &inputs, None);
+        assert!(h1.is_some());
+
+        store.record_pass_with_inputs(
+            &key,
+            t1.clone(),
+            Duration::from_millis(20),
+            Some(0),
+            None,
+            h1.clone(),
+        );
+        store.save(500).unwrap();
+
+        fs::write(repo_dir.join("docs/readme.md"), "docs edit 1\n").unwrap();
+        let t2 = super::super::git_tree::capture_worktree_tree(&repo_dir).unwrap();
+        let reloaded = TreeResultStore::load(store_path.clone());
+        let eval_docs = reloaded.evaluate_step(&key, &t2, &inputs, &repo_dir, None);
+        assert!(eval_docs.is_passed());
+        assert!(matches!(
+            eval_docs,
+            TreeEvaluation::PassedMatchingInputs { .. }
+        ));
+
+        fs::write(repo_dir.join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
+        let t3 = super::super::git_tree::capture_worktree_tree(&repo_dir).unwrap();
+        let eval_src = reloaded.evaluate_step(&key, &t3, &inputs, &repo_dir, None);
+        assert!(!eval_src.is_passed());
+
+        fs::write(repo_dir.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(repo_dir.join("docs/readme.md"), "docs edit 2\n").unwrap();
+        let t4 = super::super::git_tree::capture_worktree_tree(&repo_dir).unwrap();
+        let h4 = compute_inputs_hash(&repo_dir, &t4, &inputs, None);
+        assert_eq!(h4, h1);
+
+        let mut store = TreeResultStore::load(store_path.clone());
+        store.record_failure_with_inputs(&key, t4.clone(), Duration::from_millis(10), Some(1), h4);
+        store.save(500).unwrap();
+
+        fs::write(repo_dir.join("docs/readme.md"), "docs edit 3\n").unwrap();
+        let t5 = super::super::git_tree::capture_worktree_tree(&repo_dir).unwrap();
+        let reloaded_after_fail = TreeResultStore::load(store_path);
+        assert!(!reloaded_after_fail
+            .evaluate_step(&key, &t5, &inputs, &repo_dir, None)
+            .is_passed());
     }
 }

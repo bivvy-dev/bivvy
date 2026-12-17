@@ -19,7 +19,8 @@ use super::plan::ExecutionPlan;
 use super::run_slots::RunSlotsPolicy;
 use super::scheduler::ParallelScheduler;
 use super::tree_cache::{
-    evaluate_step_tree_outcome, record_step_tree_outcome, PreparedTreeStep, TreeRunSession,
+    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
+    PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
 use super::workflow::{record_step_state, RunContext, RunProgress, WorkflowResult, WorkflowRunner};
 
@@ -126,9 +127,11 @@ impl<'a> WorkflowRunner<'a> {
         let step_overrides = resolved_workflow.step_overrides_map();
         let total = plan.steps_to_run.len();
 
-        let mut scheduler = ParallelScheduler::new(&plan.steps_to_run, &self.steps);
+        let mut scheduler =
+            ParallelScheduler::with_overrides(&plan.steps_to_run, &self.steps, &step_overrides);
         let mut slot_results: Vec<Option<StepResult>> = (0..total).map(|_| None).collect();
         let mut all_success = true;
+        let mut has_blocked_steps = false;
         let mut workflow_cancelled = false;
         let mut cancel_lock_ids = Vec::new();
         let mut failed_steps: HashSet<String> = HashSet::new();
@@ -138,8 +141,10 @@ impl<'a> WorkflowRunner<'a> {
         let steps_map = &self.steps;
         let snapshot_store = &mut self.snapshot_store;
         let tree_result_store = &mut self.tree_result_store;
+        let state_settings = &self.config.settings.state;
+        let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
         let tree_session = TreeRunSession::try_new(
-            &self.config.settings.state,
+            state_settings,
             project_root,
             workflow_name,
             options.active_environment.as_deref(),
@@ -167,6 +172,47 @@ impl<'a> WorkflowRunner<'a> {
                         stop_launching = true;
                         break;
                     };
+
+                    let step_forced = options.should_force(step_name)
+                        || workflow_forced.contains(step_name)
+                        || step.behavior.force;
+                    let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
+
+                    let step_requires_passed =
+                        decision::effective_requires_passed(step, step_name, &step_overrides);
+                    if let Some(gate) = evaluate_required_steps_gate(
+                        &step_requires_passed,
+                        &RequiredStepsEvalContext {
+                            state_settings,
+                            tree_session: tree_session.as_ref(),
+                            all_steps: steps_map,
+                            step_overrides: &step_overrides,
+                            interpolation: context,
+                            step_base_envs,
+                            base_env,
+                            process_env,
+                        },
+                        tree_result_store,
+                    ) {
+                        if !gate.is_satisfied() && (gate.hard || !step_forced) {
+                            let message = decision::format_required_steps_block_message(
+                                &gate.missing_steps,
+                                gate.detail.as_deref(),
+                            );
+                            let fail_result =
+                                StepResult::failure(step_name, Duration::ZERO, message, None);
+                            on_progress(RunProgress::StepFinished {
+                                name: step_name,
+                                result: &fail_result,
+                            });
+                            all_success = false;
+                            has_blocked_steps = true;
+                            failed_steps.insert(step_name.clone());
+                            slot_results[idx] = Some(fail_result);
+                            scheduler.mark_done(idx);
+                            continue;
+                        }
+                    }
 
                     if decision::blocked_by_failure(step, &failed_steps) {
                         on_progress(RunProgress::StepSkipped { name: step_name });
@@ -257,11 +303,13 @@ impl<'a> WorkflowRunner<'a> {
                         }
                     }
 
-                    let step_forced = options.should_force(step_name)
-                        || workflow_forced.contains(step_name)
-                        || step.behavior.force;
-                    let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
-
+                    let step_reuse_recorded = decision::effective_reuse_recorded_result(
+                        step,
+                        step_name,
+                        &step_overrides,
+                        global_reuse_recorded,
+                        state_settings.is_tree_mode(),
+                    );
                     let prepared_tree = tree_session.as_ref().and_then(|session| {
                         session.prepare_step(
                             step,
@@ -294,6 +342,7 @@ impl<'a> WorkflowRunner<'a> {
                             tree_result_store,
                             prepared_tree.as_ref(),
                             options.dry_run,
+                            step_reuse_recorded,
                         ) {
                             if outcome.satisfied {
                                 let skip_result = StepResult::skipped(
@@ -480,7 +529,7 @@ impl<'a> WorkflowRunner<'a> {
             cancelled: workflow_cancelled,
             cancel_lock_ids,
             step_reports: Vec::new(),
-            has_blocked_steps: false,
+            has_blocked_steps,
         })
     }
 }

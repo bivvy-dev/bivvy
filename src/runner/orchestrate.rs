@@ -21,7 +21,9 @@ use crate::state::satisfaction::SatisfactionRecord;
 use crate::steps::{ResolvedStep, StepResult};
 use crate::ui::theme::BivvyTheme;
 
-use super::decision::effective_after_always;
+use super::decision::{
+    effective_after_always, effective_requires_passed, effective_reuse_recorded_result,
+};
 use super::json_report::{
     build_json_secret_masker, format_utc_millis, BlockReasonKind, PlannedAction, StepJsonStatus,
     StepOutputJson, StepRunDecision, StepRunReport, SENSITIVE_COMMAND_PLACEHOLDER,
@@ -32,7 +34,10 @@ use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
     WorkflowSnapshot,
 };
-use super::tree_cache::{evaluate_step_tree_outcome, record_step_tree_outcome, TreeRunSession};
+use super::tree_cache::{
+    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
+    RequiredStepsEvalContext, TreeRunSession,
+};
 use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
 
 impl<'a> WorkflowRunner<'a> {
@@ -75,16 +80,16 @@ impl<'a> WorkflowRunner<'a> {
         let mut context = interpolation.clone();
 
         let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
-        let graph = self.build_graph_from_resolved(&resolved_workflow)?;
-        let workflow_steps = resolved_workflow.step_names();
-        let topo_order = graph.topological_order_stable(&workflow_steps)?;
-        let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
-        let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
-
         let mut effective_overrides = resolved_workflow.step_overrides_map();
         for (k, v) in step_overrides {
             effective_overrides.insert(k.clone(), v.clone());
         }
+        let graph = self
+            .build_graph_from_resolved_with_overrides(&resolved_workflow, &effective_overrides)?;
+        let workflow_steps = resolved_workflow.step_names();
+        let topo_order = graph.topological_order_stable(&workflow_steps)?;
+        let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
+        let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
 
         let mut effective_force = options.force.clone();
         effective_force.extend(resolved_workflow.forced_steps());
@@ -271,6 +276,29 @@ impl<'a> WorkflowRunner<'a> {
                 self.config.settings.defaults.after_always,
             );
 
+            let step_requires_passed =
+                effective_requires_passed(step, step_name, &effective_overrides);
+            let required_steps_gate = evaluate_required_steps_gate(
+                &step_requires_passed,
+                &RequiredStepsEvalContext {
+                    state_settings: &self.config.settings.state,
+                    tree_session: tree_session.as_ref(),
+                    all_steps: &self.steps,
+                    step_overrides: &effective_overrides,
+                    interpolation: &context,
+                    step_base_envs: &step_base_envs,
+                    base_env,
+                    process_env,
+                },
+                &mut self.tree_result_store,
+            );
+            let step_reuse_recorded = effective_reuse_recorded_result(
+                step,
+                step_name,
+                &effective_overrides,
+                self.config.settings.defaults.reuse_recorded_result,
+                self.config.settings.state.is_tree_mode(),
+            );
             let prepared_tree = tree_session.as_ref().and_then(|session| {
                 session.prepare_step(
                     step,
@@ -285,6 +313,7 @@ impl<'a> WorkflowRunner<'a> {
                 &mut self.tree_result_store,
                 prepared_tree.as_ref(),
                 options.dry_run,
+                step_reuse_recorded,
             );
 
             let exec_opts = StepExecutionOptions {
@@ -303,6 +332,7 @@ impl<'a> WorkflowRunner<'a> {
                 secret_patterns,
                 run_slots: run_slots_policy.as_ref(),
                 tree_outcome: tree_outcome.as_ref(),
+                required_steps_gate: required_steps_gate.as_ref(),
                 capture_tree_baseline_branch: tree_session
                     .as_ref()
                     .map(|session| session.baseline_branch()),
@@ -441,6 +471,15 @@ impl<'a> WorkflowRunner<'a> {
                             );
                         }
                         SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                            if category == SkipCategory::RecoverySkipped {
+                                record_step_tree_outcome(
+                                    tree_session.as_ref(),
+                                    &mut self.tree_result_store,
+                                    prepared_tree.as_ref(),
+                                    &result,
+                                    options.dry_run,
+                                );
+                            }
                             reports_by_name.insert(
                                 step_name.clone(),
                                 build_skipped_report(

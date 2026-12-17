@@ -66,8 +66,11 @@ pub use schema::{
     WorkflowSettings, WorkflowStepEntry,
 };
 pub use state::{
-    collect_state_validation_errors, has_configured_input_files, validate_input_pattern,
-    ResultKeyConfig, StateMode, StateSettings, StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
+    collect_requires_passed_validation_errors, collect_state_validation_errors,
+    has_configured_input_files, has_configured_requires_passed,
+    has_configured_reuse_recorded_result, validate_input_pattern, RequiresPassedConfig,
+    RequiresPassedSpec, ResolvedRequiresPassed, ResultKeyConfig, StateMode, StateSettings,
+    StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
 };
 
 // Workflow resolution re-exports

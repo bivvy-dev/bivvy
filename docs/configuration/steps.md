@@ -179,6 +179,76 @@ steps:
 - Omit `input_files` to treat any changed file relative to the baseline as requiring a run.
 - You can also override `input_files` per environment or in workflow `overrides`.
 
+## Requiring Passed Steps Across Runs (`requires_passed`)
+
+Use `requires_passed` with `settings.state.mode: tree` to block a step until named steps have passed on their current inputs. Bivvy checks this rule on every run, including `bivvy run --only <step>`.
+
+```yaml
+settings:
+  state:
+    mode: tree
+
+steps:
+  lint:
+    command: "cargo clippy"
+    input_files:
+      - "src/**"
+  review:
+    command: "scripts/review.sh"
+    input_files:
+      - "src/**"
+      - "docs/**"
+  test:
+    command: "cargo test"
+    input_files:
+      - "src/**"
+      - "tests/**"
+    requires_passed: [lint, review]
+```
+
+If any required step has not passed on its current inputs, Bivvy refuses to run the gated step, names every missing step, and exits with code `6` (and `block_reason: "required_steps_not_passed"` under `--json`).
+
+By default, `requires_passed` is a hard gate: `--force`, `--force-all`, step `force: true`, and skip prompts cannot bypass it. To allow `--force` or `--force-all` to bypass a gate, use the object form with `hard: false`:
+
+```yaml
+steps:
+  test:
+    command: "cargo test"
+    requires_passed:
+      steps: [lint, review]
+      hard: false
+```
+
+- Editing a file only makes a step's earlier pass stop counting when that file matches the step's own `input_files`.
+- In a full workflow run, Bivvy runs any in-workflow `requires_passed` prerequisites before the gated step.
+- You can override `requires_passed` per environment or in workflow `overrides`.
+
+## Reusing Recorded Results (`reuse_recorded_result`)
+
+When `settings.state.mode` is `tree`, steps return their recorded pass without running again whenever their inputs already passed. Control this behavior per step, per environment, per workflow override, or globally under `settings.defaults.reuse_recorded_result`:
+
+```yaml
+settings:
+  state:
+    mode: tree
+  defaults:
+    reuse_recorded_result: false
+
+steps:
+  lint:
+    command: "cargo clippy"
+    input_files: ["src/**"]
+  test:
+    command: "cargo test"
+    input_files: ["src/**", "tests/**"]
+    requires_passed: [lint]
+    reuse_recorded_result: true
+```
+
+- Set `reuse_recorded_result: true` to return the recorded pass without running when inputs are unchanged.
+- Set `reuse_recorded_result: false` to always run the step while still recording its pass or failure for downstream `requires_passed` gates.
+- Omit `reuse_recorded_result` to keep the default (`true` in `tree` mode, `false` in `folder` mode).
+
 ## Timeouts and No-Output Watchdog
 
 Set `timeout` to stop a step if it runs longer than a fixed wall-clock limit, and set `no_output_timeout` to stop a step if it produces no stdout or stderr output for a set duration.

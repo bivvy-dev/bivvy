@@ -308,6 +308,8 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         after_always: overlay.after_always.or(base.after_always),
         slot_weight: overlay.slot_weight.or(base.slot_weight),
         input_files: overlay.input_files.or(base.input_files),
+        requires_passed: overlay.requires_passed.or(base.requires_passed),
+        reuse_recorded_result: overlay.reuse_recorded_result.or(base.reuse_recorded_result),
     }
 }
 
@@ -323,6 +325,8 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.after_always.is_none()
         && ov.slot_weight.is_none()
         && ov.input_files.is_none()
+        && ov.requires_passed.is_none()
+        && ov.reuse_recorded_result.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -1110,5 +1114,58 @@ workflows:
             overridden_map["step-b"].slot_weight,
             Some(SlotWeight::Keyword(SlotWeightKeyword::All))
         );
+    }
+
+    #[test]
+    fn resolve_workflow_merges_requires_passed_and_reuse_recorded_result_across_includes() {
+        let config = parse(
+            r#"
+steps:
+  lint:
+    command: "true"
+  review:
+    command: "true"
+  test:
+    command: "true"
+workflows:
+  inner:
+    steps: [lint, review, test]
+    overrides:
+      test:
+        requires_passed: [lint]
+        reuse_recorded_result: false
+  outer_inherits:
+    steps:
+      - workflow: inner
+  outer_overrides:
+    steps:
+      - workflow: inner
+    overrides:
+      test:
+        requires_passed:
+          steps: [lint, review]
+          hard: false
+        reuse_recorded_result: true
+"#,
+        );
+
+        let inherited = resolve_workflow(&config, "outer_inherits").unwrap();
+        let inherited_map = inherited.step_overrides_map();
+        assert_eq!(
+            inherited_map["test"]
+                .requires_passed
+                .as_ref()
+                .unwrap()
+                .steps(),
+            &["lint".to_string()]
+        );
+        assert_eq!(inherited_map["test"].reuse_recorded_result, Some(false));
+
+        let overridden = resolve_workflow(&config, "outer_overrides").unwrap();
+        let overridden_map = overridden.step_overrides_map();
+        let rp = overridden_map["test"].requires_passed.as_ref().unwrap();
+        assert_eq!(rp.steps(), &["lint".to_string(), "review".to_string()]);
+        assert!(!rp.is_hard());
+        assert_eq!(overridden_map["test"].reuse_recorded_result, Some(true));
     }
 }
