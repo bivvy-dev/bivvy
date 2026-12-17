@@ -74,6 +74,10 @@ pub enum BivvyError {
         pid: u32,
     },
 
+    /// A step could not obtain a machine-wide run slot or was refused by a pre-run resource check.
+    #[error("{message}")]
+    SlotUnavailable { message: String },
+
     /// Shell operation failed (e.g., spawning a debug shell).
     #[error("Shell error: {message}")]
     ShellError { message: String },

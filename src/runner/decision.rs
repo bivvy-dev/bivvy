@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::config::run_slots::SlotWeight;
 use crate::config::schema::StepOverride;
 use crate::steps::ResolvedStep;
 
@@ -14,9 +15,10 @@ pub(super) struct StepExecOverrides {
     pub run_lock: Option<bool>,
     pub timeout: Option<Option<Duration>>,
     pub no_output_timeout: Option<Option<Duration>>,
+    pub slot_weight: Option<SlotWeight>,
 }
 
-/// Extract run-lock and timeout overrides from an optional workflow [`StepOverride`].
+/// Extract run-lock, timeout, and slot-weight overrides from an optional workflow [`StepOverride`].
 pub(super) fn resolve_step_exec_overrides(
     step_override: Option<&StepOverride>,
 ) -> StepExecOverrides {
@@ -28,6 +30,7 @@ pub(super) fn resolve_step_exec_overrides(
         no_output_timeout: step_override
             .and_then(|o| o.no_output_timeout.as_ref())
             .map(|tv| crate::steps::resolved::resolve_timeout(Some(tv))),
+        slot_weight: step_override.and_then(|o| o.slot_weight),
     }
 }
 
@@ -488,5 +491,27 @@ mod tests {
             Some(true),
             true
         ));
+    }
+
+    #[test]
+    fn resolve_step_exec_overrides_extracts_slot_weight() {
+        use crate::config::{SlotWeight, SlotWeightKeyword};
+
+        let none = resolve_step_exec_overrides(None);
+        assert_eq!(none.slot_weight, None);
+
+        let default_ov = StepOverride::default();
+        let unset = resolve_step_exec_overrides(Some(&default_ov));
+        assert_eq!(unset.slot_weight, None);
+
+        let weighted_ov = StepOverride {
+            slot_weight: Some(SlotWeight::Keyword(SlotWeightKeyword::All)),
+            ..Default::default()
+        };
+        let extracted = resolve_step_exec_overrides(Some(&weighted_ov));
+        assert_eq!(
+            extracted.slot_weight,
+            Some(SlotWeight::Keyword(SlotWeightKeyword::All))
+        );
     }
 }

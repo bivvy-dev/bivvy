@@ -28,6 +28,7 @@ use super::json_report::{
     StepOutputJson, StepRunDecision, StepRunReport, SENSITIVE_COMMAND_PLACEHOLDER,
 };
 use super::plan::build_execution_plan;
+use super::run_slots::RunSlotsPolicy;
 use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
     WorkflowSnapshot,
@@ -91,6 +92,11 @@ impl<'a> WorkflowRunner<'a> {
         let total = plan.steps_to_run.len();
         let theme = BivvyTheme::new();
         let secret_patterns = &self.config.settings.env_vars.secret_env;
+        let run_slots_policy = RunSlotsPolicy::from_settings(
+            &self.config.settings.run_slots,
+            self.config.settings.defaults.slot_weight,
+            project_root,
+        )?;
         let mut reports_by_name: HashMap<String, StepRunReport> = HashMap::new();
 
         event_bus.emit(&BivvyEvent::WorkflowStarted {
@@ -200,6 +206,7 @@ impl<'a> WorkflowRunner<'a> {
                     effective_force: &effective_force,
                     theme: &theme,
                     start,
+                    run_slots: run_slots_policy.as_ref(),
                 },
                 RunInputs {
                     gap_checker,
@@ -269,6 +276,7 @@ impl<'a> WorkflowRunner<'a> {
                 provided_requirements: &options.provided_requirements,
                 after_always: step_after_always,
                 secret_patterns,
+                run_slots: run_slots_policy.as_ref(),
             };
 
             let exec_state = StepExecState {

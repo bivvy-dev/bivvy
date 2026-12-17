@@ -306,6 +306,7 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         timeout: overlay.timeout.or(base.timeout),
         no_output_timeout: overlay.no_output_timeout.or(base.no_output_timeout),
         after_always: overlay.after_always.or(base.after_always),
+        slot_weight: overlay.slot_weight.or(base.slot_weight),
     }
 }
 
@@ -319,6 +320,7 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.timeout.is_none()
         && ov.no_output_timeout.is_none()
         && ov.after_always.is_none()
+        && ov.slot_weight.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -1053,6 +1055,58 @@ workflows:
         assert_eq!(
             overridden.step_overrides_map()["step-b"].after_always,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn resolve_workflow_merges_slot_weight_overrides_across_includes() {
+        use crate::config::{SlotWeight, SlotWeightKeyword};
+
+        let config = parse(
+            r#"
+steps:
+  step-a: { command: "true" }
+  step-b: { command: "true" }
+workflows:
+  inner:
+    steps: [step-a, step-b]
+    overrides:
+      step-a:
+        slot_weight: 3
+      step-b:
+        slot_weight: all
+  outer_inherits:
+    steps:
+      - workflow: inner
+  outer_overrides:
+    steps:
+      - workflow: inner
+    overrides:
+      step-a:
+        slot_weight: 0
+"#,
+        );
+
+        let inherited = resolve_workflow(&config, "outer_inherits").unwrap();
+        let inherited_map = inherited.step_overrides_map();
+        assert_eq!(
+            inherited_map["step-a"].slot_weight,
+            Some(SlotWeight::Units(3))
+        );
+        assert_eq!(
+            inherited_map["step-b"].slot_weight,
+            Some(SlotWeight::Keyword(SlotWeightKeyword::All))
+        );
+
+        let overridden = resolve_workflow(&config, "outer_overrides").unwrap();
+        let overridden_map = overridden.step_overrides_map();
+        assert_eq!(
+            overridden_map["step-a"].slot_weight,
+            Some(SlotWeight::Units(0))
+        );
+        assert_eq!(
+            overridden_map["step-b"].slot_weight,
+            Some(SlotWeight::Keyword(SlotWeightKeyword::All))
         );
     }
 }

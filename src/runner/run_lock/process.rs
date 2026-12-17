@@ -131,12 +131,12 @@ impl Drop for CancelSignalGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
             let mut saved = SAVED_SIGNALS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let remaining = SIGNAL_GUARD_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
             if remaining == 0 {
+                ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
                 if let Some(prev) = saved.take() {
                     unsafe {
                         libc::sigaction(libc::SIGTERM, &prev.sigterm, std::ptr::null_mut());
@@ -802,5 +802,28 @@ mod tests {
         assert!(!state.is_cancelled());
         assert!(state.on_signal(libc::SIGTERM));
         assert!(state.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_cancel_signal_guards_preserve_active_child_pgid_until_last_drop() {
+        let outer = CancelSignalGuard::install();
+        let inner = CancelSignalGuard::install();
+        set_active_child_pgid(Some(4242));
+        assert_eq!(ACTIVE_CHILD_PGID.load(Ordering::SeqCst), 4242);
+
+        drop(inner);
+        assert_eq!(
+            ACTIVE_CHILD_PGID.load(Ordering::SeqCst),
+            4242,
+            "dropping a nested guard must not clear another active step's child pgid"
+        );
+
+        drop(outer);
+        assert_eq!(
+            ACTIVE_CHILD_PGID.load(Ordering::SeqCst),
+            0,
+            "dropping the last guard must clear ACTIVE_CHILD_PGID"
+        );
     }
 }

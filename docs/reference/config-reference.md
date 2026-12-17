@@ -46,6 +46,21 @@ Complete reference for every configurable field in Bivvy. See the annotated YAML
 | `default_environment` | string | — | Default environment when `--env` is not set |
 | `environments` | map of [EnvironmentConfig](#environment-config) | `{}` | Custom environment definitions |
 | `defaults` | [Defaults](#defaults) | `{}` | Default values for step behavior flags |
+| `run_slots` | [RunSlots](#run-slots) | `{}` | Machine-wide run-slot budget and pre-run disk/load checks |
+
+### Run Slots
+
+Machine-wide concurrency budget and pre-run resource guards shared across `bivvy` processes under `~/.bivvy`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `budget` | int | - | Total slot budget (`>= 1` when set; omit to disable) |
+| `wait_timeout` | int \| string | - | Maximum wait duration (seconds or `"500ms"`, `"30s"`, `"5m"`, `"0"` for no wait, `"none"` for unlimited) |
+| `disk.min_free` | int \| string | - | Minimum free disk space required before running (bytes or `"500MiB"`, `"10GiB"`, `"10GB"`) |
+| `disk.path` | path | project root | Filesystem path to check |
+| `disk.action` | `refuse` \| `delay` | `refuse` | Block immediately (`refuse`) or wait (`delay` / `wait`) |
+| `load.max` | number | - | Maximum allowed 1-minute system load average (positive number; checked on macOS/Linux, skipped with a warning on Windows) |
+| `load.action` | `refuse` \| `delay` | `refuse` | Block immediately (`refuse`) or wait (`delay` / `wait`) |
 
 ### Defaults
 
@@ -59,6 +74,7 @@ Project-wide (or system-wide) defaults for step behavior. Step-level settings ov
 | `timeout` | int \| string | - | Default wall-clock timeout for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
 | `no_output_timeout` | int \| string | - | Default no-output watchdog limit for all steps (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`). |
 | `after_always` | bool | `false` | Run step `after` hooks even when a step fails, stops in a `before` hook, or is cancelled |
+| `slot_weight` | int \| `"all"` | `1` | Default machine-wide run-slot weight for steps when `settings.run_slots.budget` is set |
 
 ### Step
 
@@ -93,6 +109,7 @@ At minimum, a step needs either `command` or `template`.
 | `sensitive` | bool | `false` | Hide command and suppress output |
 | `force` | bool | `false` | Always re-run, bypassing `check`/`checks`/`satisfied_when` (equivalent to listing the step in `--force` on every run; preconditions still apply) |
 | `run_lock` | bool | `false` | Hold a worktree run lock while the step executes so `bivvy status --active` detects it and `bivvy cancel` can stop it |
+| `slot_weight` | int \| `"all"` | `1` | Machine-wide run-slot weight consumed while the step runs (`0` skips slot acquisition; alias `weight`) |
 | `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
@@ -213,6 +230,7 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `timeout` | int \| string | - | Override step's `timeout` limit (`0` or `"none"` disables it) |
 | `no_output_timeout` | int \| string | - | Override step's `no_output_timeout` watchdog (`0` or `"none"` disables it) |
 | `after_always` | bool | - | Override step's `after_always` flag |
+| `slot_weight` | int \| `"all"` | - | Override step's `slot_weight` (alias `weight`) |
 
 > **Note:** The schema also accepts `skip_prompt` (bool) and `required` (bool)
 > for backward compatibility, but these fields are not read by the runner —
@@ -303,6 +321,7 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional — only 
 | `run_lock` | bool | Override run_lock flag |
 | `timeout` | int \| string | Override wall-clock step timeout (`0` or `"none"` disables it) |
 | `no_output_timeout` | int \| string | Override no-output watchdog limit (`0` or `"none"` disables it) |
+| `slot_weight` | int \| `"all"` | Override machine-wide run-slot weight (alias `weight`) |
 
 ### Var Definition
 

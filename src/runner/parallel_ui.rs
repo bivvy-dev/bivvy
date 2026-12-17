@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -36,6 +36,7 @@ use super::orchestrate::{
 use super::parallel::step_requires_exclusive_guard;
 use super::patterns::StepContext;
 use super::plan::ExecutionPlan;
+use super::run_slots::{RunSlotsPolicy, SlotWaitEvent, WaitStatusCallback};
 use super::scheduler::ParallelScheduler;
 use super::step_manager::{
     PreparedStep, SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager,
@@ -57,6 +58,7 @@ pub(super) struct ParallelUiRun<'a> {
     pub effective_force: &'a HashSet<String>,
     pub theme: &'a BivvyTheme,
     pub start: Instant,
+    pub run_slots: Option<&'a RunSlotsPolicy>,
 }
 
 struct ActiveStep {
@@ -76,6 +78,15 @@ struct PendingRecovery {
     analysis: FailureAnalysis,
 }
 
+enum UiWorkerMessage {
+    Waiting {
+        step_name: String,
+        reason: String,
+        detail: String,
+    },
+    Done(Box<UiWorkerOutcome>),
+}
+
 struct UiWorkerOutcome {
     idx: usize,
     outcome: Result<StepResult>,
@@ -84,7 +95,7 @@ struct UiWorkerOutcome {
 }
 
 struct UiWorkerPanicGuard<'a> {
-    tx: mpsc::Sender<UiWorkerOutcome>,
+    tx: mpsc::Sender<UiWorkerMessage>,
     idx: usize,
     step_name: &'a str,
     started: Instant,
@@ -94,27 +105,34 @@ struct UiWorkerPanicGuard<'a> {
 impl<'a> UiWorkerPanicGuard<'a> {
     fn send(mut self, outcome: Result<StepResult>) {
         self.sent = true;
-        let _ = self.tx.send(UiWorkerOutcome {
-            idx: self.idx,
-            outcome,
-            elapsed: self.started.elapsed(),
-            panicked: false,
-        });
+        let _ = self
+            .tx
+            .send(UiWorkerMessage::Done(Box::new(UiWorkerOutcome {
+                idx: self.idx,
+                outcome,
+                elapsed: self.started.elapsed(),
+                panicked: false,
+            })));
     }
 }
 
 impl Drop for UiWorkerPanicGuard<'_> {
     fn drop(&mut self) {
         if !self.sent {
-            let _ = self.tx.send(UiWorkerOutcome {
-                idx: self.idx,
-                outcome: Err(BivvyError::StepExecutionError {
-                    step: self.step_name.to_string(),
-                    message: format!("Step '{}' worker panicked during execution", self.step_name),
-                }),
-                elapsed: self.started.elapsed(),
-                panicked: true,
-            });
+            let _ = self
+                .tx
+                .send(UiWorkerMessage::Done(Box::new(UiWorkerOutcome {
+                    idx: self.idx,
+                    outcome: Err(BivvyError::StepExecutionError {
+                        step: self.step_name.to_string(),
+                        message: format!(
+                            "Step '{}' worker panicked during execution",
+                            self.step_name
+                        ),
+                    }),
+                    elapsed: self.started.elapsed(),
+                    panicked: true,
+                })));
         }
     }
 }
@@ -134,6 +152,7 @@ struct SharedEnv<'a> {
     steps_to_run: &'a [String],
     theme: &'a BivvyTheme,
     start: Instant,
+    run_slots: Option<&'a RunSlotsPolicy>,
 }
 
 struct ParallelRunState {
@@ -511,7 +530,7 @@ fn render_step_outcome_block(
 
 struct WorkerRuntime<'scope, 'env> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
-    tx: mpsc::Sender<UiWorkerOutcome>,
+    tx: mpsc::Sender<UiWorkerMessage>,
     active_steps: HashMap<usize, ActiveStep>,
     pending_recovery: VecDeque<PendingRecovery>,
     in_flight_exclusive: bool,
@@ -532,8 +551,30 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
         } else {
             step.execution.command.clone()
         };
-        active.step_display.start_running(&display_command);
+        let may_wait = !env.dry_run && env.run_slots.is_some();
+        active
+            .step_display
+            .begin_execution(&display_command, may_wait);
         let output_callback = active.step_display.live_output_callback();
+        let wait_callback: Option<WaitStatusCallback> = if may_wait {
+            let display_cb = active.step_display.wait_status_callback();
+            let wait_tx = self.tx.clone();
+            let step_label = step_name.to_string();
+            Some(Arc::new(move |event| {
+                if let SlotWaitEvent::Waiting(status) = event {
+                    let _ = wait_tx.send(UiWorkerMessage::Waiting {
+                        step_name: step_label.clone(),
+                        reason: status.reason.category().to_string(),
+                        detail: status.message(),
+                    });
+                }
+                if let Some(ref cb) = display_cb {
+                    cb(event);
+                }
+            }))
+        } else {
+            None
+        };
         let capture_output = output_callback.is_none();
 
         let exec_overrides = resolve_step_exec_overrides(env.effective_overrides.get(step_name));
@@ -548,6 +589,9 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             timeout_override: exec_overrides.timeout,
             no_output_timeout_override: exec_overrides.no_output_timeout,
             after_always: Some(active.step_after_always),
+            run_slots: env.run_slots.cloned(),
+            slot_weight_override: exec_overrides.slot_weight,
+            wait_callback,
         };
         if active.was_exclusive {
             self.in_flight_exclusive = true;
@@ -725,6 +769,25 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             Err(e @ BivvyError::RunLocked { .. }) => {
                 active.step_display.finish_and_clear();
                 let action = step_mgr.handle_run_locked(e.to_string(), ui, comp.event_bus);
+                comp.run_state.apply_action(
+                    done.idx,
+                    action,
+                    comp.env,
+                    comp.context,
+                    comp.snapshot_store,
+                    comp.satisfaction_cache,
+                );
+                comp.scheduler.mark_done(done.idx);
+                comp.workflow_display.update_progress(
+                    comp.scheduler.done_count(),
+                    total,
+                    comp.env.start.elapsed(),
+                );
+                return;
+            }
+            Err(e @ BivvyError::SlotUnavailable { .. }) => {
+                active.step_display.finish_and_clear();
+                let action = step_mgr.handle_slot_unavailable(e.to_string(), ui, comp.event_bus);
                 comp.run_state.apply_action(
                     done.idx,
                     action,
@@ -978,6 +1041,7 @@ impl<'a> WorkflowRunner<'a> {
             effective_force,
             theme,
             start,
+            run_slots,
         } = run;
         let RunContext {
             options,
@@ -1018,6 +1082,7 @@ impl<'a> WorkflowRunner<'a> {
             steps_to_run: &plan.steps_to_run,
             theme,
             start,
+            run_slots,
         };
         let snapshot_store = &mut self.snapshot_store;
         let global_after_always = self.config.settings.defaults.after_always;
@@ -1025,7 +1090,7 @@ impl<'a> WorkflowRunner<'a> {
         workflow_display.start_progress(total);
 
         std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel::<UiWorkerOutcome>();
+            let (tx, rx) = mpsc::channel::<UiWorkerMessage>();
             let mut runtime = WorkerRuntime {
                 scope,
                 tx,
@@ -1095,6 +1160,7 @@ impl<'a> WorkflowRunner<'a> {
                         provided_requirements: &options.provided_requirements,
                         after_always: step_after_always,
                         secret_patterns: env.secret_patterns,
+                        run_slots: env.run_slots,
                     };
 
                     let existing_results: Vec<StepResult> = Vec::new();
@@ -1219,12 +1285,12 @@ impl<'a> WorkflowRunner<'a> {
                     continue;
                 }
 
-                let Ok(first_done) = rx.recv() else {
+                let Ok(first_msg) = rx.recv() else {
                     break;
                 };
-                let mut completed_batch = vec![first_done];
+                let mut message_batch = vec![first_msg];
                 while let Ok(more) = rx.try_recv() {
-                    completed_batch.push(more);
+                    message_batch.push(more);
                 }
 
                 {
@@ -1238,8 +1304,23 @@ impl<'a> WorkflowRunner<'a> {
                         workflow_display,
                         event_bus,
                     };
-                    for done in completed_batch {
-                        runtime.handle_worker_done(done, ui, &mut comp);
+                    for msg in message_batch {
+                        match msg {
+                            UiWorkerMessage::Waiting {
+                                step_name,
+                                reason,
+                                detail,
+                            } => {
+                                comp.event_bus.emit(&BivvyEvent::StepWaiting {
+                                    name: step_name,
+                                    reason,
+                                    detail,
+                                });
+                            }
+                            UiWorkerMessage::Done(done) => {
+                                runtime.handle_worker_done(*done, ui, &mut comp);
+                            }
+                        }
                     }
                 }
 

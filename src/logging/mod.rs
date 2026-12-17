@@ -308,9 +308,12 @@ impl EventLogger {
         if let Err(e) = writeln!(self.writer) {
             tracing::debug!("Failed to write newline to log: {}", e);
         }
-        if matches!(event, BivvyEvent::SessionStarted { .. }) {
+        if matches!(
+            event,
+            BivvyEvent::SessionStarted { .. } | BivvyEvent::StepWaiting { .. }
+        ) {
             if let Err(e) = self.writer.flush() {
-                tracing::debug!("Failed to flush session start event to log: {}", e);
+                tracing::debug!("Failed to flush event to log: {}", e);
             }
         }
     }

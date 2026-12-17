@@ -134,6 +134,30 @@ steps:
 
 While the step runs, other tools can check `bivvy status --active --json` to detect the active run and call `bivvy cancel` to stop the step and its child processes immediately. The lock is removed when the step finishes, fails, or is cancelled, and stale locks from crashed processes are ignored.
 
+## Run-Slot Weight
+
+When `settings.run_slots.budget` is configured, set `slot_weight` (alias `weight`) to declare how many machine-wide slots a step consumes while running.
+
+```yaml
+steps:
+  full-test-suite:
+    command: "cargo test --workspace"
+    slot_weight: all
+  lint:
+    command: "cargo clippy"
+    slot_weight: 1
+  check-message:
+    command: "scripts/check-message.sh"
+    slot_weight: 0
+```
+
+- Omit `slot_weight` to inherit `settings.defaults.slot_weight` (defaults to `1`).
+- Set `slot_weight: all` (or `full`) to claim the entire configured budget.
+- Set a positive integer (such as `2` or `4`); values larger than the machine budget clamp to the budget so shared configs still run on smaller machines.
+- Set `slot_weight: 0` to let a lightweight step run without taking any slots.
+
+See [Machine-Wide Run Slots and Resource Checks](settings.md#machine-wide-run-slots-and-resource-checks) for configuring the budget, wait limit, disk floor, and load limit.
+
 ## Timeouts and No-Output Watchdog
 
 Set `timeout` to stop a step if it runs longer than a fixed wall-clock limit, and set `no_output_timeout` to stop a step if it produces no stdout or stderr output for a set duration.

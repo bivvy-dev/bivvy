@@ -23,6 +23,7 @@ use super::decision;
 use super::dependency::{DependencyGraph, SkipBehavior};
 use super::json_report::{StepRunDecision, StepRunReport};
 use super::plan::build_execution_plan;
+use super::run_slots::RunSlotsPolicy;
 
 /// Progress events emitted during workflow execution.
 #[derive(Debug)]
@@ -229,6 +230,11 @@ impl<'a> WorkflowRunner<'a> {
         let workflow_forced = resolved_workflow.forced_steps();
 
         let total = plan.steps_to_run.len();
+        let run_slots_policy = RunSlotsPolicy::from_settings(
+            &self.config.settings.run_slots,
+            self.config.settings.defaults.slot_weight,
+            project_root,
+        )?;
 
         for skip_name in &plan.flag_skipped {
             on_progress(RunProgress::StepSkipped { name: skip_name });
@@ -246,6 +252,7 @@ impl<'a> WorkflowRunner<'a> {
                     plan,
                     step_base_envs: &step_base_envs,
                     start,
+                    run_slots: run_slots_policy.as_ref(),
                 },
                 gap_checker,
                 state,
@@ -375,6 +382,9 @@ impl<'a> WorkflowRunner<'a> {
                 timeout_override: exec_overrides.timeout,
                 no_output_timeout_override: exec_overrides.no_output_timeout,
                 after_always: Some(step_after_always),
+                run_slots: run_slots_policy.clone(),
+                slot_weight_override: exec_overrides.slot_weight,
+                wait_callback: None,
             };
 
             let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
@@ -390,7 +400,8 @@ impl<'a> WorkflowRunner<'a> {
                 None,
             ) {
                 Ok(result) => result,
-                Err(e @ BivvyError::RunLocked { .. }) => return Err(e),
+                Err(e @ BivvyError::RunLocked { .. })
+                | Err(e @ BivvyError::SlotUnavailable { .. }) => return Err(e),
                 Err(e) => {
                     warn!("Step '{}' errored: {}", step_name, e);
                     StepResult::failure(step_name, step_start.elapsed(), e.to_string(), None)

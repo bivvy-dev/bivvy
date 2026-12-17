@@ -5,12 +5,16 @@
 
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
+use crate::config::SlotWeight;
 use crate::error::{BivvyError, Result};
 use crate::runner::json_report::{build_json_secret_masker, SENSITIVE_COMMAND_PLACEHOLDER};
 use crate::runner::run_lock::process::{
     begin_cancelled_teardown, is_signal_cancelled, set_active_child_pgid,
 };
 use crate::runner::run_lock::{CancelSignalGuard, RunLockGuard};
+use crate::runner::run_slots::{
+    acquire_for_step, RunSlotsPolicy, SlotAcquireOutcome, SlotRequest, WaitStatusCallback,
+};
 use crate::secrets::{OutputMasker, SecretMatcher};
 use crate::shell::{
     execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
@@ -452,7 +456,7 @@ fn format_duration(duration: Duration) -> String {
 }
 
 /// Options for step execution.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ExecutionOptions {
     /// Force run even if completed.
     pub force: bool,
@@ -487,6 +491,38 @@ pub struct ExecutionOptions {
     /// global defaults. When `None`, falls back to the step's own setting
     /// (`false` if unset).
     pub after_always: Option<bool>,
+
+    /// Optional machine-wide run-slot budget and pre-run resource policy.
+    pub run_slots: Option<RunSlotsPolicy>,
+
+    /// Optional workflow-level override for the step's run-slot weight.
+    pub slot_weight_override: Option<SlotWeight>,
+
+    /// Optional callback notified while waiting for run slots or delayed checks.
+    pub wait_callback: Option<WaitStatusCallback>,
+}
+
+impl std::fmt::Debug for ExecutionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionOptions")
+            .field("force", &self.force)
+            .field("dry_run", &self.dry_run)
+            .field("capture_output", &self.capture_output)
+            .field("secret_patterns", &self.secret_patterns)
+            .field("run_lock_workflow", &self.run_lock_workflow)
+            .field("run_lock_log_path", &self.run_lock_log_path)
+            .field("run_lock_override", &self.run_lock_override)
+            .field("timeout_override", &self.timeout_override)
+            .field(
+                "no_output_timeout_override",
+                &self.no_output_timeout_override,
+            )
+            .field("after_always", &self.after_always)
+            .field("run_slots", &self.run_slots)
+            .field("slot_weight_override", &self.slot_weight_override)
+            .field("wait_callback", &self.wait_callback.is_some())
+            .finish()
+    }
 }
 
 /// Build the merged environment a step will run with.
@@ -609,8 +645,6 @@ pub fn execute_step(
         });
     }
 
-    let started_at = Utc::now();
-    let step_start = Instant::now();
     let effective_timeout = options.timeout_override.unwrap_or(step.execution.timeout);
     let effective_no_output_timeout = options
         .no_output_timeout_override
@@ -626,6 +660,45 @@ pub fn execute_step(
         after_always,
         effective_timeout.is_some() || effective_no_output_timeout.is_some(),
     )?;
+
+    let _slot_guard = if let Some(ref policy) = options.run_slots {
+        let _wait_signal_guard = (cancel_state.lock_guard.is_none()
+            && cancel_state.interrupt_guard.is_none())
+        .then(CancelSignalGuard::install);
+        let request = SlotRequest {
+            step: step.name.clone(),
+            workflow: options
+                .run_lock_workflow
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            worktree: project_root.to_path_buf(),
+            weight: options.slot_weight_override.or(step.behavior.slot_weight),
+        };
+        match acquire_for_step(
+            policy,
+            &request,
+            &|| cancel_state.is_cancelled() || is_signal_cancelled(),
+            options.wait_callback.as_ref(),
+        )? {
+            SlotAcquireOutcome::Acquired(guard) => guard,
+            SlotAcquireOutcome::Cancelled => {
+                let (cancel_lock_id, signal_guard) = cancel_state.release_for_cancelled_teardown();
+                return Ok(StepResult::cancelled(
+                    &step.name,
+                    Duration::ZERO,
+                    Some("Cancelled while waiting for run slot".to_string()),
+                    cancel_lock_id,
+                )
+                .with_cancel_signal_guard(signal_guard)
+                .with_resolved_command(safe_command));
+            }
+        }
+    } else {
+        None
+    };
+
+    let started_at = Utc::now();
+    let step_start = Instant::now();
     let hook_ctx = HookExecutionContext {
         step,
         project_root,
@@ -636,19 +709,55 @@ pub fn execute_step(
         effective_no_output_timeout,
     };
 
-    if let Some(early_result) =
-        run_before_hooks(&hook_ctx, &mut cancel_state, after_always, step_start)?
+    execute_step_body(
+        step,
+        project_root,
+        &env,
+        &command,
+        &safe_command,
+        &json_masker,
+        options,
+        output_callback,
+        &hook_ctx,
+        &mut cancel_state,
+        after_always,
+        started_at,
+        step_start,
+        effective_timeout,
+        effective_no_output_timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_step_body(
+    step: &ResolvedStep,
+    project_root: &Path,
+    env: &HashMap<String, String>,
+    command: &str,
+    safe_command: &str,
+    json_masker: &OutputMasker,
+    options: &ExecutionOptions,
+    output_callback: Option<OutputCallback>,
+    hook_ctx: &HookExecutionContext<'_>,
+    cancel_state: &mut StepCancellationState,
+    after_always: bool,
+    started_at: DateTime<Utc>,
+    step_start: Instant,
+    effective_timeout: Option<Duration>,
+    effective_no_output_timeout: Option<Duration>,
+) -> Result<StepResult> {
+    if let Some(early_result) = run_before_hooks(hook_ctx, cancel_state, after_always, step_start)?
     {
         return Ok(early_result
             .with_started_at(started_at)
-            .with_resolved_command(safe_command));
+            .with_resolved_command(safe_command.to_string()));
     }
 
     if cancel_state.is_cancelled() {
         return Ok(
-            finish_cancelled(&hook_ctx, &mut cancel_state, after_always, step_start)
+            finish_cancelled(hook_ctx, cancel_state, after_always, step_start)
                 .with_started_at(started_at)
-                .with_resolved_command(safe_command),
+                .with_resolved_command(safe_command.to_string()),
         );
     }
 
@@ -665,10 +774,10 @@ pub fn execute_step(
             )
             .with_termination_reason(reason)
             .with_started_at(started_at)
-            .with_resolved_command(safe_command);
+            .with_resolved_command(safe_command.to_string());
             return Ok(finish_failure(
-                &hook_ctx,
-                &mut cancel_state,
+                hook_ctx,
+                cancel_state,
                 after_always,
                 step_start,
                 timeout_result,
@@ -690,27 +799,27 @@ pub fn execute_step(
     };
 
     let cmd_result = if let Some(callback) = output_callback {
-        execute_streaming(&command, &cmd_options, callback)
+        execute_streaming(command, &cmd_options, callback)
     } else {
-        execute(&command, &cmd_options)
+        execute(command, &cmd_options)
     };
     cancel_state.clear_active_child();
 
     if cancel_state.is_cancelled() {
         return Ok(
-            finish_cancelled(&hook_ctx, &mut cancel_state, after_always, step_start)
+            finish_cancelled(hook_ctx, cancel_state, after_always, step_start)
                 .with_started_at(started_at)
-                .with_resolved_command(safe_command),
+                .with_resolved_command(safe_command.to_string()),
         );
     }
     if let Err(err) = cancel_state.take_spawn_error(&step.name) {
-        return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
+        return finish_or_err(hook_ctx, cancel_state, after_always, step_start, err);
     }
 
     let result = match cmd_result {
         Ok(res) => res,
         Err(err) => {
-            return finish_or_err(&hook_ctx, &mut cancel_state, after_always, step_start, err);
+            return finish_or_err(hook_ctx, cancel_state, after_always, step_start, err);
         }
     };
 
@@ -740,10 +849,10 @@ pub fn execute_step(
         .with_termination_reason(reason)
         .with_streams(masked_stdout, masked_stderr)
         .with_started_at(started_at)
-        .with_resolved_command(safe_command);
+        .with_resolved_command(safe_command.to_string());
         return Ok(finish_failure(
-            &hook_ctx,
-            &mut cancel_state,
+            hook_ctx,
+            cancel_state,
             after_always,
             step_start,
             timeout_result,
@@ -760,10 +869,10 @@ pub fn execute_step(
         .with_exit_code(result.exit_code)
         .with_streams(masked_stdout, masked_stderr)
         .with_started_at(started_at)
-        .with_resolved_command(safe_command);
+        .with_resolved_command(safe_command.to_string());
         return Ok(finish_failure(
-            &hook_ctx,
-            &mut cancel_state,
+            hook_ctx,
+            cancel_state,
             after_always,
             step_start,
             failure_result,
@@ -772,21 +881,18 @@ pub fn execute_step(
 
     if after_always {
         let after_errors = run_after_hooks_always(
-            &hook_ctx,
-            &cancel_state,
+            hook_ctx,
+            cancel_state,
             StepHookOutcome::Passed,
             result.exit_code,
             step_start,
         );
         if cancel_state.is_cancelled() {
-            return Ok(build_cancelled_result(
-                &step.name,
-                &mut cancel_state,
-                step_start,
-                after_errors,
-            )
-            .with_started_at(started_at)
-            .with_resolved_command(safe_command));
+            return Ok(
+                build_cancelled_result(&step.name, cancel_state, step_start, after_errors)
+                    .with_started_at(started_at)
+                    .with_resolved_command(safe_command.to_string()),
+            );
         }
         return Ok(StepResult::success(
             &step.name,
@@ -800,16 +906,16 @@ pub fn execute_step(
         )
         .with_streams(masked_stdout, masked_stderr)
         .with_started_at(started_at)
-        .with_resolved_command(safe_command)
+        .with_resolved_command(safe_command.to_string())
         .with_after_hook_errors(after_errors));
     }
 
     if let Some(early_result) =
-        run_after_hooks_default(&hook_ctx, &mut cancel_state, step_start, result.exit_code)?
+        run_after_hooks_default(hook_ctx, cancel_state, step_start, result.exit_code)?
     {
         return Ok(early_result
             .with_started_at(started_at)
-            .with_resolved_command(safe_command));
+            .with_resolved_command(safe_command.to_string()));
     }
 
     Ok(StepResult::success(
@@ -824,7 +930,7 @@ pub fn execute_step(
     )
     .with_streams(masked_stdout, masked_stderr)
     .with_started_at(started_at)
-    .with_resolved_command(safe_command))
+    .with_resolved_command(safe_command.to_string()))
 }
 
 struct HookExecutionContext<'a> {

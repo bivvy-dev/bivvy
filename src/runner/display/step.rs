@@ -58,6 +58,21 @@ pub trait StepDisplay: OutputWriter + Prompter {
     /// the live-output tail.
     fn start_running(&mut self, command: &str);
 
+    /// Prepare display state before executing a step that may wait on run slots
+    /// or pre-run resource checks.
+    ///
+    /// When `may_wait` is `false`, delegates directly to [`Self::start_running`].
+    fn begin_execution(&mut self, command: &str, may_wait: bool) {
+        let _ = may_wait;
+        self.start_running(command);
+    }
+
+    /// Build a thread-safe callback that reports wait status transitions while
+    /// a step waits for run slots or delayed pre-run resource checks.
+    fn wait_status_callback(&mut self) -> Option<crate::runner::run_slots::WaitStatusCallback> {
+        None
+    }
+
     /// Append a line of live command output to the spinner's tail.
     ///
     /// No-op if the transient region has not been mounted.
@@ -456,9 +471,28 @@ impl StepDisplay for TerminalStepDisplay {
     fn set_parallel_label(&mut self, step_name: &str) {
         self.parallel_label = Some(step_name.to_string());
     }
-}
 
-// ─────────────────────── Non-interactive impl ────────────────────────
+    fn wait_status_callback(&mut self) -> Option<crate::runner::run_slots::WaitStatusCallback> {
+        if !self.mode.shows_spinners() {
+            return None;
+        }
+        let bar = self.region.as_ref()?.bar_clone()?;
+        let base_message = self.base_message.clone();
+        let parallel_label = self.parallel_label.clone();
+        Some(Arc::new(move |event| match event {
+            crate::runner::run_slots::SlotWaitEvent::Waiting(status) => {
+                let text = match &parallel_label {
+                    Some(label) => format!("[{}] {}...", label, status.message()),
+                    None => format!("{}...", status.message()),
+                };
+                bar.set_message(text);
+            }
+            crate::runner::run_slots::SlotWaitEvent::Ready { .. } => {
+                bar.set_message(base_message.clone());
+            }
+        }))
+    }
+}
 
 /// Non-interactive (CI / headless) per-step display.
 pub struct NonInteractiveStepDisplay {
@@ -466,6 +500,7 @@ pub struct NonInteractiveStepDisplay {
     step_number: String,
     step_indent: usize,
     parallel_label: Option<String>,
+    pending_command: Option<String>,
 }
 
 impl NonInteractiveStepDisplay {
@@ -478,6 +513,7 @@ impl NonInteractiveStepDisplay {
             step_number,
             step_indent,
             parallel_label: None,
+            pending_command: None,
         }
     }
 
@@ -577,6 +613,7 @@ impl StepDisplay for NonInteractiveStepDisplay {
     }
 
     fn start_running(&mut self, command: &str) {
+        self.pending_command = None;
         if !self.mode.shows_spinners() {
             return;
         }
@@ -590,6 +627,62 @@ impl StepDisplay for NonInteractiveStepDisplay {
                 Self::write_stdout_line(&format!("{}Running `{}`...", prefix, collapsed));
             }
         }
+    }
+
+    fn begin_execution(&mut self, command: &str, may_wait: bool) {
+        if may_wait {
+            self.pending_command = Some(command.to_string());
+        } else {
+            self.start_running(command);
+        }
+    }
+
+    fn wait_status_callback(&mut self) -> Option<crate::runner::run_slots::WaitStatusCallback> {
+        let shows_status = self.mode.shows_status();
+        let shows_spinners = self.mode.shows_spinners();
+        if !shows_status && !shows_spinners {
+            return None;
+        }
+        let parallel_label = self.parallel_label.clone();
+        let step_indent = self.step_indent;
+        let pending_command = self.pending_command.take();
+        Some(Arc::new(move |event| match event {
+            crate::runner::run_slots::SlotWaitEvent::Waiting(status) => {
+                if shows_status {
+                    match &parallel_label {
+                        Some(label) => {
+                            Self::write_stdout_line(&format!("[{}] {}...", label, status.message()))
+                        }
+                        None => {
+                            let prefix = " ".repeat(step_indent);
+                            Self::write_stdout_line(&format!("{}{}...", prefix, status.message()));
+                        }
+                    }
+                }
+            }
+            crate::runner::run_slots::SlotWaitEvent::Ready { .. } => {
+                if shows_spinners {
+                    if let Some(ref cmd) = pending_command {
+                        let collapsed = TerminalStepDisplay::normalize_command(cmd);
+                        match &parallel_label {
+                            Some(label) => {
+                                Self::write_stdout_line(&format!(
+                                    "[{}] Running `{}`...",
+                                    label, collapsed
+                                ));
+                            }
+                            None => {
+                                let prefix = " ".repeat(step_indent);
+                                Self::write_stdout_line(&format!(
+                                    "{}Running `{}`...",
+                                    prefix, collapsed
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }))
     }
 
     fn update_live_output(&mut self, line: OutputLine) {
@@ -846,5 +939,45 @@ mod tests {
         let mut quiet = NonInteractiveStepDisplay::new(OutputMode::Normal, 0, 2);
         quiet.set_parallel_label("format");
         assert!(quiet.live_output_callback().is_none());
+    }
+
+    #[test]
+    fn step_display_wait_callbacks_handle_waiting_and_ready_transitions() {
+        use crate::runner::run_slots::{SlotWaitEvent, SlotWaitStatus, WaitReason};
+
+        let status = SlotWaitStatus {
+            step: "test".to_string(),
+            reason: WaitReason::LoadLimit {
+                current_load: 9.5,
+                max_load: 4.0,
+            },
+            elapsed: Duration::from_millis(50),
+            wait_timeout: Some(Duration::from_secs(30)),
+        };
+
+        let surface = TerminalSurface::hidden();
+        let mut term_display = TerminalStepDisplay::new(surface, OutputMode::Normal, 0, 2);
+        term_display.set_parallel_label("test");
+        term_display.begin_execution("cargo test", true);
+        let term_cb = term_display.wait_status_callback().unwrap();
+        term_cb(&SlotWaitEvent::Waiting(status.clone()));
+        term_cb(&SlotWaitEvent::Ready {
+            step: "test".to_string(),
+            waited: Duration::from_millis(50),
+        });
+        term_display.finish_and_clear();
+
+        let mut non_int = NonInteractiveStepDisplay::new(OutputMode::Normal, 0, 2);
+        non_int.begin_execution("cargo test", true);
+        let non_int_cb = non_int.wait_status_callback().unwrap();
+        non_int_cb(&SlotWaitEvent::Waiting(status));
+        non_int_cb(&SlotWaitEvent::Ready {
+            step: "test".to_string(),
+            waited: Duration::from_millis(50),
+        });
+
+        let mut silent = NonInteractiveStepDisplay::new(OutputMode::Silent, 0, 2);
+        silent.begin_execution("cargo test", true);
+        assert!(silent.wait_status_callback().is_none());
     }
 }

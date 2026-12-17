@@ -4,6 +4,7 @@
 //! the YAML configuration file format.
 
 use crate::checks::{Check, SatisfactionCondition};
+use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -391,6 +392,12 @@ pub struct DefaultsSettings {
     /// Steps and workflows can override this default. Default: false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub after_always: bool,
+
+    /// Default run-slot weight for steps when `settings.run_slots.budget` is configured.
+    /// Accepts a non-negative integer (`0` skips slot acquisition) or `"all"` / `"full"`.
+    /// Default: `1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_weight: Option<SlotWeight>,
 }
 
 impl Default for DefaultsSettings {
@@ -403,6 +410,7 @@ impl Default for DefaultsSettings {
             timeout: None,
             no_output_timeout: None,
             after_always: false,
+            slot_weight: None,
         }
     }
 }
@@ -416,6 +424,7 @@ impl DefaultsSettings {
             && self.timeout.is_none()
             && self.no_output_timeout.is_none()
             && !self.after_always
+            && self.slot_weight.is_none()
     }
 }
 
@@ -453,6 +462,10 @@ pub struct Settings {
     /// Default values for step behavior flags.
     #[serde(default, skip_serializing_if = "DefaultsSettings::is_default")]
     pub defaults: DefaultsSettings,
+
+    /// Machine-wide run slot budget and pre-run resource guards.
+    #[serde(default, skip_serializing_if = "RunSlotsSettings::is_default")]
+    pub run_slots: RunSlotsSettings,
 
     /// Unrecognized keys under `settings:`. Because `deny_unknown_fields` is
     /// incompatible with `#[serde(flatten)]`, this catch-all captures typos and
@@ -645,6 +658,11 @@ pub struct BehaviorConfig {
     /// detected by `bivvy status` and stopped immediately by `bivvy cancel`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub run_lock: bool,
+
+    /// Machine-wide run-slot weight consumed while this step runs.
+    /// Accepts a non-negative integer (`0` skips slot acquisition) or `"all"` / `"full"`.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "weight")]
+    pub slot_weight: Option<SlotWeight>,
 }
 
 impl Default for BehaviorConfig {
@@ -660,6 +678,7 @@ impl Default for BehaviorConfig {
             rerun_window: None,
             force: false,
             run_lock: false,
+            slot_weight: None,
         }
     }
 }
@@ -1058,6 +1077,10 @@ pub struct StepOverride {
     /// Override after_always flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_always: Option<bool>,
+
+    /// Override machine-wide run-slot weight.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
+    pub slot_weight: Option<SlotWeight>,
 }
 
 /// Workflow-level settings overrides
@@ -1416,6 +1439,10 @@ pub struct StepEnvironmentOverride {
     /// Override after_always
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_always: Option<bool>,
+
+    /// Override machine-wide run-slot weight
+    #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
+    pub slot_weight: Option<SlotWeight>,
 }
 
 impl BivvyConfig {
@@ -3472,5 +3499,76 @@ workflows:
         custom.settings.defaults.after_always = true;
         let custom_yaml = serde_yaml::to_string(&custom).unwrap();
         assert!(custom_yaml.contains("after_always: true"));
+    }
+
+    #[test]
+    fn run_slots_and_slot_weight_parse_at_all_levels_and_omit_defaults() {
+        let default_yaml = serde_yaml::to_string(&BivvyConfig::default()).unwrap();
+        assert!(!default_yaml.contains("run_slots"));
+        assert!(!default_yaml.contains("slot_weight"));
+
+        let yaml = r#"
+settings:
+  defaults:
+    slot_weight: 2
+  run_slots:
+    budget: 4
+    wait_timeout: "5m"
+    disk:
+      min_free: "10GiB"
+      path: "."
+      action: refuse
+    load:
+      max: 8.0
+      action: wait
+steps:
+  heavy:
+    command: "cargo test"
+    slot_weight: all
+    environments:
+      ci:
+        slot_weight: 1
+  light:
+    command: "cargo check"
+    weight: 0
+workflows:
+  gate:
+    steps: [heavy, light]
+    overrides:
+      heavy:
+        slot_weight: 3
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            config.settings.defaults.slot_weight,
+            Some(crate::config::SlotWeight::Units(2))
+        );
+        assert_eq!(config.settings.run_slots.budget, Some(4));
+        assert_eq!(
+            config.settings.run_slots.disk.as_ref().unwrap().action,
+            crate::config::ResourceLimitAction::Refuse
+        );
+        assert_eq!(
+            config.settings.run_slots.load.as_ref().unwrap().action,
+            crate::config::ResourceLimitAction::Delay
+        );
+        assert_eq!(
+            config.steps["heavy"].behavior.slot_weight,
+            Some(crate::config::SlotWeight::Keyword(
+                crate::config::SlotWeightKeyword::All
+            ))
+        );
+        assert_eq!(
+            config.steps["heavy"].scoping.environments["ci"].slot_weight,
+            Some(crate::config::SlotWeight::Units(1))
+        );
+        assert_eq!(
+            config.steps["light"].behavior.slot_weight,
+            Some(crate::config::SlotWeight::Units(0))
+        );
+        assert_eq!(
+            config.workflows["gate"].overrides["heavy"].slot_weight,
+            Some(crate::config::SlotWeight::Units(3))
+        );
     }
 }

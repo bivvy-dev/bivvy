@@ -41,7 +41,7 @@ pub fn exit_code_for_error(error: &BivvyError) -> i32 {
         | BivvyError::CircularDependency { .. }
         | BivvyError::UntrustedUrl { .. } => EXIT_CONFIG_ERROR,
         BivvyError::UnknownTemplate { .. } => EXIT_TEMPLATE_ERROR,
-        BivvyError::RunLocked { .. } => EXIT_STEP_BLOCKED,
+        BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => EXIT_STEP_BLOCKED,
         BivvyError::StepExecutionError { .. }
         | BivvyError::CommandFailed { .. }
         | BivvyError::RequirementMissing { .. }
@@ -61,7 +61,7 @@ pub fn error_kind_for_error(error: &BivvyError) -> &'static str {
         | BivvyError::CircularDependency { .. }
         | BivvyError::UntrustedUrl { .. } => "config",
         BivvyError::UnknownTemplate { .. } => "template",
-        BivvyError::RunLocked { .. } => "blocked",
+        BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => "blocked",
         BivvyError::StepExecutionError { .. }
         | BivvyError::CommandFailed { .. }
         | BivvyError::RequirementMissing { .. }
@@ -185,6 +185,15 @@ mod tests {
             step: "test".to_string(),
             workflow: "gate".to_string(),
             pid: 4242,
+        };
+        assert_eq!(exit_code_for_error(&err), EXIT_STEP_BLOCKED);
+        assert_eq!(error_kind_for_error(&err), "blocked");
+    }
+
+    #[test]
+    fn slot_unavailable_maps_to_exit_6_blocked() {
+        let err = BivvyError::SlotUnavailable {
+            message: "timed out waiting for 4/4 run slots".to_string(),
         };
         assert_eq!(exit_code_for_error(&err), EXIT_STEP_BLOCKED);
         assert_eq!(error_kind_for_error(&err), "blocked");

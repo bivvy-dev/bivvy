@@ -32,6 +32,7 @@ use super::execution::{
 };
 use super::json_report::BlockReasonKind;
 use super::patterns::StepContext;
+use super::run_slots::RunSlotsPolicy;
 use super::satisfaction;
 
 /// Options passed from the workflow layer to control step execution.
@@ -52,6 +53,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub provided_requirements: &'a HashSet<String>,
     pub after_always: bool,
     pub secret_patterns: &'a [String],
+    pub run_slots: Option<&'a RunSlotsPolicy>,
 }
 
 impl StepExecutionOptions<'_> {
@@ -810,6 +812,8 @@ impl<'a> StepManager<'a> {
             no_output_timeout_override: exec_overrides.no_output_timeout,
             after_always: opts.after_always,
             secret_patterns: opts.secret_patterns.to_vec(),
+            run_slots: opts.run_slots.cloned(),
+            slot_weight_override: exec_overrides.slot_weight,
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,
@@ -830,6 +834,9 @@ impl<'a> StepManager<'a> {
             Ok(res) => res,
             Err(e @ BivvyError::RunLocked { .. }) => {
                 return Ok(self.handle_run_locked(e.to_string(), ui, event_bus));
+            }
+            Err(e @ BivvyError::SlotUnavailable { .. }) => {
+                return Ok(self.handle_slot_unavailable(e.to_string(), ui, event_bus));
             }
             Err(e) => return Err(e),
         };
@@ -858,6 +865,32 @@ impl<'a> StepManager<'a> {
         });
         ui.error(&format!("Error: {}", message));
         StepAction::RunLocked { message }
+    }
+
+    /// Record a run-slot timeout or pre-run resource limit refusal as a blocked step action.
+    pub(super) fn handle_slot_unavailable(
+        &self,
+        message: String,
+        ui: &mut dyn UserInterface,
+        event_bus: &mut EventBus,
+    ) -> StepAction {
+        event_bus.emit(&BivvyEvent::StepDecided {
+            name: self.step_name.to_string(),
+            decision: "block".to_string(),
+            reason: Some("slot_unavailable".to_string()),
+            trace: None,
+        });
+        event_bus.emit(&BivvyEvent::StepOutcome {
+            name: self.step_name.to_string(),
+            outcome: StepOutcomeKind::Blocked,
+            detail: Some(message.clone()),
+            duration_ms: None,
+        });
+        ui.error(&format!("Error: {}", message));
+        StepAction::Blocked {
+            reason_kind: BlockReasonKind::SlotUnavailable,
+            message,
+        }
     }
 
     /// Handle a blocked step (dependency failed, precondition failed, etc.).

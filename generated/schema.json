@@ -48,6 +48,21 @@
         }
       ]
     },
+    "ByteSize": {
+      "anyOf": [
+        {
+          "description": "Exact size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "Human-readable size string (for example `\"10GiB\"`, `\"5GB\"`, `\"500MiB\"`).",
+          "type": "string"
+        }
+      ],
+      "description": "Configurable byte size for disk floor checks in YAML.\n\nAccepts either an integer number of bytes or a human-readable size string\nwith SI (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`) or IEC binary\n(`KiB`, `MiB`, `GiB`, `TiB`) suffixes (case-insensitive)."
+    },
     "CacheConfig": {
       "additionalProperties": false,
       "description": "Cache configuration for remote templates",
@@ -427,6 +442,17 @@
             "null"
           ]
         },
+        "slot_weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default run-slot weight for steps when `settings.run_slots.budget` is configured.\nAccepts a non-negative integer (`0` skips slot acquisition) or `\"all\"` / `\"full\"`.\nDefault: `1`."
+        },
         "timeout": {
           "anyOf": [
             {
@@ -439,6 +465,31 @@
           "description": "Default wall-clock timeout for all steps.\nAccepts whole seconds (e.g., `600`) or duration strings (e.g., `\"10m\"`, `\"30s\"`, `\"0\"`/`\"none\"`)."
         }
       },
+      "type": "object"
+    },
+    "DiskFloorConfig": {
+      "additionalProperties": false,
+      "description": "Pre-run free disk space floor configuration.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ResourceLimitAction",
+          "description": "Whether to refuse immediately (`refuse`, default) or wait (`delay` / `wait`)."
+        },
+        "min_free": {
+          "$ref": "#/$defs/ByteSize",
+          "description": "Minimum free disk space required before starting a step."
+        },
+        "path": {
+          "description": "Optional filesystem path to inspect. Relative paths resolve from the\nproject root; defaults to the project root when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "min_free"
+      ],
       "type": "object"
     },
     "EnvironmentConfig": {
@@ -501,6 +552,25 @@
       },
       "required": [
         "url"
+      ],
+      "type": "object"
+    },
+    "LoadLimitConfig": {
+      "additionalProperties": false,
+      "description": "Pre-run system load average limit configuration.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ResourceLimitAction",
+          "description": "Whether to refuse immediately (`refuse`, default) or wait (`delay` / `wait`)."
+        },
+        "max": {
+          "description": "Maximum allowed 1-minute system load average before starting a step.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max"
       ],
       "type": "object"
     },
@@ -617,6 +687,70 @@
         "input"
       ],
       "type": "string"
+    },
+    "ResourceLimitAction": {
+      "description": "Action taken when a pre-run disk floor or system load check does not pass.",
+      "oneOf": [
+        {
+          "const": "refuse",
+          "description": "Immediately refuse to start the step and report it as blocked.",
+          "type": "string"
+        },
+        {
+          "const": "delay",
+          "description": "Delay starting the step until the resource check passes or `wait_timeout` expires.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunSlotsSettings": {
+      "additionalProperties": false,
+      "description": "Machine-wide run slot budget and pre-run resource check settings.\n\nTypically configured once in `~/.bivvy/config.yml` so all repositories and\nagent processes on the machine share the same concurrency budget, and\noptionally overridden in project or local configs.",
+      "properties": {
+        "budget": {
+          "description": "Total slot budget shared across all `bivvy` processes under `~/.bivvy`.\nOmit (or set to `null`) to disable slot budgeting. Must be `>= 1` when set.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "disk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskFloorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional pre-run free disk space floor check."
+        },
+        "load": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LoadLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional pre-run system load average check."
+        },
+        "wait_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeoutValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum duration to wait for run slots or delayed resource checks.\nAccepts whole seconds or duration strings (`\"30s\"`, `\"5m\"`, `\"500ms\"`).\n`0` / `\"0s\"` fails immediately without waiting; `\"none\"` / `\"off\"` /\n`\"unlimited\"` or omitting waits until available or cancelled."
+        }
+      },
+      "type": "object"
     },
     "SatisfactionCondition": {
       "anyOf": [
@@ -738,6 +872,10 @@
           "description": "Enable parallel execution",
           "type": "boolean"
         },
+        "run_slots": {
+          "$ref": "#/$defs/RunSlotsSettings",
+          "description": "Machine-wide run slot budget and pre-run resource guards."
+        },
         "secret_env": {
           "description": "Additional secret patterns to mask",
           "items": {
@@ -755,6 +893,31 @@
       "type": [
         "integer",
         "null"
+      ]
+    },
+    "SlotWeight": {
+      "anyOf": [
+        {
+          "description": "Fixed number of slots (`0` bypasses slot acquisition; values above the\nmachine budget clamp to the budget).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/SlotWeightKeyword",
+          "description": "Keyword weight (`\"all\"` / `\"full\"` claims the entire configured budget)."
+        }
+      ],
+      "description": "How many machine-wide run slots a step consumes while running."
+    },
+    "SlotWeightKeyword": {
+      "description": "Keyword shorthand for a step's run-slot weight.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Claim the entire configured machine-wide slot budget.",
+          "type": "string"
+        }
       ]
     },
     "SnapshotScope": {
@@ -986,6 +1149,17 @@
           "description": "Whether user can skip this step via `--skip` on the CLI.\nDoes NOT trigger interactive prompts — use `confirm` for that.",
           "type": "boolean"
         },
+        "slot_weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Machine-wide run-slot weight consumed while this step runs.\nAccepts a non-negative integer (`0` skips slot acquisition) or `\"all\"` / `\"full\"`."
+        },
         "template": {
           "description": "Reference to a template (mutually exclusive with inline config)",
           "type": [
@@ -1191,6 +1365,17 @@
             "null"
           ]
         },
+        "slot_weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override machine-wide run-slot weight"
+        },
         "timeout": {
           "anyOf": [
             {
@@ -1300,6 +1485,17 @@
         "skip_prompt": {
           "description": "Skip prompts, just run",
           "type": "boolean"
+        },
+        "slot_weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override machine-wide run-slot weight."
         },
         "timeout": {
           "anyOf": [

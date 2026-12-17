@@ -44,6 +44,7 @@ pub mod interpolation;
 pub mod loader;
 pub mod merger;
 pub mod remote;
+pub mod run_slots;
 pub mod schema;
 pub mod trust;
 pub mod validator;
@@ -51,6 +52,10 @@ pub mod vars;
 pub mod workflow_resolver;
 
 // Schema re-exports
+pub use run_slots::{
+    parse_wait_timeout, ByteSize, DiskFloorConfig, LoadLimitConfig, ResourceLimitAction,
+    RunSlotsSettings, SlotWeight, SlotWeightKeyword,
+};
 pub use schema::{
     BehaviorConfig, BivvyConfig, CustomRequirement, CustomRequirementCheck, EnvVarSettings,
     EnvironmentProfileSettings, EnvironmentScopingConfig, EnvironmentVarsConfig, ExecutionConfig,

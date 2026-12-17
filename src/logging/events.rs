@@ -150,6 +150,16 @@ pub enum BivvyEvent {
         name: String,
     },
 
+    /// A step is waiting for a machine-wide run slot or pre-run resource check.
+    StepWaiting {
+        /// Step name.
+        name: String,
+        /// Category of wait (`"slots"`, `"disk_floor"`, or `"load_limit"`).
+        reason: String,
+        /// Human-readable description of what the step is waiting for.
+        detail: String,
+    },
+
     /// A line of output from a running step.
     StepOutput {
         /// Step name.
@@ -359,6 +369,7 @@ impl BivvyEvent {
             BivvyEvent::StepFilteredOut { .. } => "step_filtered_out",
             BivvyEvent::StepDecided { .. } => "step_decided",
             BivvyEvent::StepStarting { .. } => "step_starting",
+            BivvyEvent::StepWaiting { .. } => "step_waiting",
             BivvyEvent::StepOutput { .. } => "step_output",
             BivvyEvent::StepCompleted { .. } => "step_completed",
             BivvyEvent::StepSkipped { .. } => "step_skipped",

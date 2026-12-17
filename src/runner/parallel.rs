@@ -15,6 +15,7 @@ use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, Ste
 
 use super::decision;
 use super::plan::ExecutionPlan;
+use super::run_slots::RunSlotsPolicy;
 use super::scheduler::ParallelScheduler;
 use super::workflow::{record_step_state, RunContext, RunProgress, WorkflowResult, WorkflowRunner};
 
@@ -41,6 +42,7 @@ pub(super) struct ParallelProgressRun<'a> {
     pub plan: ExecutionPlan,
     pub step_base_envs: &'a HashMap<String, HashMap<String, String>>,
     pub start: Instant,
+    pub run_slots: Option<&'a RunSlotsPolicy>,
 }
 
 struct WorkerOutcome {
@@ -105,6 +107,7 @@ impl<'a> WorkflowRunner<'a> {
             plan,
             step_base_envs,
             start,
+            run_slots,
         } = run;
         let RunContext {
             options,
@@ -282,6 +285,9 @@ impl<'a> WorkflowRunner<'a> {
                         timeout_override: exec_overrides.timeout,
                         no_output_timeout_override: exec_overrides.no_output_timeout,
                         after_always: Some(step_after_always),
+                        run_slots: run_slots.cloned(),
+                        slot_weight_override: exec_overrides.slot_weight,
+                        wait_callback: None,
                     };
 
                     let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
@@ -345,7 +351,8 @@ impl<'a> WorkflowRunner<'a> {
 
                     let result = match done.outcome {
                         Ok(result) => result,
-                        Err(e @ BivvyError::RunLocked { .. }) => {
+                        Err(e @ BivvyError::RunLocked { .. })
+                        | Err(e @ BivvyError::SlotUnavailable { .. }) => {
                             if fatal_error.is_none() {
                                 fatal_error = Some(e);
                             }

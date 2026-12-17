@@ -4,6 +4,7 @@
 //! producing a fully-specified step that can be executed.
 
 use crate::checks::{Check, SatisfactionCondition};
+use crate::config::run_slots::SlotWeight;
 use crate::config::schema::{PromptConfig, StepEnvironmentOverride, TimeoutValue};
 use crate::config::StepConfig;
 use crate::registry::template::Template;
@@ -107,6 +108,9 @@ pub struct ResolvedBehavior {
 
     /// Hold a worktree run lock while this step runs.
     pub run_lock: bool,
+
+    /// Machine-wide run-slot weight consumed while this step runs.
+    pub slot_weight: Option<SlotWeight>,
 }
 
 impl Default for ResolvedBehavior {
@@ -122,6 +126,7 @@ impl Default for ResolvedBehavior {
             rerun_window: crate::runner::RerunWindow::default(),
             force: false,
             run_lock: false,
+            slot_weight: None,
         }
     }
 }
@@ -262,6 +267,7 @@ impl ResolvedStep {
                 rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
                 force: config.behavior.force,
                 run_lock: config.behavior.run_lock,
+                slot_weight: config.behavior.slot_weight,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -328,6 +334,7 @@ impl ResolvedStep {
                 rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
                 force: config.behavior.force,
                 run_lock: config.behavior.run_lock,
+                slot_weight: config.behavior.slot_weight,
             },
             hooks: ResolvedHooks {
                 before: config.hooks.before.clone(),
@@ -428,6 +435,9 @@ impl ResolvedStep {
         }
         if let Some(v) = overrides.after_always {
             self.hooks.after_always = Some(v);
+        }
+        if let Some(w) = overrides.slot_weight {
+            self.behavior.slot_weight = Some(w);
         }
     }
 }
@@ -1657,5 +1667,44 @@ mod tests {
         };
         resolved.apply_environment_overrides(&disable_override);
         assert_eq!(resolved.hooks.after_always, Some(false));
+    }
+
+    #[test]
+    fn slot_weight_propagates_from_config_template_and_environment_overrides() {
+        use crate::config::{SlotWeight, SlotWeightKeyword};
+
+        let mut config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("true".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved_unset = ResolvedStep::from_config("unset", &config, None);
+        assert_eq!(resolved_unset.behavior.slot_weight, None);
+
+        config.behavior.slot_weight = Some(SlotWeight::Units(3));
+        let mut resolved = ResolvedStep::from_config("weighted", &config, None);
+        assert_eq!(resolved.behavior.slot_weight, Some(SlotWeight::Units(3)));
+
+        let template = make_template();
+        let from_tpl =
+            ResolvedStep::from_template("from_tpl", &template, &config, &HashMap::new(), None);
+        assert_eq!(from_tpl.behavior.slot_weight, Some(SlotWeight::Units(3)));
+
+        let empty_override = StepEnvironmentOverride::default();
+        resolved.apply_environment_overrides(&empty_override);
+        assert_eq!(resolved.behavior.slot_weight, Some(SlotWeight::Units(3)));
+
+        let env_override = StepEnvironmentOverride {
+            slot_weight: Some(SlotWeight::Keyword(SlotWeightKeyword::All)),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&env_override);
+        assert_eq!(
+            resolved.behavior.slot_weight,
+            Some(SlotWeight::Keyword(SlotWeightKeyword::All))
+        );
     }
 }

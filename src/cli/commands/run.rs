@@ -197,6 +197,11 @@ impl RunCommand {
                 resolved.execution.no_output_timeout =
                     crate::steps::resolved::resolve_timeout(defaults.no_output_timeout.as_ref());
             }
+            if step_config.behavior.slot_weight.is_none()
+                && env_override.and_then(|o| o.slot_weight).is_none()
+            {
+                resolved.behavior.slot_weight = defaults.slot_weight;
+            }
 
             steps.insert(name.clone(), resolved);
         }
@@ -397,6 +402,17 @@ impl Command for RunCommand {
 
         for warning in deprecation_warnings.iter().chain(&unknown_field_warnings) {
             self.emit_warning(ui, warning);
+        }
+
+        let run_slot_errors = config.settings.run_slots.validation_errors();
+        if !run_slot_errors.is_empty() {
+            self.emit_error(
+                ui,
+                EXIT_CONFIG_ERROR,
+                "config",
+                &format!("Invalid configuration: {}", run_slot_errors.join("; ")),
+            );
+            return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
         }
 
         if !self.args.json && ui.output_mode() == OutputMode::Normal {
@@ -2004,5 +2020,76 @@ workflows:
 "#;
         let config: crate::config::BivvyConfig = serde_yaml::from_str(yaml_default).unwrap();
         assert!(config.settings.execution.diagnostic_funnel);
+    }
+
+    #[test]
+    fn resolve_steps_applies_slot_weight_precedence_defaults_step_and_env() {
+        use crate::config::{SlotWeight, SlotWeightKeyword};
+
+        let yaml = r#"
+app_name: weight-precedence
+settings:
+  defaults:
+    slot_weight: 2
+steps:
+  from-default:
+    command: "true"
+  from-step:
+    command: "true"
+    slot_weight: 3
+  from-env:
+    command: "true"
+    slot_weight: 3
+    environments:
+      ci:
+        slot_weight: all
+  from-env-only:
+    command: "true"
+    environments:
+      ci:
+        slot_weight: 0
+workflows:
+  default:
+    steps: [from-default, from-step, from-env, from-env-only]
+"#;
+        let temp = tempfile::TempDir::new().unwrap();
+        let config: crate::config::BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        let cmd = RunCommand::new(temp.path(), RunArgs::default());
+
+        let dev_steps = cmd.resolve_steps(&config, Some("development")).unwrap();
+        assert_eq!(
+            dev_steps["from-default"].behavior.slot_weight,
+            Some(SlotWeight::Units(2))
+        );
+        assert_eq!(
+            dev_steps["from-step"].behavior.slot_weight,
+            Some(SlotWeight::Units(3))
+        );
+        assert_eq!(
+            dev_steps["from-env"].behavior.slot_weight,
+            Some(SlotWeight::Units(3))
+        );
+        assert_eq!(
+            dev_steps["from-env-only"].behavior.slot_weight,
+            Some(SlotWeight::Units(2))
+        );
+
+        let ci_steps = cmd.resolve_steps(&config, Some("ci")).unwrap();
+        assert_eq!(
+            ci_steps["from-default"].behavior.slot_weight,
+            Some(SlotWeight::Units(2))
+        );
+        assert_eq!(
+            ci_steps["from-step"].behavior.slot_weight,
+            Some(SlotWeight::Units(3))
+        );
+        assert_eq!(
+            ci_steps["from-env"].behavior.slot_weight,
+            Some(SlotWeight::Keyword(SlotWeightKeyword::All))
+        );
+        assert_eq!(
+            ci_steps["from-env-only"].behavior.slot_weight,
+            Some(SlotWeight::Units(0))
+        );
     }
 }

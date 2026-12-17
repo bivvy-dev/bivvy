@@ -42,8 +42,24 @@ pub fn validate_config(config: &BivvyConfig) -> Vec<ValidationError> {
     errors.extend(validate_workflows(config));
     errors.extend(validate_dependencies(config));
     errors.extend(validate_timeouts(config));
+    errors.extend(validate_run_slots(config));
 
     errors
+}
+
+fn validate_run_slots(config: &BivvyConfig) -> Vec<ValidationError> {
+    config
+        .settings
+        .run_slots
+        .validation_errors()
+        .into_iter()
+        .map(|message| ValidationError {
+            rule: "invalid-run-slots".to_string(),
+            message,
+            step: None,
+            workflow: None,
+        })
+        .collect()
 }
 
 fn check_timeout_field(

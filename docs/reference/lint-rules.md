@@ -865,6 +865,47 @@ workflows:
 
 ---
 
+### run-slots
+
+**Severity:** Error
+**Auto-fix:** No
+
+Validates `settings.run_slots` fields before a run starts.
+
+**Checks:**
+- `budget` is at least `1` when set
+- `wait_timeout` parses as a valid duration, `0`, or `none`
+- `disk.min_free` parses as a valid byte size
+- `load.max` is a positive finite number
+
+**Example - Invalid:**
+```yaml
+settings:
+  run_slots:
+    budget: 0
+    wait_timeout: "5x"
+    disk:
+      min_free: "10XB"
+    load:
+      max: -1.0
+```
+
+**Example - Valid:**
+```yaml
+settings:
+  run_slots:
+    budget: 4
+    wait_timeout: "5m"
+    disk:
+      min_free: "10GiB"
+      action: refuse
+    load:
+      max: 8.0
+      action: delay
+```
+
+---
+
 ## IDE Integration
 
 ### VS Code

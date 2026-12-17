@@ -6,13 +6,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use tracing::warn;
 
 use crate::config::interpolation::InterpolationContext;
+use crate::config::SlotWeight;
 use crate::error::Result;
 use crate::logging::{BivvyEvent, EventBus};
+use crate::runner::run_slots::{RunSlotsPolicy, SlotWaitEvent, WaitStatusCallback};
 use crate::shell::OutputCallback;
 use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
 use crate::ui::{format_duration, OutputMode, Prompt, PromptOption, PromptType, UserInterface};
@@ -135,6 +138,8 @@ pub(super) struct StepRunFlags {
     pub no_output_timeout_override: Option<Option<Duration>>,
     pub after_always: bool,
     pub secret_patterns: Vec<String>,
+    pub run_slots: Option<RunSlotsPolicy>,
+    pub slot_weight_override: Option<SlotWeight>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -193,36 +198,117 @@ pub(super) fn execute_step_with_recovery(
         } else {
             step.execution.command.clone()
         };
-        step_display.start_running(&display_command);
+        let may_wait = !dry_run && flags.run_slots.is_some();
+        step_display.begin_execution(&display_command, may_wait);
         let output_mode = step_display.output_mode();
         let output_callback: Option<OutputCallback> = step_display.live_output_callback();
+        let display_wait_cb = may_wait
+            .then(|| step_display.wait_status_callback())
+            .flatten();
 
-        let exec_options = ExecutionOptions {
-            force: needs_force,
-            dry_run,
-            capture_output: output_callback.is_none(),
-            secret_patterns: flags.secret_patterns.clone(),
-            run_lock_workflow: Some(env.workflow_name.to_string()),
-            run_lock_log_path: env.log_path.map(Path::to_path_buf),
-            run_lock_override: flags.run_lock_override,
-            timeout_override: flags.timeout_override,
-            no_output_timeout_override: flags.no_output_timeout_override,
-            after_always: Some(flags.after_always),
-        };
         let _ = step_number;
 
         let step_start = Instant::now();
-        let result = match execute_step(
-            step,
-            project_root,
-            context,
-            base_env,
-            process_env,
-            &exec_options,
-            output_callback,
-        ) {
+        let exec_outcome = if may_wait {
+            enum SeqWorkerMessage {
+                Waiting { reason: String, detail: String },
+                Done(Box<Result<StepResult>>),
+            }
+
+            let (tx, rx) = mpsc::channel::<SeqWorkerMessage>();
+            let wait_tx = tx.clone();
+            let wait_callback: WaitStatusCallback = Arc::new(move |event| {
+                if let SlotWaitEvent::Waiting(status) = event {
+                    let _ = wait_tx.send(SeqWorkerMessage::Waiting {
+                        reason: status.reason.category().to_string(),
+                        detail: status.message(),
+                    });
+                }
+                if let Some(ref cb) = display_wait_cb {
+                    cb(event);
+                }
+            });
+            let exec_options = ExecutionOptions {
+                force: needs_force,
+                dry_run,
+                capture_output: output_callback.is_none(),
+                secret_patterns: flags.secret_patterns.clone(),
+                run_lock_workflow: Some(env.workflow_name.to_string()),
+                run_lock_log_path: env.log_path.map(Path::to_path_buf),
+                run_lock_override: flags.run_lock_override,
+                timeout_override: flags.timeout_override,
+                no_output_timeout_override: flags.no_output_timeout_override,
+                after_always: Some(flags.after_always),
+                run_slots: flags.run_slots.clone(),
+                slot_weight_override: flags.slot_weight_override,
+                wait_callback: Some(wait_callback),
+            };
+            let mut outcome: Option<Result<StepResult>> = None;
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let res = execute_step(
+                        step,
+                        project_root,
+                        context,
+                        base_env,
+                        process_env,
+                        &exec_options,
+                        output_callback,
+                    );
+                    let _ = tx.send(SeqWorkerMessage::Done(Box::new(res)));
+                });
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SeqWorkerMessage::Waiting { reason, detail } => {
+                            event_bus.emit(&BivvyEvent::StepWaiting {
+                                name: step_name.to_string(),
+                                reason,
+                                detail,
+                            });
+                        }
+                        SeqWorkerMessage::Done(res) => {
+                            outcome = Some(*res);
+                            break;
+                        }
+                    }
+                }
+            });
+            outcome.unwrap_or_else(|| {
+                Err(crate::error::BivvyError::StepExecutionError {
+                    step: step_name.to_string(),
+                    message: format!("Step '{step_name}' worker exited unexpectedly"),
+                })
+            })
+        } else {
+            let exec_options = ExecutionOptions {
+                force: needs_force,
+                dry_run,
+                capture_output: output_callback.is_none(),
+                secret_patterns: flags.secret_patterns.clone(),
+                run_lock_workflow: Some(env.workflow_name.to_string()),
+                run_lock_log_path: env.log_path.map(Path::to_path_buf),
+                run_lock_override: flags.run_lock_override,
+                timeout_override: flags.timeout_override,
+                no_output_timeout_override: flags.no_output_timeout_override,
+                after_always: Some(flags.after_always),
+                run_slots: None,
+                slot_weight_override: flags.slot_weight_override,
+                wait_callback: None,
+            };
+            execute_step(
+                step,
+                project_root,
+                context,
+                base_env,
+                process_env,
+                &exec_options,
+                output_callback,
+            )
+        };
+        let result = match exec_outcome {
             Ok(result) => result,
-            Err(e @ crate::error::BivvyError::RunLocked { .. }) => {
+            Err(e @ crate::error::BivvyError::RunLocked { .. })
+            | Err(e @ crate::error::BivvyError::SlotUnavailable { .. }) => {
                 step_display.finish_and_clear();
                 return Err(e);
             }

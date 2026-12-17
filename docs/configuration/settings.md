@@ -99,6 +99,38 @@ at once. Values below `1` are treated as `1`.
 - Steps that prompt for input or hold a `run_lock` coordinate so they
   do not conflict with other running steps.
 
+## Machine-Wide Run Slots and Resource Checks
+
+Limit how much heavy work runs at the same time across all repositories on a machine, and block or delay steps when free disk space is low or system load is high. Put this section in `~/.bivvy/config.yml` to share one budget across every project, or set it in a project config.
+
+```yaml
+settings:
+  run_slots:
+    budget: 4
+    wait_timeout: "5m"
+    disk:
+      min_free: "10GiB"
+      path: "."
+      action: refuse
+    load:
+      max: 8.0
+      action: delay
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `budget` | int | disabled | Total slot units shared across all `bivvy` processes on the machine. Must be at least `1` when set. |
+| `wait_timeout` | int \| string | unlimited | Maximum wait time for slots or delayed checks (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`). Set `0` or `"0s"` to fail immediately without waiting, or `"none"` to wait until ready. |
+| `disk.min_free` | int \| string | - | Minimum free disk space required before a step starts (bytes or `"500MiB"`, `"10GiB"`, `"10GB"`). |
+| `disk.path` | path | project root | Path whose filesystem is checked. Relative paths resolve from the project root. |
+| `disk.action` | `refuse` \| `delay` | `refuse` | `refuse` blocks the step right away; `delay` (alias `wait`) waits until free space recovers or `wait_timeout` expires. |
+| `load.max` | number | - | Maximum allowed 1-minute system load average before a step starts (must be positive). Checked on macOS and Linux; on Windows, Bivvy logs a warning and skips the load check. |
+| `load.action` | `refuse` \| `delay` | `refuse` | `refuse` blocks the step right away; `delay` (alias `wait`) waits until load drops or `wait_timeout` expires. |
+
+Each step uses `1` slot by default when `budget` is set. Set `slot_weight` on individual steps (or `settings.defaults.slot_weight`) to assign a custom weight, `0` to skip slot accounting, or `all` to claim the full budget.
+
+While a step waits for slots or a delayed check, Bivvy prints what it is waiting for. If a check refuses or `wait_timeout` expires, Bivvy blocks the step and exits with code `6` (and reports `block_reason: "slot_unavailable"` under `--json`).
+
 ## History Retention
 
 ```yaml
@@ -203,6 +235,7 @@ settings:
     timeout: "30m"          # Default wall-clock step timeout (optional)
     no_output_timeout: "5m" # Default no-output watchdog limit (optional)
     after_always: false     # Run after hooks on failure, before-hook failure, and cancellation (default: false)
+    slot_weight: 1          # Default machine-wide run-slot weight (default: 1)
 ```
 
 Steps can override `timeout` and `no_output_timeout` individually, or set them to `0` or `"none"` to opt out of the project default.
