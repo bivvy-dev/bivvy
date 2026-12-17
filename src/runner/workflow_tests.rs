@@ -6415,3 +6415,382 @@ workflows:
         "expected no retries after fatal RunLocked, observed {attempts} attempts"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn mid_run_edit_records_starting_change_check_hash_across_all_runners() {
+    use crate::checks::change::hash_target;
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::{SnapshotKey, SnapshotStore};
+
+    for (use_ui, parallel) in [(false, false), (false, true), (true, false), (true, true)] {
+        let project_dir = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        let tracked = project_dir.path().join("tracked.txt");
+        let run_log = project_dir.path().join("runs.log");
+        let edit_flag = project_dir.path().join("do_edit");
+
+        fs::write(&tracked, "v1").unwrap();
+        let hash_v1 = hash_target("tracked.txt", &ChangeKind::File, project_dir.path()).unwrap();
+        fs::write(&edit_flag, "1").unwrap();
+
+        let mut config: BivvyConfig = serde_yaml::from_str(
+            r#"
+                workflows:
+                  default:
+                    steps: [test]
+            "#,
+        )
+        .unwrap();
+        config.settings.execution.parallel = parallel;
+
+        let check = Check::Change {
+            name: None,
+            target: "tracked.txt".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        let command = format!(
+            "echo ran >> '{}' && if [ -f '{}' ]; then rm '{}' && printf 'v2' > '{}'; fi",
+            run_log.display(),
+            edit_flag.display(),
+            edit_flag.display(),
+            tracked.display()
+        );
+        let mut step = make_step("test", &command, vec![]);
+        step.execution.check = Some(check.clone());
+
+        let mut steps = HashMap::new();
+        steps.insert("test".to_string(), step);
+
+        let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+        let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+        let options = RunOptions::default();
+        let ctx = InterpolationContext::new();
+        let sat_path = snap_dir.path().join("satisfaction.json");
+
+        let run_once = |runner: &mut WorkflowRunner<'_>| {
+            let run_ctx = RunContext {
+                options: &options,
+                interpolation: &ctx,
+                project_root: project_dir.path(),
+                base_env: &HashMap::new(),
+                process_env: &HashMap::new(),
+            };
+            if use_ui {
+                let mut ui = MockUI::new();
+                let mut display = MockWorkflowDisplay::new();
+                let mut cache = SatisfactionCache::load(sat_path.clone());
+                let mut events = EventBus::new();
+                let res = runner
+                    .run_with_ui(
+                        &run_ctx,
+                        RunInputs {
+                            gap_checker: None,
+                            state: None,
+                            satisfaction_cache: &mut cache,
+                        },
+                        RunChannels {
+                            ui: &mut ui,
+                            workflow_display: &mut display,
+                            event_bus: &mut events,
+                        },
+                        true,
+                        &HashMap::new(),
+                    )
+                    .unwrap();
+                cache.flush().unwrap();
+                res
+            } else {
+                runner.run(&run_ctx).unwrap()
+            }
+        };
+
+        let first = run_once(&mut runner);
+        assert!(first.success);
+        assert!(first.steps[0].actually_executed());
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "v2");
+
+        let hash_v2 = hash_target("tracked.txt", &ChangeKind::File, project_dir.path()).unwrap();
+        assert_ne!(hash_v1, hash_v2);
+
+        let key = SnapshotKey::project("test", check.config_hash());
+        let stored_after_first = runner.snapshot_store_mut().get_baseline(&key, "_last_run");
+        assert_eq!(
+            stored_after_first.as_deref(),
+            Some(hash_v1.as_str()),
+            "mode (ui={use_ui}, parallel={parallel}): baseline must record starting hash v1, not post-run v2"
+        );
+
+        let second = run_once(&mut runner);
+        assert!(second.success);
+        assert!(
+            second.steps[0].actually_executed(),
+            "mode (ui={use_ui}, parallel={parallel}): edited file v2 must not count as passed"
+        );
+        assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 2);
+
+        let stored_after_second = runner.snapshot_store_mut().get_baseline(&key, "_last_run");
+        assert_eq!(
+            stored_after_second.as_deref(),
+            Some(hash_v2.as_str()),
+            "mode (ui={use_ui}, parallel={parallel}): unchanged run on v2 must record v2"
+        );
+
+        let third = run_once(&mut runner);
+        assert!(third.success);
+        assert!(
+            !third.steps[0].actually_executed(),
+            "mode (ui={use_ui}, parallel={parallel}): unchanged run on v2 must skip on next run"
+        );
+        assert_eq!(fs::read_to_string(&run_log).unwrap().lines().count(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_hash() {
+    use crate::checks::change::hash_target;
+    use crate::checks::{BaselineConfig, ChangeKind, Check, OnChange, SizeLimit, SnapshotScope};
+    use crate::snapshots::{SnapshotKey, SnapshotStore};
+
+    let project_dir = TempDir::new().unwrap();
+    let snap_dir = TempDir::new().unwrap();
+    let tracked = project_dir.path().join("tracked.txt");
+    let first_run_file = project_dir.path().join("first_run.txt");
+    let retry_file = project_dir.path().join("retry_target.txt");
+    let retry_attempt = project_dir.path().join("retry_attempt");
+
+    fs::write(&tracked, "start-v1").unwrap();
+    fs::write(&first_run_file, "first-v1").unwrap();
+    fs::write(&retry_file, "retry-v1").unwrap();
+
+    let hash_start = hash_target("tracked.txt", &ChangeKind::File, project_dir.path()).unwrap();
+    let hash_first_v1 =
+        hash_target("first_run.txt", &ChangeKind::File, project_dir.path()).unwrap();
+
+    let config: BivvyConfig = serde_yaml::from_str(
+        r#"
+            workflows:
+              revert_wf:
+                steps: [revert_step]
+              first_wf:
+                steps: [first_step]
+              retry_wf:
+                steps: [retry_step]
+              fail_wf:
+                steps: [fail_step]
+        "#,
+    )
+    .unwrap();
+
+    let revert_check = Check::Change {
+        name: None,
+        target: "tracked.txt".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+    let mut revert_step = make_step(
+        "revert_step",
+        &format!("printf 'edited-v2' > '{}'", tracked.display()),
+        vec![],
+    );
+    revert_step.execution.check = Some(revert_check.clone());
+    revert_step.behavior.rerun_window = "0".parse().unwrap();
+
+    let first_check = Check::Change {
+        name: None,
+        target: "first_run.txt".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::FirstRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+    let mut first_step = make_step(
+        "first_step",
+        &format!("printf 'first-v2' > '{}'", first_run_file.display()),
+        vec![],
+    );
+    first_step.execution.check = Some(first_check.clone());
+    first_step.behavior.rerun_window = "0".parse().unwrap();
+
+    let retry_check = Check::Change {
+        name: None,
+        target: "retry_target.txt".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+    let retry_cmd = format!(
+        "if [ ! -f '{}' ]; then touch '{}' && printf 'retry-v2' > '{}' && exit 1; fi",
+        retry_attempt.display(),
+        retry_attempt.display(),
+        retry_file.display()
+    );
+    let mut retry_step = make_step("retry_step", &retry_cmd, vec![]);
+    retry_step.execution.check = Some(retry_check.clone());
+    retry_step.execution.retry = 1;
+    retry_step.behavior.rerun_window = "0".parse().unwrap();
+
+    let fail_check = Check::Change {
+        name: None,
+        target: "tracked.txt".to_string(),
+        kind: ChangeKind::File,
+        on_change: OnChange::Proceed,
+        require_step: None,
+        baseline: BaselineConfig::EachRun,
+        baseline_snapshot: None,
+        baseline_git: None,
+        size_limit: SizeLimit::default(),
+        scope: SnapshotScope::Project,
+    };
+    let mut fail_step = make_step("fail_step", "exit 1", vec![]);
+    fail_step.execution.check = Some(fail_check.clone());
+    fail_step.behavior.rerun_window = "0".parse().unwrap();
+
+    let mut steps = HashMap::new();
+    steps.insert("revert_step".to_string(), revert_step);
+    steps.insert("first_step".to_string(), first_step);
+    steps.insert("retry_step".to_string(), retry_step);
+    steps.insert("fail_step".to_string(), fail_step);
+
+    let snapshot_store = SnapshotStore::new(snap_dir.path().to_path_buf());
+    let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+    let ctx = InterpolationContext::new();
+    let sat_path = snap_dir.path().join("satisfaction.json");
+
+    let run_wf = |runner: &mut WorkflowRunner<'_>, wf: &str| {
+        let options = RunOptions {
+            workflow: Some(wf.to_string()),
+            ..RunOptions::default()
+        };
+        let mut ui = MockUI::new();
+        let mut display = MockWorkflowDisplay::new();
+        let mut cache = SatisfactionCache::empty(sat_path.clone());
+        let mut events = EventBus::new();
+        runner
+            .run_with_ui(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: project_dir.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                RunInputs {
+                    gap_checker: None,
+                    state: None,
+                    satisfaction_cache: &mut cache,
+                },
+                RunChannels {
+                    ui: &mut ui,
+                    workflow_display: &mut display,
+                    event_bus: &mut events,
+                },
+                true,
+                &HashMap::new(),
+            )
+            .unwrap()
+    };
+
+    let revert_first = run_wf(&mut runner, "revert_wf");
+    assert!(revert_first.success);
+    assert!(revert_first.steps[0].actually_executed());
+    assert_eq!(fs::read_to_string(&tracked).unwrap(), "edited-v2");
+    assert_eq!(
+        runner
+            .snapshot_store_mut()
+            .get_baseline(
+                &SnapshotKey::project("revert_step", revert_check.config_hash()),
+                "_last_run",
+            )
+            .as_deref(),
+        Some(hash_start.as_str())
+    );
+
+    fs::write(&tracked, "start-v1").unwrap();
+    let revert_second = run_wf(&mut runner, "revert_wf");
+    assert!(revert_second.success);
+    assert!(
+        revert_second.steps[0].was_check_passed(),
+        "reverting back to starting contents must count as passed"
+    );
+
+    let first_run_res = run_wf(&mut runner, "first_wf");
+    assert!(first_run_res.success);
+    assert!(first_run_res.steps[0].actually_executed());
+    assert_eq!(
+        runner
+            .snapshot_store_mut()
+            .get_baseline(
+                &SnapshotKey::project("first_step", first_check.config_hash()),
+                "_first_run",
+            )
+            .as_deref(),
+        Some(hash_first_v1.as_str())
+    );
+    let first_run_again = run_wf(&mut runner, "first_wf");
+    assert!(first_run_again.success);
+    assert!(first_run_again.steps[0].actually_executed());
+    assert_eq!(
+        runner
+            .snapshot_store_mut()
+            .get_baseline(
+                &SnapshotKey::project("first_step", first_check.config_hash()),
+                "_first_run",
+            )
+            .as_deref(),
+        Some(hash_first_v1.as_str())
+    );
+
+    let retry_res = run_wf(&mut runner, "retry_wf");
+    assert!(retry_res.success);
+    assert_eq!(retry_res.steps[0].attempts, 2);
+    let hash_retry_v2 =
+        hash_target("retry_target.txt", &ChangeKind::File, project_dir.path()).unwrap();
+    assert_eq!(
+        runner
+            .snapshot_store_mut()
+            .get_baseline(
+                &SnapshotKey::project("retry_step", retry_check.config_hash()),
+                "_last_run",
+            )
+            .as_deref(),
+        Some(hash_retry_v2.as_str())
+    );
+    let retry_rerun = run_wf(&mut runner, "retry_wf");
+    assert!(retry_rerun.success);
+    assert!(retry_rerun.steps[0].was_check_passed());
+
+    let fail_res = run_wf(&mut runner, "fail_wf");
+    assert!(!fail_res.success);
+    assert!(runner
+        .snapshot_store_mut()
+        .get_baseline(
+            &SnapshotKey::project("fail_step", fail_check.config_hash()),
+            "_last_run",
+        )
+        .is_none());
+}

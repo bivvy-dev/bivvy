@@ -37,6 +37,8 @@ pub struct PreparedTreeStep {
     pub key: StepResultKey,
     /// Worktree git tree OID captured before execution.
     pub starting_tree: String,
+    /// Whether the worktree was cleanly checked out on the configured baseline branch before execution.
+    pub started_clean_on_baseline_branch: bool,
     /// Effective input globs for this step.
     pub input_files: Vec<String>,
 }
@@ -72,6 +74,11 @@ impl<'a> TreeRunSession<'a> {
         })
     }
 
+    /// Return the configured baseline branch name for this tree session.
+    pub fn baseline_branch(&self) -> &str {
+        &self.state_settings.baseline_branch
+    }
+
     /// Resolve effective input globs and capture the pre-run tree OID and key.
     pub fn prepare_step(
         &self,
@@ -87,6 +94,11 @@ impl<'a> TreeRunSession<'a> {
             .unwrap_or_else(|| step.execution.input_files.clone());
 
         let starting_tree = capture_worktree_tree(self.project_root)?;
+        let started_clean_on_baseline_branch = is_clean_on_baseline_branch(
+            self.project_root,
+            &self.state_settings.baseline_branch,
+            &starting_tree,
+        );
         let key = compute_step_result_key(&KeyComputeInputs {
             step,
             input_files: &input_files,
@@ -103,6 +115,7 @@ impl<'a> TreeRunSession<'a> {
         Some(PreparedTreeStep {
             key,
             starting_tree,
+            started_clean_on_baseline_branch,
             input_files,
         })
     }
@@ -223,6 +236,15 @@ impl<'a> TreeRunSession<'a> {
             return;
         };
 
+        let (starting_tree, started_clean_on_baseline_branch) = match result.starting_tree.as_ref()
+        {
+            Some(captured) => (captured.tree.as_str(), captured.clean_on_baseline_branch),
+            None => (
+                prepared.starting_tree.as_str(),
+                prepared.started_clean_on_baseline_branch,
+            ),
+        };
+
         match result.status() {
             StepStatus::Completed => {
                 let Some(tree_after) = capture_worktree_tree(self.project_root) else {
@@ -233,9 +255,9 @@ impl<'a> TreeRunSession<'a> {
                     return;
                 };
 
-                if tree_after != prepared.starting_tree {
+                if tree_after != starting_tree {
                     let changed_during_run =
-                        diff_tree_paths(self.project_root, &prepared.starting_tree, &tree_after);
+                        diff_tree_paths(self.project_root, starting_tree, &tree_after);
                     let inputs_modified = match changed_during_run {
                         None => true,
                         Some(ref paths) => {
@@ -256,11 +278,7 @@ impl<'a> TreeRunSession<'a> {
                     }
                 }
 
-                let update_baseline = if is_clean_on_baseline_branch(
-                    self.project_root,
-                    &self.state_settings.baseline_branch,
-                    &tree_after,
-                ) {
+                let update_baseline = if started_clean_on_baseline_branch {
                     Some(self.state_settings.baseline_branch.clone())
                 } else {
                     None
@@ -268,7 +286,7 @@ impl<'a> TreeRunSession<'a> {
 
                 store.record_pass(
                     &prepared.key,
-                    tree_after,
+                    starting_tree.to_string(),
                     result.duration,
                     result.exit_code,
                     update_baseline,
@@ -278,7 +296,7 @@ impl<'a> TreeRunSession<'a> {
             StepStatus::Failed => {
                 store.record_failure(
                     &prepared.key,
-                    prepared.starting_tree.clone(),
+                    starting_tree.to_string(),
                     result.duration,
                     result.exit_code,
                 );
@@ -373,7 +391,11 @@ mod tests {
         fs::write(repo.join("docs/readme.md"), "non-input edit\n").unwrap();
         session.record_outcome(&mut store, Some(&prepared_2), &ok_res, false);
         let after_tree = capture_worktree_tree(&repo).unwrap();
-        assert!(store.tree_entry(&prepared_2.key, &after_tree).is_some());
+        assert_ne!(after_tree, prepared_2.starting_tree);
+        assert!(store
+            .tree_entry(&prepared_2.key, &prepared_2.starting_tree)
+            .is_some());
+        assert!(store.tree_entry(&prepared_2.key, &after_tree).is_none());
     }
 
     #[test]
@@ -456,5 +478,110 @@ mod tests {
             assert!(res_wt.steps[0].skipped);
             assert_eq!(fs::read_to_string(&count_file).unwrap(), "x");
         }
+    }
+
+    #[test]
+    fn mid_run_non_input_edit_on_clean_main_records_starting_tree_as_baseline_only() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        let settings = StateSettings {
+            mode: StateMode::Tree,
+            ..Default::default()
+        };
+        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let mut store = TreeResultStore::load(temp.path().join("results.json"));
+
+        let mut step_cfg = StepConfig::default();
+        step_cfg.execution.command = Some("true".to_string());
+        step_cfg.execution.input_files = vec!["src/**".to_string()];
+        let step = ResolvedStep::from_config("test", &step_cfg, None);
+
+        let overrides = HashMap::new();
+        let interp = InterpolationContext::new();
+        let env = HashMap::new();
+
+        let prepared = session
+            .prepare_step(&step, &overrides, &interp, &env, &env)
+            .unwrap();
+        assert!(prepared.started_clean_on_baseline_branch);
+
+        fs::write(repo.join("docs/readme.md"), "edited while running\n").unwrap();
+        let after_tree = capture_worktree_tree(&repo).unwrap();
+        assert_ne!(after_tree, prepared.starting_tree);
+
+        let ok_res = StepResult::success("test", Duration::from_millis(10), Some(0), None);
+        session.record_outcome(&mut store, Some(&prepared), &ok_res, false);
+
+        assert_eq!(
+            store.baseline(&prepared.key).map(|b| b.tree.as_str()),
+            Some(prepared.starting_tree.as_str())
+        );
+        assert!(store
+            .tree_entry(&prepared.key, &prepared.starting_tree)
+            .is_some());
+        assert!(store.tree_entry(&prepared.key, &after_tree).is_none());
+    }
+
+    #[test]
+    fn record_outcome_uses_attempt_starting_tree_for_pass_and_failure() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        let settings = StateSettings {
+            mode: StateMode::Tree,
+            ..Default::default()
+        };
+        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let mut store = TreeResultStore::load(temp.path().join("results.json"));
+
+        let mut step_cfg = StepConfig::default();
+        step_cfg.execution.command = Some("true".to_string());
+        step_cfg.execution.input_files = vec!["src/**".to_string()];
+        let step = ResolvedStep::from_config("test", &step_cfg, None);
+
+        let overrides = HashMap::new();
+        let interp = InterpolationContext::new();
+        let env = HashMap::new();
+
+        let prepared = session
+            .prepare_step(&step, &overrides, &interp, &env, &env)
+            .unwrap();
+
+        fs::write(repo.join("src/lib.rs"), "pub fn attempt_two() {}\n").unwrap();
+        let attempt_tree = capture_worktree_tree(&repo).unwrap();
+        assert_ne!(attempt_tree, prepared.starting_tree);
+
+        let ok_res = StepResult::success("test", Duration::from_millis(10), Some(0), None)
+            .with_starting_tree(Some(crate::steps::CapturedStartingTree {
+                tree: attempt_tree.clone(),
+                clean_on_baseline_branch: false,
+            }));
+        session.record_outcome(&mut store, Some(&prepared), &ok_res, false);
+
+        assert!(store.tree_entry(&prepared.key, &attempt_tree).is_some());
+        assert!(store
+            .tree_entry(&prepared.key, &prepared.starting_tree)
+            .is_none());
+
+        fs::write(repo.join("src/lib.rs"), "pub fn broken_attempt() {}\n").unwrap();
+        let failed_tree = capture_worktree_tree(&repo).unwrap();
+        let fail_res =
+            StepResult::failure("test", Duration::from_millis(10), "boom".to_string(), None)
+                .with_starting_tree(Some(crate::steps::CapturedStartingTree {
+                    tree: failed_tree.clone(),
+                    clean_on_baseline_branch: false,
+                }));
+        session.record_outcome(&mut store, Some(&prepared), &fail_res, false);
+
+        let failed_entry = store.tree_entry(&prepared.key, &failed_tree).unwrap();
+        assert_eq!(
+            failed_entry.outcome,
+            crate::state::tree_results::TreeStepOutcome::Failed
+        );
     }
 }

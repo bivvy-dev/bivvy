@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
 use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
@@ -233,12 +232,8 @@ impl ParallelRunState {
                 stores.satisfaction_cache.store(step_name, record);
 
                 if !env.dry_run {
-                    if let Some(check) = step.execution.effective_check() {
-                        let mut evaluator =
-                            CheckEvaluator::new(env.project_root, context, stores.snapshot_store)
-                                .with_step(step_name)
-                                .with_workflow(env.workflow_name);
-                        evaluator.record_run_baselines(&check);
+                    if let Some(ref captured) = result.captured_baselines {
+                        captured.record_into(stores.snapshot_store);
                     }
                 }
 
@@ -630,6 +625,10 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             run_slots: env.run_slots.cloned(),
             slot_weight_override: exec_overrides.slot_weight,
             wait_callback,
+            capture_tree_baseline_branch: env
+                .tree_session
+                .as_ref()
+                .map(|session| session.baseline_branch().to_string()),
         };
         if active.was_exclusive {
             self.in_flight_exclusive = true;
@@ -1231,6 +1230,10 @@ impl<'a> WorkflowRunner<'a> {
                         secret_patterns: env.secret_patterns,
                         run_slots: env.run_slots,
                         tree_outcome: tree_outcome.as_ref(),
+                        capture_tree_baseline_branch: env
+                            .tree_session
+                            .as_ref()
+                            .map(|session| session.baseline_branch()),
                     };
 
                     let existing_results: Vec<StepResult> = Vec::new();

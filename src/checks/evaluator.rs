@@ -13,10 +13,208 @@
 use super::change::{compute_target_hash, evaluate_change_result, HashResult};
 use super::execution::evaluate_execution;
 use super::presence::evaluate_presence;
-use super::{BaselineConfig, Check, CheckOutcome, CheckResult};
+use super::{BaselineConfig, Check, CheckOutcome, CheckResult, SnapshotScope};
 use crate::config::interpolation::{interpolate_if_needed, InterpolationContext};
 use crate::snapshots::{SnapshotKey, SnapshotStore};
 use std::path::Path;
+
+/// A single automatic change-check baseline captured before step execution starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedBaseline {
+    key: SnapshotKey,
+    baseline_name: String,
+    hash: String,
+    target: String,
+    if_absent: bool,
+}
+
+impl CapturedBaseline {
+    /// Snapshot key identifying the step, scope, and check configuration.
+    pub fn key(&self) -> &SnapshotKey {
+        &self.key
+    }
+
+    /// Automatic baseline slot name (`_last_run` or `_first_run`).
+    pub fn baseline_name(&self) -> &str {
+        &self.baseline_name
+    }
+
+    /// Hash computed before the step started.
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// Resolved target string that was hashed.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Whether this baseline should only be recorded when absent (`first_run`).
+    pub fn is_if_absent(&self) -> bool {
+        self.if_absent
+    }
+}
+
+/// Set of automatic change-check baselines captured before a step starts.
+///
+/// Capturing baselines before the step command runs ensures edits made while a
+/// long-running step executes never make the edited files count as passed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedBaselines {
+    entries: Vec<CapturedBaseline>,
+}
+
+impl CapturedBaselines {
+    /// Return whether no automatic baselines were captured.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the number of captured baselines.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return the captured baselines in declaration order.
+    pub fn entries(&self) -> &[CapturedBaseline] {
+        &self.entries
+    }
+
+    /// Persist all captured baselines into `snapshots`.
+    pub fn record_into(&self, snapshots: &mut SnapshotStore) {
+        for entry in &self.entries {
+            if entry.if_absent {
+                snapshots.record_baseline_if_absent(
+                    &entry.key,
+                    &entry.baseline_name,
+                    entry.hash.clone(),
+                    entry.target.clone(),
+                );
+            } else {
+                snapshots.record_baseline(
+                    &entry.key,
+                    &entry.baseline_name,
+                    entry.hash.clone(),
+                    entry.target.clone(),
+                );
+            }
+        }
+    }
+}
+
+/// Capture automatic change-check baselines for `check` before a step starts.
+///
+/// Walks the check tree and hashes all `Change` leaves that use automatic
+/// baselines (`each_run` or `first_run`), skipping named snapshots and git
+/// baselines. Pass the returned [`CapturedBaselines`] to
+/// [`CapturedBaselines::record_into`] after the step completes successfully.
+pub fn capture_run_baselines(
+    check: &Check,
+    project_root: &Path,
+    interpolation: &InterpolationContext,
+    step_name: &str,
+    workflow_name: Option<&str>,
+) -> CapturedBaselines {
+    let mut entries = Vec::new();
+    capture_baselines_recursive(
+        check,
+        project_root,
+        interpolation,
+        step_name,
+        workflow_name,
+        &mut entries,
+    );
+    CapturedBaselines { entries }
+}
+
+fn capture_baselines_recursive(
+    check: &Check,
+    project_root: &Path,
+    interpolation: &InterpolationContext,
+    step_name: &str,
+    workflow_name: Option<&str>,
+    entries: &mut Vec<CapturedBaseline>,
+) {
+    match check {
+        Check::Change {
+            target,
+            kind,
+            baseline,
+            baseline_snapshot,
+            baseline_git,
+            size_limit,
+            scope,
+            ..
+        } => {
+            if baseline_snapshot.is_some() || baseline_git.is_some() {
+                return;
+            }
+
+            let resolved_target = if *kind == super::ChangeKind::Command {
+                interpolate_if_needed(target, interpolation)
+            } else {
+                target.to_string()
+            };
+
+            let hash = match compute_target_hash(&resolved_target, *kind, project_root, size_limit)
+            {
+                HashResult::Ok(h) => h,
+                _ => return,
+            };
+
+            let config_hash = check.config_hash();
+            let baseline_name = resolve_baseline_name_for(baseline, None);
+            let key = make_snapshot_key_for(step_name, workflow_name, scope, &config_hash);
+
+            entries.push(CapturedBaseline {
+                key,
+                baseline_name,
+                hash,
+                target: resolved_target,
+                if_absent: *baseline == BaselineConfig::FirstRun,
+            });
+        }
+        Check::All { checks, .. } | Check::Any { checks, .. } => {
+            for c in checks {
+                capture_baselines_recursive(
+                    c,
+                    project_root,
+                    interpolation,
+                    step_name,
+                    workflow_name,
+                    entries,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_baseline_name_for(baseline: &BaselineConfig, baseline_snapshot: Option<&str>) -> String {
+    if let Some(slug) = baseline_snapshot {
+        slug.to_string()
+    } else {
+        match baseline {
+            BaselineConfig::EachRun => "_last_run".to_string(),
+            BaselineConfig::FirstRun => "_first_run".to_string(),
+        }
+    }
+}
+
+fn make_snapshot_key_for(
+    step_name: &str,
+    workflow_name: Option<&str>,
+    scope: &SnapshotScope,
+    config_hash: &str,
+) -> SnapshotKey {
+    match scope {
+        SnapshotScope::Project => SnapshotKey::project(step_name, config_hash),
+        SnapshotScope::Workflow => match workflow_name {
+            Some(wf_name) => SnapshotKey::workflow(step_name, wf_name, config_hash),
+            None => SnapshotKey::project(step_name, config_hash),
+        },
+    }
+}
 
 /// Unified check evaluator.
 ///
@@ -135,78 +333,44 @@ impl<'a> CheckEvaluator<'a> {
         self.evaluate_all(checks)
     }
 
-    /// Record change-check baselines for a step after successful execution.
+    /// Capture automatic change-check baselines before a step starts.
+    ///
+    /// Returns an empty [`CapturedBaselines`] if no step context was set via
+    /// [`with_step`](Self::with_step).
+    pub fn capture_run_baselines(&self, check: &Check) -> CapturedBaselines {
+        let Some(step_name) = self.step_name.as_deref() else {
+            return CapturedBaselines::default();
+        };
+        capture_run_baselines(
+            check,
+            self.project_root,
+            self.interpolation,
+            step_name,
+            self.workflow_name.as_deref(),
+        )
+    }
+
+    /// Record previously captured pre-run baselines after successful execution.
+    pub fn record_captured_baselines(&mut self, captured: &CapturedBaselines) {
+        captured.record_into(self.snapshots);
+    }
+
+    /// Capture and record change-check baselines for a step.
     ///
     /// Walks the check tree and records the current target hash for all
     /// `Change` leaves that use automatic baselines (`_last_run` or
     /// `_first_run`). Skips named snapshots and git baselines.
     ///
-    /// For `baseline: first_run`, the baseline is recorded only once — when no
+    /// For `baseline: first_run`, the baseline is recorded only once, when no
     /// prior baseline exists for that key.
     ///
-    /// Call this after a step has run and its result is [`StepStatus::Completed`].
+    /// Prefer calling [`capture_run_baselines`](Self::capture_run_baselines)
+    /// before executing a step and
+    /// [`record_captured_baselines`](Self::record_captured_baselines) once it
+    /// completes so mid-run edits do not count as passed.
     pub fn record_run_baselines(&mut self, check: &Check) {
-        self.record_baselines_recursive(check);
-    }
-
-    fn record_baselines_recursive(&mut self, check: &Check) {
-        match check {
-            Check::Change {
-                target,
-                kind,
-                baseline,
-                baseline_snapshot,
-                baseline_git,
-                size_limit,
-                scope,
-                ..
-            } => {
-                if baseline_snapshot.is_some() || baseline_git.is_some() {
-                    return;
-                }
-
-                let resolved_target = if *kind == super::ChangeKind::Command {
-                    self.interpolate(target)
-                } else {
-                    target.to_string()
-                };
-
-                let hash = match super::change::compute_target_hash(
-                    &resolved_target,
-                    *kind,
-                    self.project_root,
-                    size_limit,
-                ) {
-                    super::change::HashResult::Ok(h) => h,
-                    _ => return,
-                };
-
-                let config_hash = check.config_hash();
-                let baseline_name = self.resolve_baseline_name(baseline, None);
-
-                let Some(key) = self.make_snapshot_key(scope, &config_hash) else {
-                    return;
-                };
-
-                if *baseline == super::BaselineConfig::FirstRun {
-                    self.snapshots.record_baseline_if_absent(
-                        &key,
-                        &baseline_name,
-                        hash,
-                        resolved_target,
-                    );
-                } else {
-                    self.snapshots
-                        .record_baseline(&key, &baseline_name, hash, resolved_target);
-                }
-            }
-            Check::All { checks, .. } | Check::Any { checks, .. } => {
-                for c in checks {
-                    self.record_baselines_recursive(c);
-                }
-            }
-            _ => {}
-        }
+        let captured = self.capture_run_baselines(check);
+        self.record_captured_baselines(&captured);
     }
 
     /// Interpolate a string if it contains variable references.
@@ -309,14 +473,7 @@ impl<'a> CheckEvaluator<'a> {
         baseline: &BaselineConfig,
         baseline_snapshot: Option<&str>,
     ) -> String {
-        if let Some(slug) = baseline_snapshot {
-            slug.to_string()
-        } else {
-            match baseline {
-                BaselineConfig::EachRun => "_last_run".to_string(),
-                BaselineConfig::FirstRun => "_first_run".to_string(),
-            }
-        }
+        resolve_baseline_name_for(baseline, baseline_snapshot)
     }
 
     /// Get a baseline hash from the snapshot store.
@@ -555,26 +712,14 @@ impl<'a> CheckEvaluator<'a> {
     /// Construct a snapshot key from the current step context.
     ///
     /// `config_hash` is the change leaf's own [`Check::config_hash`].
-    fn make_snapshot_key(
-        &self,
-        scope: &super::SnapshotScope,
-        config_hash: &str,
-    ) -> Option<SnapshotKey> {
-        let step_name = self.step_name.as_ref()?;
-
-        Some(match scope {
-            super::SnapshotScope::Project => SnapshotKey::project(step_name.clone(), config_hash),
-            super::SnapshotScope::Workflow => {
-                if let Some(wf_name) = &self.workflow_name {
-                    SnapshotKey::workflow(step_name.clone(), wf_name.clone(), config_hash)
-                } else {
-                    // Fall back to project scope when no workflow name is set.
-                    // This can happen when evaluating checks outside of a
-                    // workflow context (e.g., `bivvy lint`).
-                    SnapshotKey::project(step_name.clone(), config_hash)
-                }
-            }
-        })
+    fn make_snapshot_key(&self, scope: &SnapshotScope, config_hash: &str) -> Option<SnapshotKey> {
+        let step_name = self.step_name.as_deref()?;
+        Some(make_snapshot_key_for(
+            step_name,
+            self.workflow_name.as_deref(),
+            scope,
+            config_hash,
+        ))
     }
 
     /// Evaluate an `All` combinator.
@@ -2278,5 +2423,204 @@ mod tests {
             eval.evaluate(&bad_ref_check).outcome,
             CheckOutcome::Indeterminate(_)
         ));
+    }
+
+    #[test]
+    fn capture_run_baselines_records_starting_hashes_when_targets_change_mid_run() {
+        let temp = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        fs::create_dir_all(temp.path().join("src")).unwrap();
+        fs::write(temp.path().join("Cargo.lock"), "lock-v1").unwrap();
+        fs::write(temp.path().join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(temp.path().join("cmd_state.txt"), "cmd-v1").unwrap();
+
+        let mut ctx = make_context();
+        ctx.vars
+            .insert("state_file".to_string(), "cmd_state.txt".to_string());
+
+        let file_check = Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        let glob_check = Check::Change {
+            name: None,
+            target: "src/**/*.rs".to_string(),
+            kind: ChangeKind::Glob,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::FirstRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Workflow,
+        };
+        let cmd_check = Check::Change {
+            name: None,
+            target: "cat ${state_file}".to_string(),
+            kind: ChangeKind::Command,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        let missing_check = Check::Change {
+            name: None,
+            target: "created_mid_run.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        let named_snapshot_check = Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: Some("v1.0".to_string()),
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+        let git_baseline_check = Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: Some("HEAD".to_string()),
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        let combined = Check::All {
+            name: None,
+            checks: vec![
+                file_check.clone(),
+                Check::Any {
+                    name: None,
+                    checks: vec![glob_check.clone(), cmd_check.clone()],
+                },
+                missing_check.clone(),
+                named_snapshot_check,
+                git_baseline_check,
+                Check::Presence {
+                    name: None,
+                    target: Some("Cargo.lock".to_string()),
+                    kind: Some(PresenceKind::File),
+                    command: None,
+                },
+            ],
+        };
+
+        let mut store = make_store(snap_dir.path());
+        let no_step_eval = CheckEvaluator::new(temp.path(), &ctx, &mut store);
+        assert!(no_step_eval.capture_run_baselines(&combined).is_empty());
+
+        let captured = {
+            let eval = CheckEvaluator::new(temp.path(), &ctx, &mut store)
+                .with_step("test")
+                .with_workflow("ci");
+            eval.capture_run_baselines(&combined)
+        };
+        assert_eq!(captured.len(), 3);
+        assert!(!captured.is_empty());
+        assert_eq!(captured.entries()[0].baseline_name(), "_last_run");
+        assert_eq!(captured.entries()[0].target(), "Cargo.lock");
+        assert!(!captured.entries()[0].is_if_absent());
+        assert_eq!(
+            captured.entries()[0].key(),
+            &SnapshotKey::project("test", file_check.config_hash())
+        );
+        assert_eq!(captured.entries()[1].baseline_name(), "_first_run");
+        assert!(captured.entries()[1].is_if_absent());
+        assert_eq!(
+            captured.entries()[1].key(),
+            &SnapshotKey::workflow("test", "ci", glob_check.config_hash())
+        );
+        assert_eq!(captured.entries()[2].target(), "cat cmd_state.txt");
+
+        let start_file_hash = captured.entries()[0].hash().to_string();
+
+        fs::write(temp.path().join("Cargo.lock"), "lock-v2").unwrap();
+        fs::write(temp.path().join("src/lib.rs"), "pub fn v2() {}\n").unwrap();
+        fs::write(temp.path().join("cmd_state.txt"), "cmd-v2").unwrap();
+        fs::write(temp.path().join("created_mid_run.lock"), "created").unwrap();
+
+        let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store)
+            .with_step("test")
+            .with_workflow("ci");
+        eval.record_captured_baselines(&captured);
+
+        assert_eq!(eval.evaluate(&file_check).outcome, CheckOutcome::Failed);
+        assert_eq!(eval.evaluate(&glob_check).outcome, CheckOutcome::Failed);
+        assert_eq!(eval.evaluate(&cmd_check).outcome, CheckOutcome::Failed);
+        assert!(matches!(
+            eval.evaluate(&missing_check).outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
+
+        fs::write(temp.path().join("Cargo.lock"), "lock-v1").unwrap();
+        fs::write(temp.path().join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(temp.path().join("cmd_state.txt"), "cmd-v1").unwrap();
+
+        assert_eq!(eval.evaluate(&file_check).outcome, CheckOutcome::Passed);
+        assert_eq!(eval.evaluate(&glob_check).outcome, CheckOutcome::Passed);
+        assert_eq!(eval.evaluate(&cmd_check).outcome, CheckOutcome::Passed);
+
+        let stored_file_hash = store
+            .get_baseline(
+                &SnapshotKey::project("test", file_check.config_hash()),
+                "_last_run",
+            )
+            .unwrap();
+        assert_eq!(stored_file_hash, start_file_hash);
+    }
+
+    #[test]
+    fn capture_run_baselines_unchanged_target_passes_after_recording() {
+        let temp = TempDir::new().unwrap();
+        let snap_dir = TempDir::new().unwrap();
+        fs::write(temp.path().join("Cargo.lock"), "stable").unwrap();
+
+        let check = Check::Change {
+            name: None,
+            target: "Cargo.lock".to_string(),
+            kind: ChangeKind::File,
+            on_change: OnChange::Proceed,
+            require_step: None,
+            baseline: BaselineConfig::EachRun,
+            baseline_snapshot: None,
+            baseline_git: None,
+            size_limit: SizeLimit::default(),
+            scope: SnapshotScope::Project,
+        };
+
+        let ctx = make_context();
+        let mut store = make_store(snap_dir.path());
+        let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("deps");
+        let captured = eval.capture_run_baselines(&check);
+        assert_eq!(captured.len(), 1);
+
+        eval.record_captured_baselines(&captured);
+        assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Passed);
     }
 }

@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::config::resolve_workflow;
@@ -304,6 +303,9 @@ impl<'a> WorkflowRunner<'a> {
                 secret_patterns,
                 run_slots: run_slots_policy.as_ref(),
                 tree_outcome: tree_outcome.as_ref(),
+                capture_tree_baseline_branch: tree_session
+                    .as_ref()
+                    .map(|session| session.baseline_branch()),
             };
 
             let exec_state = StepExecState {
@@ -348,15 +350,8 @@ impl<'a> WorkflowRunner<'a> {
                     satisfaction_cache.store(step_name, record);
 
                     if !options.dry_run {
-                        if let Some(check) = step.execution.effective_check() {
-                            let mut evaluator = CheckEvaluator::new(
-                                project_root,
-                                &context,
-                                &mut self.snapshot_store,
-                            )
-                            .with_step(step_name)
-                            .with_workflow(workflow_name);
-                            evaluator.record_run_baselines(&check);
+                        if let Some(ref captured) = result.captured_baselines {
+                            captured.record_into(&mut self.snapshot_store);
                         }
                     }
 

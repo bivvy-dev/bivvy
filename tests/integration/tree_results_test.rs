@@ -3,9 +3,14 @@
 use std::fs;
 use std::path::Path;
 
+#[cfg(unix)]
+use std::time::Duration;
+
 use tempfile::TempDir;
 
 use crate::support::{bivvy_cmd, init_git_project, parse_json_stdout, run_git};
+#[cfg(unix)]
+use crate::support::{spawn_bivvy_run, wait_until};
 
 fn read_run_count(path: &Path) -> usize {
     fs::read_to_string(path)
@@ -1230,5 +1235,328 @@ workflows:
     assert_eq!(
         find_step(&parse_json_stdout(&wt_src_default), "verify")["ran"],
         true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_mid_run_edit_does_not_mark_edited_tree_passed_for_change_check_and_unchanged_skips() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let counts = temp.path().join("counts");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&counts).unwrap();
+
+    let run_count = counts.join("runs.log");
+    let started_flag = temp.path().join("started");
+    let release_flag = temp.path().join("release");
+
+    let config = format!(
+        r#"
+app_name: demo
+steps:
+  verify:
+    command: "printf 'run\n' >> '{cnt}' && touch '{started}' && while [ ! -f '{release}' ]; do sleep 0.05; done"
+    check:
+      type: change
+      kind: glob
+      target: "src/**/*.rs"
+      on_change: proceed
+workflows:
+  default:
+    steps: [verify]
+"#,
+        cnt = run_count.display(),
+        started = started_flag.display(),
+        release = release_flag.display(),
+    );
+    init_tree_repo(&repo, &home, &config);
+
+    let child = spawn_bivvy_run(&repo, &home, &["run", "--non-interactive", "--json"]);
+    wait_until(Duration::from_secs(10), "step start marker", || {
+        started_flag.exists()
+    });
+
+    fs::write(repo.join("src/lib.rs"), "pub fn v2_edited_mid_run() {}\n").unwrap();
+    fs::write(&release_flag, "go\n").unwrap();
+
+    let first_out = child.wait_with_output().unwrap();
+    assert_eq!(first_out.status.code(), Some(0));
+    let first_json = parse_json_stdout(&first_out);
+    assert_eq!(find_step(&first_json, "verify")["ran"], true);
+    assert_eq!(read_run_count(&run_count), 1);
+
+    let second_out = bivvy_cmd(&repo, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(second_out.status.code(), Some(0));
+    let second_json = parse_json_stdout(&second_out);
+    assert_eq!(
+        find_step(&second_json, "verify")["ran"],
+        true,
+        "edited tree must not count as passed after mid-run edit"
+    );
+    assert_eq!(read_run_count(&run_count), 2);
+
+    let third_out = bivvy_cmd(&repo, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(third_out.status.code(), Some(0));
+    let third_json = parse_json_stdout(&third_out);
+    assert_eq!(
+        find_step(&third_json, "verify")["ran"],
+        false,
+        "unchanged tree must skip after clean passing run"
+    );
+    assert_eq!(read_run_count(&run_count), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_mid_run_edit_does_not_mark_edited_tree_passed_in_tree_mode_and_unchanged_skips() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let counts = temp.path().join("counts");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&counts).unwrap();
+
+    let run_count = counts.join("runs.log");
+    let started_flag = temp.path().join("started");
+    let release_flag = temp.path().join("release");
+
+    let config = format!(
+        r#"
+app_name: demo
+settings:
+  state:
+    mode: tree
+steps:
+  verify:
+    command: "printf 'run\n' >> '{cnt}' && touch '{started}' && while [ ! -f '{release}' ]; do sleep 0.05; done"
+    input_files:
+      - "src/**"
+workflows:
+  default:
+    steps: [verify]
+"#,
+        cnt = run_count.display(),
+        started = started_flag.display(),
+        release = release_flag.display(),
+    );
+    init_tree_repo(&repo, &home, &config);
+
+    let child = spawn_bivvy_run(&repo, &home, &["run", "--non-interactive", "--json"]);
+    wait_until(
+        Duration::from_secs(10),
+        "tree-mode step start marker",
+        || started_flag.exists(),
+    );
+
+    fs::write(repo.join("src/lib.rs"), "pub fn v2_edited_mid_run() {}\n").unwrap();
+    fs::write(&release_flag, "go\n").unwrap();
+
+    let first_out = child.wait_with_output().unwrap();
+    assert_eq!(first_out.status.code(), Some(0));
+    let first_json = parse_json_stdout(&first_out);
+    assert_eq!(find_step(&first_json, "verify")["ran"], true);
+    assert_eq!(read_run_count(&run_count), 1);
+
+    let second_out = bivvy_cmd(&repo, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(second_out.status.code(), Some(0));
+    let second_json = parse_json_stdout(&second_out);
+    assert_eq!(
+        find_step(&second_json, "verify")["ran"],
+        true,
+        "tree-mode step must re-run on tree edited during previous run"
+    );
+    assert_eq!(read_run_count(&run_count), 2);
+
+    let third_out = bivvy_cmd(&repo, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(third_out.status.code(), Some(0));
+    let third_json = parse_json_stdout(&third_out);
+    assert_eq!(
+        find_step(&third_json, "verify")["ran"],
+        false,
+        "tree-mode step must skip when tree was unchanged during passing run"
+    );
+    assert_eq!(read_run_count(&run_count), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_mid_run_non_input_edit_records_starting_tree_only_and_sets_baseline() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let wt_feat = temp.path().join("wt-feat");
+    let counts = temp.path().join("counts");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&counts).unwrap();
+
+    let run_count = counts.join("runs.log");
+    let started_flag = temp.path().join("started");
+    let release_flag = temp.path().join("release");
+
+    let config = format!(
+        r#"
+app_name: demo
+settings:
+  state:
+    mode: tree
+steps:
+  verify:
+    command: "printf 'run\n' >> '{cnt}' && touch '{started}' && while [ ! -f '{release}' ]; do sleep 0.05; done"
+    input_files:
+      - "src/**"
+workflows:
+  default:
+    steps: [verify]
+"#,
+        cnt = run_count.display(),
+        started = started_flag.display(),
+        release = release_flag.display(),
+    );
+    init_tree_repo(&repo, &home, &config);
+
+    let main_starting_tree = run_git(&repo, &home, &["rev-parse", "HEAD^{tree}"]);
+
+    let child = spawn_bivvy_run(&repo, &home, &["run", "--non-interactive", "--json"]);
+    wait_until(Duration::from_secs(10), "main step start marker", || {
+        started_flag.exists()
+    });
+    fs::write(repo.join("docs/guide.md"), "# Guide edited mid-run\n").unwrap();
+    fs::write(&release_flag, "go\n").unwrap();
+
+    let main_out = child.wait_with_output().unwrap();
+    assert_eq!(main_out.status.code(), Some(0));
+    assert_eq!(
+        find_step(&parse_json_stdout(&main_out), "verify")["ran"],
+        true
+    );
+
+    let main_after_tree = bivvy::state::git_tree::capture_worktree_tree(&repo).unwrap();
+    assert_ne!(main_after_tree, main_starting_tree);
+
+    let repos_dir = home.join(".bivvy").join("repos");
+    let results_path = fs::read_dir(&repos_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|entry| entry.path().join("results.json")))
+        .find(|p| p.exists())
+        .expect("results.json must exist in repo state dir");
+
+    let read_scope = || -> serde_json::Value {
+        let raw = fs::read_to_string(&results_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        parsed["scopes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone()
+    };
+
+    let scope_after_main = read_scope();
+    assert_eq!(
+        scope_after_main["baseline"]["tree"].as_str(),
+        Some(main_starting_tree.as_str()),
+        "clean main starting tree must become shared baseline even after mid-run non-input edit"
+    );
+    assert_eq!(
+        scope_after_main["trees"][&main_starting_tree]["outcome"].as_str(),
+        Some("passed")
+    );
+    assert!(
+        scope_after_main["trees"].get(&main_after_tree).is_none(),
+        "post-run edited tree must not be recorded in exact-tree results"
+    );
+
+    run_git(
+        &repo,
+        &home,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat",
+            wt_feat.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_feat.join("src/lib.rs"), "pub fn feat_v1() {}\n").unwrap();
+    let feat_starting_tree = bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap();
+
+    fs::remove_file(&started_flag).unwrap();
+    fs::remove_file(&release_flag).unwrap();
+
+    let feat_child = spawn_bivvy_run(&wt_feat, &home, &["run", "--non-interactive", "--json"]);
+    wait_until(Duration::from_secs(10), "feat step start marker", || {
+        started_flag.exists()
+    });
+    fs::write(
+        wt_feat.join("docs/guide.md"),
+        "# Feat guide edited mid-run\n",
+    )
+    .unwrap();
+    fs::write(&release_flag, "go\n").unwrap();
+
+    let feat_out = feat_child.wait_with_output().unwrap();
+    assert_eq!(feat_out.status.code(), Some(0));
+    assert_eq!(
+        find_step(&parse_json_stdout(&feat_out), "verify")["ran"],
+        true
+    );
+
+    let feat_after_tree = bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap();
+    assert_ne!(feat_after_tree, feat_starting_tree);
+
+    let scope_after_feat = read_scope();
+    assert_eq!(
+        scope_after_feat["trees"][&feat_starting_tree]["outcome"].as_str(),
+        Some("passed")
+    );
+    assert!(
+        scope_after_feat["trees"].get(&feat_after_tree).is_none(),
+        "feature branch edited tree must not be recorded as passed"
+    );
+
+    let feat_rerun_out = bivvy_cmd(&wt_feat, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(feat_rerun_out.status.code(), Some(0));
+    assert_eq!(
+        find_step(&parse_json_stdout(&feat_rerun_out), "verify")["ran"],
+        true,
+        "edited feature tree must re-run because only the starting tree was recorded"
+    );
+
+    fs::write(wt_feat.join("docs/guide.md"), "# Guide v1\n").unwrap();
+    assert_eq!(
+        bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap(),
+        feat_starting_tree
+    );
+    let feat_reverted_out = bivvy_cmd(&wt_feat, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(feat_reverted_out.status.code(), Some(0));
+    assert_eq!(
+        find_step(&parse_json_stdout(&feat_reverted_out), "verify")["ran"],
+        false,
+        "reverting to starting feature tree must reuse the recorded starting-tree pass"
     );
 }

@@ -160,11 +160,13 @@ The first time a step with a change check runs, there is no baseline yet, so
 the check reports no verdict and the run establishes the baseline. From the
 second run onward the comparison is meaningful.
 
-By default the baseline is re-recorded after each successful run (`each_run`),
+By default the baseline is recorded after each successful run (`each_run`),
 so the check answers "has this changed since the last time this step
-succeeded?". Use `first_run` to freeze the baseline at the value captured the
-first time, so the check answers "has this changed since we started watching
-it?":
+succeeded?". Bivvy captures the target hash before the step command starts
+and stores that starting hash once the step succeeds, so files edited while
+the step is running do not count as tested. Use `first_run` to freeze the
+baseline at the value captured before the first run, so the check answers
+"has this changed since we started watching it?":
 
 ```yaml
 steps:

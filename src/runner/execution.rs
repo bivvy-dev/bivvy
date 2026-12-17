@@ -140,6 +140,7 @@ pub(super) struct StepRunFlags {
     pub secret_patterns: Vec<String>,
     pub run_slots: Option<RunSlotsPolicy>,
     pub slot_weight_override: Option<SlotWeight>,
+    pub capture_tree_baseline_branch: Option<String>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -242,6 +243,7 @@ pub(super) fn execute_step_with_recovery(
                 run_slots: flags.run_slots.clone(),
                 slot_weight_override: flags.slot_weight_override,
                 wait_callback: Some(wait_callback),
+                capture_tree_baseline_branch: flags.capture_tree_baseline_branch.clone(),
             };
             let mut outcome: Option<Result<StepResult>> = None;
             std::thread::scope(|scope| {
@@ -294,6 +296,7 @@ pub(super) fn execute_step_with_recovery(
                 run_slots: None,
                 slot_weight_override: flags.slot_weight_override,
                 wait_callback: None,
+                capture_tree_baseline_branch: flags.capture_tree_baseline_branch.clone(),
             };
             execute_step(
                 step,

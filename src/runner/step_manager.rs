@@ -56,6 +56,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub secret_patterns: &'a [String],
     pub run_slots: Option<&'a RunSlotsPolicy>,
     pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
+    pub capture_tree_baseline_branch: Option<&'a str>,
 }
 
 impl StepExecutionOptions<'_> {
@@ -818,6 +819,7 @@ impl<'a> StepManager<'a> {
             secret_patterns: opts.secret_patterns.to_vec(),
             run_slots: opts.run_slots.cloned(),
             slot_weight_override: exec_overrides.slot_weight,
+            capture_tree_baseline_branch: opts.capture_tree_baseline_branch.map(str::to_string),
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,

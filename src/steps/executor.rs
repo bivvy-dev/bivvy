@@ -3,6 +3,7 @@
 //! Executes resolved steps with proper environment handling,
 //! interpolation, and hook execution.
 
+use crate::checks::evaluator::{capture_run_baselines, CapturedBaselines};
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::config::SlotWeight;
@@ -19,6 +20,7 @@ use crate::secrets::{OutputMasker, SecretMatcher};
 use crate::shell::{
     execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
 };
+use crate::state::git_tree::{capture_worktree_tree, is_clean_on_baseline_branch};
 use crate::steps::resolved::ResolvedStep;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -136,6 +138,15 @@ impl std::fmt::Display for StepStatus {
     }
 }
 
+/// Git worktree snapshot captured right before a step command starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedStartingTree {
+    /// Worktree git tree OID captured before execution.
+    pub tree: String,
+    /// Whether the worktree was cleanly checked out on the configured baseline branch before execution.
+    pub clean_on_baseline_branch: bool,
+}
+
 /// Result of executing a step.
 #[derive(Debug)]
 pub struct StepResult {
@@ -197,6 +208,13 @@ pub struct StepResult {
     ///
     /// Recorded without changing the step's own outcome or hiding its error.
     pub after_hook_errors: Vec<String>,
+
+    /// Automatic change-check baselines captured before the step command started.
+    pub captured_baselines: Option<CapturedBaselines>,
+
+    /// Git worktree snapshot captured right before the step command started,
+    /// when tree-keyed state capture is enabled.
+    pub starting_tree: Option<CapturedStartingTree>,
 }
 
 impl StepResult {
@@ -222,6 +240,8 @@ impl StepResult {
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
+            captured_baselines: None,
+            starting_tree: None,
         }
     }
 
@@ -250,6 +270,8 @@ impl StepResult {
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
+            captured_baselines: None,
+            starting_tree: None,
         }
     }
 
@@ -280,6 +302,8 @@ impl StepResult {
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
+            captured_baselines: None,
+            starting_tree: None,
         }
     }
 
@@ -305,6 +329,8 @@ impl StepResult {
             recovery_detail: None,
             termination_reason: None,
             after_hook_errors: Vec::new(),
+            captured_baselines: None,
+            starting_tree: None,
         }
     }
 
@@ -335,6 +361,8 @@ impl StepResult {
             recovery_detail: detail,
             termination_reason: None,
             after_hook_errors: Vec::new(),
+            captured_baselines: None,
+            starting_tree: None,
         }
     }
 
@@ -383,6 +411,18 @@ impl StepResult {
     /// Attach `after` hook failures without altering the step's own result or error.
     pub fn with_after_hook_errors(mut self, errors: Vec<String>) -> Self {
         self.after_hook_errors = errors;
+        self
+    }
+
+    /// Attach pre-run change-check baselines captured before the step command started.
+    pub fn with_captured_baselines(mut self, captured: Option<CapturedBaselines>) -> Self {
+        self.captured_baselines = captured;
+        self
+    }
+
+    /// Attach the git worktree snapshot captured right before the step command started.
+    pub fn with_starting_tree(mut self, starting_tree: Option<CapturedStartingTree>) -> Self {
+        self.starting_tree = starting_tree;
         self
     }
 
@@ -500,6 +540,10 @@ pub struct ExecutionOptions {
 
     /// Optional callback notified while waiting for run slots or delayed checks.
     pub wait_callback: Option<WaitStatusCallback>,
+
+    /// Baseline branch name used to capture the starting git worktree tree right
+    /// before execution when tree-keyed state mode is active.
+    pub capture_tree_baseline_branch: Option<String>,
 }
 
 impl std::fmt::Debug for ExecutionOptions {
@@ -521,6 +565,10 @@ impl std::fmt::Debug for ExecutionOptions {
             .field("run_slots", &self.run_slots)
             .field("slot_weight_override", &self.slot_weight_override)
             .field("wait_callback", &self.wait_callback.is_some())
+            .field(
+                "capture_tree_baseline_branch",
+                &self.capture_tree_baseline_branch,
+            )
             .finish()
     }
 }
@@ -603,6 +651,7 @@ pub fn execute_step(
     options: &ExecutionOptions,
     output_callback: Option<OutputCallback>,
 ) -> Result<StepResult> {
+    let check_context = context;
     let context = &context.with_step_inputs(&step.inputs);
 
     let env = build_step_env(step, project_root, base_env, process_env)?;
@@ -697,6 +746,30 @@ pub fn execute_step(
         None
     };
 
+    let captured_baselines = step.execution.effective_check().map(|check| {
+        capture_run_baselines(
+            &check,
+            project_root,
+            check_context,
+            &step.name,
+            options.run_lock_workflow.as_deref(),
+        )
+    });
+    let starting_tree =
+        options
+            .capture_tree_baseline_branch
+            .as_deref()
+            .and_then(|baseline_branch| {
+                capture_worktree_tree(project_root).map(|tree| {
+                    let clean_on_baseline_branch =
+                        is_clean_on_baseline_branch(project_root, baseline_branch, &tree);
+                    CapturedStartingTree {
+                        tree,
+                        clean_on_baseline_branch,
+                    }
+                })
+            });
+
     let started_at = Utc::now();
     let step_start = Instant::now();
     let hook_ctx = HookExecutionContext {
@@ -709,7 +782,7 @@ pub fn execute_step(
         effective_no_output_timeout,
     };
 
-    execute_step_body(
+    let result = execute_step_body(
         step,
         project_root,
         &env,
@@ -725,7 +798,11 @@ pub fn execute_step(
         step_start,
         effective_timeout,
         effective_no_output_timeout,
-    )
+    )?;
+
+    Ok(result
+        .with_captured_baselines(captured_baselines)
+        .with_starting_tree(starting_tree))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3446,5 +3523,87 @@ mod tests {
             Some("from_file")
         );
         assert_eq!(merged.get("SHARED").map(String::as_str), Some("from_proc"));
+    }
+
+    #[test]
+    fn execute_step_captures_starting_tree_and_clean_flag_before_command_runs() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::state::git_tree::test_support::init_sample_repo(&repo);
+
+        let clean_tree = capture_worktree_tree(&repo).expect("clean worktree tree");
+        let ctx = InterpolationContext::new();
+        let env = HashMap::new();
+
+        let edit_src_step = make_step("echo edited-mid-run > src/lib.rs");
+        let capture_opts = ExecutionOptions {
+            capture_output: true,
+            capture_tree_baseline_branch: Some("main".to_string()),
+            ..Default::default()
+        };
+        let clean_res =
+            execute_step(&edit_src_step, &repo, &ctx, &env, &env, &capture_opts, None).unwrap();
+        assert!(clean_res.success);
+        let after_first = capture_worktree_tree(&repo).expect("post-edit tree");
+        assert_ne!(after_first, clean_tree);
+        assert_eq!(
+            clean_res.starting_tree,
+            Some(CapturedStartingTree {
+                tree: clean_tree,
+                clean_on_baseline_branch: true,
+            })
+        );
+
+        let edit_docs_step = make_step("echo docs-mid-run > docs/readme.md");
+        let dirty_res = execute_step(
+            &edit_docs_step,
+            &repo,
+            &ctx,
+            &env,
+            &env,
+            &capture_opts,
+            None,
+        )
+        .unwrap();
+        assert!(dirty_res.success);
+        let after_second = capture_worktree_tree(&repo).expect("post-docs-edit tree");
+        assert_ne!(after_second, after_first);
+        assert_eq!(
+            dirty_res.starting_tree,
+            Some(CapturedStartingTree {
+                tree: after_first,
+                clean_on_baseline_branch: false,
+            })
+        );
+
+        let unset_opts = ExecutionOptions {
+            capture_output: true,
+            ..Default::default()
+        };
+        let unset_res = execute_step(
+            &make_step("echo ok"),
+            &repo,
+            &ctx,
+            &env,
+            &env,
+            &unset_opts,
+            None,
+        )
+        .unwrap();
+        assert!(unset_res.success);
+        assert!(unset_res.starting_tree.is_none());
+
+        let dry_run_opts = ExecutionOptions {
+            dry_run: true,
+            capture_output: true,
+            capture_tree_baseline_branch: Some("main".to_string()),
+            ..Default::default()
+        };
+        let dry_res =
+            execute_step(&edit_src_step, &repo, &ctx, &env, &env, &dry_run_opts, None).unwrap();
+        assert!(dry_res.success);
+        assert!(dry_res.starting_tree.is_none());
+        assert!(dry_res.captured_baselines.is_none());
     }
 }

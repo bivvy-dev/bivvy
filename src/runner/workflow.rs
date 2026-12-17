@@ -441,6 +441,9 @@ impl<'a> WorkflowRunner<'a> {
                 run_slots: run_slots_policy.clone(),
                 slot_weight_override: exec_overrides.slot_weight,
                 wait_callback: None,
+                capture_tree_baseline_branch: tree_session
+                    .as_ref()
+                    .map(|session| session.baseline_branch().to_string()),
             };
 
             let step_start = Instant::now();
@@ -486,12 +489,8 @@ impl<'a> WorkflowRunner<'a> {
             let status = result.status();
 
             if status == StepStatus::Completed && !options.dry_run {
-                if let Some(check) = step.execution.effective_check() {
-                    let mut evaluator =
-                        CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
-                            .with_step(step_name)
-                            .with_workflow(workflow_name);
-                    evaluator.record_run_baselines(&check);
+                if let Some(ref captured) = result.captured_baselines {
+                    captured.record_into(&mut self.snapshot_store);
                 }
             }
 
