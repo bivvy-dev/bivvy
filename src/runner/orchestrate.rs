@@ -33,6 +33,7 @@ use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
     WorkflowSnapshot,
 };
+use super::tree_cache::{evaluate_step_tree_outcome, record_step_tree_outcome, TreeRunSession};
 use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
 
 impl<'a> WorkflowRunner<'a> {
@@ -191,6 +192,8 @@ impl<'a> WorkflowRunner<'a> {
             }
         }
 
+        self.ensure_tree_result_store(project_root);
+
         if self.config.settings.execution.parallel {
             return self.run_with_ui_parallel(
                 super::parallel_ui::ParallelUiRun {
@@ -220,6 +223,13 @@ impl<'a> WorkflowRunner<'a> {
                 },
             );
         }
+
+        let tree_session = TreeRunSession::try_new(
+            &self.config.settings.state,
+            project_root,
+            workflow_name,
+            options.active_environment.as_deref(),
+        );
 
         let mut results = Vec::new();
         let mut all_success = true;
@@ -262,6 +272,22 @@ impl<'a> WorkflowRunner<'a> {
                 self.config.settings.defaults.after_always,
             );
 
+            let prepared_tree = tree_session.as_ref().and_then(|session| {
+                session.prepare_step(
+                    step,
+                    &effective_overrides,
+                    &context,
+                    step_base_env,
+                    process_env,
+                )
+            });
+            let tree_outcome = evaluate_step_tree_outcome(
+                tree_session.as_ref(),
+                &mut self.tree_result_store,
+                prepared_tree.as_ref(),
+                options.dry_run,
+            );
+
             let exec_opts = StepExecutionOptions {
                 dry_run: options.dry_run,
                 interactive: step_interactive,
@@ -277,6 +303,7 @@ impl<'a> WorkflowRunner<'a> {
                 after_always: step_after_always,
                 secret_patterns,
                 run_slots: run_slots_policy.as_ref(),
+                tree_outcome: tree_outcome.as_ref(),
             };
 
             let exec_state = StepExecState {
@@ -332,6 +359,14 @@ impl<'a> WorkflowRunner<'a> {
                             evaluator.record_run_baselines(&check);
                         }
                     }
+
+                    record_step_tree_outcome(
+                        tree_session.as_ref(),
+                        &mut self.tree_result_store,
+                        prepared_tree.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
 
                     reports_by_name.insert(
                         step_name.clone(),
@@ -431,6 +466,13 @@ impl<'a> WorkflowRunner<'a> {
                 }
 
                 StepAction::Failed(result) => {
+                    record_step_tree_outcome(
+                        tree_session.as_ref(),
+                        &mut self.tree_result_store,
+                        prepared_tree.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
                     all_success = false;
                     if !step.behavior.allow_failure {
                         failed_steps.insert(step_name.clone());
@@ -508,6 +550,13 @@ impl<'a> WorkflowRunner<'a> {
                 }
 
                 StepAction::Aborted(result) => {
+                    record_step_tree_outcome(
+                        tree_session.as_ref(),
+                        &mut self.tree_result_store,
+                        prepared_tree.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
                     reports_by_name.insert(
                         step_name.clone(),
                         build_failed_report(

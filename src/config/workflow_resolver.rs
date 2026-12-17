@@ -307,6 +307,7 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         no_output_timeout: overlay.no_output_timeout.or(base.no_output_timeout),
         after_always: overlay.after_always.or(base.after_always),
         slot_weight: overlay.slot_weight.or(base.slot_weight),
+        input_files: overlay.input_files.or(base.input_files),
     }
 }
 
@@ -321,6 +322,7 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.no_output_timeout.is_none()
         && ov.after_always.is_none()
         && ov.slot_weight.is_none()
+        && ov.input_files.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.

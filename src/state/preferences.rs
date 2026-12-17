@@ -50,13 +50,39 @@ impl Preferences {
         let path = Self::file_path(project_id);
 
         if !path.exists() {
+            if let Some(legacy_id) = project_id.legacy_folder_id() {
+                let legacy_path = Self::file_path(&legacy_id);
+                if legacy_path.exists() {
+                    let mut migrated = Self::load_from_path(&legacy_path)?;
+                    migrated
+                        .dirty_prompts
+                        .extend(migrated.prompts.keys().cloned());
+                    migrated
+                        .dirty_skip_behavior
+                        .extend(migrated.skip_behavior.keys().cloned());
+                    migrated
+                        .dirty_template_sources
+                        .extend(migrated.template_sources.keys().cloned());
+                    if let Err(err) = migrated.save(project_id) {
+                        tracing::debug!(
+                            "Failed to persist migrated preferences to {}: {err}",
+                            path.display()
+                        );
+                    }
+                    return Ok(migrated);
+                }
+            }
             return Ok(Self::default());
         }
 
-        let content = fs::read_to_string(&path)?;
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(path: &std::path::Path) -> crate::error::Result<Self> {
+        let content = fs::read_to_string(path)?;
         let prefs: Self = serde_yaml::from_str(&content).map_err(|e| {
             crate::error::BivvyError::ConfigParseError {
-                path,
+                path: path.to_path_buf(),
                 message: e.to_string(),
             }
         })?;
@@ -253,5 +279,62 @@ mod tests {
         let loaded = Preferences::load(&project).unwrap();
         assert_eq!(loaded.get_prompt("mode"), Some("fast"));
         assert_eq!(loaded.get_skip_behavior("seeds"), Some("skip_only"));
+    }
+
+    #[test]
+    fn repo_scoped_preferences_migrates_legacy_file_without_loss() {
+        use crate::state::git_tree::test_support::{init_git_dir, CleanupDir};
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+
+        let legacy_id = ProjectId::from_path(temp.path()).unwrap();
+        let repo_id = ProjectId::from_repo(temp.path()).unwrap();
+        assert!(repo_id.is_repo_scoped());
+
+        let _cleanup_legacy = CleanupDir(legacy_id.state_dir());
+        let _cleanup_repo = CleanupDir(repo_id.state_dir());
+
+        let mut legacy_prefs = Preferences::default();
+        legacy_prefs.set_prompt("db_name", "app_dev");
+        legacy_prefs.set_skip_behavior("seeds", "skip_only");
+        legacy_prefs.set_template_source("rails", "builtin");
+        legacy_prefs.save(&legacy_id).unwrap();
+
+        let legacy_file = Preferences::file_path(&legacy_id);
+        let repo_file = Preferences::file_path(&repo_id);
+        assert!(legacy_file.exists());
+        assert!(!repo_file.exists());
+
+        let migrated = Preferences::load(&repo_id).unwrap();
+        assert_eq!(migrated.get_prompt("db_name"), Some("app_dev"));
+        assert_eq!(migrated.get_skip_behavior("seeds"), Some("skip_only"));
+        assert_eq!(migrated.get_template_source("rails"), Some("builtin"));
+
+        assert!(repo_file.exists());
+        assert!(legacy_file.exists());
+
+        let reloaded = Preferences::load(&repo_id).unwrap();
+        assert_eq!(reloaded.get_prompt("db_name"), Some("app_dev"));
+        assert_eq!(reloaded.get_skip_behavior("seeds"), Some("skip_only"));
+        assert_eq!(reloaded.get_template_source("rails"), Some("builtin"));
+    }
+
+    #[test]
+    fn repo_scoped_preferences_returns_default_when_no_legacy_file_exists() {
+        use crate::state::git_tree::test_support::{init_git_dir, CleanupDir};
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+
+        let repo_id = ProjectId::from_repo(temp.path()).unwrap();
+        assert!(repo_id.is_repo_scoped());
+        let _cleanup_repo = CleanupDir(repo_id.state_dir());
+
+        let prefs = Preferences::load(&repo_id).unwrap();
+        assert!(prefs.prompts.is_empty());
+        assert!(prefs.skip_behavior.is_empty());
+        assert!(prefs.template_sources.is_empty());
+        assert!(!Preferences::file_path(&repo_id).exists());
     }
 }

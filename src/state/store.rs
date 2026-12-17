@@ -123,11 +123,7 @@ impl StateStore {
 
     /// Get the state directory for a project.
     pub fn state_dir(project_id: &ProjectId) -> PathBuf {
-        crate::sys::home_dir()
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(".bivvy")
-            .join("projects")
-            .join(project_id.hash())
+        project_id.state_dir()
     }
 
     /// Get the state file path.
@@ -143,18 +139,39 @@ impl StateStore {
         let path = Self::state_file(project_id);
 
         if !path.exists() {
+            if let Some(legacy_id) = project_id.legacy_folder_id() {
+                let legacy_path = Self::state_file(&legacy_id);
+                if legacy_path.exists() {
+                    let (mut migrated, baselines) = Self::load_from_path(&legacy_path)?;
+                    for step_name in migrated.steps.keys().cloned().collect::<Vec<_>>() {
+                        migrated.dirty_steps.insert(step_name);
+                    }
+                    if let Err(err) = migrated.save(project_id) {
+                        tracing::debug!(
+                            "Failed to persist migrated repo state to {}: {err}",
+                            path.display()
+                        );
+                    }
+                    return Ok((migrated, baselines));
+                }
+            }
             return Ok((Self::new(project_id), Vec::new()));
         }
 
-        let content = fs::read_to_string(&path)?;
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(
+        path: &std::path::Path,
+    ) -> crate::error::Result<(Self, Vec<BaselineMigration>)> {
+        let content = fs::read_to_string(path)?;
         let mut state: Self = serde_yaml::from_str(&content).map_err(|e| {
             crate::error::BivvyError::ConfigParseError {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 message: e.to_string(),
             }
         })?;
 
-        // Apply migrations
         let baselines = if state.version < Self::CURRENT_VERSION {
             state.migrate()
         } else {

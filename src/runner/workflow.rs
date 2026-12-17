@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::checks::evaluator::CheckEvaluator;
+use crate::checks::CheckResult;
 use crate::config::interpolation::InterpolationContext;
 use crate::config::{
     build_yaml_env_stack_for_chain, resolve_workflow, BivvyConfig, ResolvedWorkflow,
@@ -16,7 +17,7 @@ use crate::logging::EventBus;
 use crate::requirements::checker::GapChecker;
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::SatisfactionCache;
-use crate::state::StateStore;
+use crate::state::{ProjectId, StateStore, TreeResultStore};
 use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
 
 use super::decision;
@@ -24,6 +25,7 @@ use super::dependency::{DependencyGraph, SkipBehavior};
 use super::json_report::{StepRunDecision, StepRunReport};
 use super::plan::build_execution_plan;
 use super::run_slots::RunSlotsPolicy;
+use super::tree_cache::{evaluate_step_tree_outcome, record_step_tree_outcome, TreeRunSession};
 
 /// Progress events emitted during workflow execution.
 #[derive(Debug)]
@@ -82,6 +84,7 @@ pub struct WorkflowRunner<'a> {
     pub(super) config: &'a BivvyConfig,
     pub(super) steps: HashMap<String, ResolvedStep>,
     pub(super) snapshot_store: SnapshotStore,
+    pub(super) tree_result_store: Option<TreeResultStore>,
 }
 
 /// Result of running a workflow.
@@ -178,6 +181,7 @@ impl<'a> WorkflowRunner<'a> {
             config,
             steps,
             snapshot_store: SnapshotStore::empty(),
+            tree_result_store: None,
         }
     }
 
@@ -191,12 +195,32 @@ impl<'a> WorkflowRunner<'a> {
             config,
             steps,
             snapshot_store,
+            tree_result_store: None,
         }
+    }
+
+    /// Attach a shared repo-scoped tree result store for `settings.state.mode: tree`.
+    pub fn with_tree_result_store(mut self, store: TreeResultStore) -> Self {
+        self.tree_result_store = Some(store);
+        self
     }
 
     /// Get a mutable reference to the snapshot store (for saving after run).
     pub fn snapshot_store_mut(&mut self) -> &mut SnapshotStore {
         &mut self.snapshot_store
+    }
+
+    /// Get a mutable reference to the tree result store, if loaded.
+    pub fn tree_result_store_mut(&mut self) -> Option<&mut TreeResultStore> {
+        self.tree_result_store.as_mut()
+    }
+
+    pub(super) fn ensure_tree_result_store(&mut self, project_root: &Path) {
+        if self.tree_result_store.is_none() && self.config.settings.state.is_tree_mode() {
+            if let Ok(project_id) = ProjectId::from_repo(project_root) {
+                self.tree_result_store = Some(TreeResultStore::load(project_id.results_path()));
+            }
+        }
     }
 
     /// Run the specified workflow.
@@ -243,6 +267,8 @@ impl<'a> WorkflowRunner<'a> {
             on_progress(RunProgress::StepSkipped { name: skip_name });
         }
 
+        self.ensure_tree_result_store(project_root);
+
         if self.config.settings.execution.parallel {
             return self.run_with_progress_parallel(
                 super::parallel::ParallelProgressRun {
@@ -259,6 +285,13 @@ impl<'a> WorkflowRunner<'a> {
                 on_progress,
             );
         }
+
+        let tree_session = TreeRunSession::try_new(
+            &self.config.settings.state,
+            project_root,
+            workflow_name,
+            options.active_environment.as_deref(),
+        );
 
         let mut results = Vec::new();
         let mut all_success = true;
@@ -336,6 +369,11 @@ impl<'a> WorkflowRunner<'a> {
             let step_forced = options.should_force(step_name)
                 || workflow_forced.contains(step_name)
                 || step.behavior.force;
+            let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
+
+            let prepared_tree = tree_session.as_ref().and_then(|session| {
+                session.prepare_step(step, &step_overrides, context, step_base_env, process_env)
+            });
 
             if !step_forced {
                 if let Some(check) = step.execution.effective_check() {
@@ -346,6 +384,24 @@ impl<'a> WorkflowRunner<'a> {
                     let check_result = evaluator.evaluate(&check);
                     if check_result.passed_check() {
                         let skip_result = StepResult::skipped(step_name, check_result);
+                        on_progress(RunProgress::StepFinished {
+                            name: step_name,
+                            result: &skip_result,
+                        });
+                        results.push(skip_result);
+                        continue;
+                    }
+                } else if let Some(outcome) = evaluate_step_tree_outcome(
+                    tree_session.as_ref(),
+                    &mut self.tree_result_store,
+                    prepared_tree.as_ref(),
+                    options.dry_run,
+                ) {
+                    if outcome.satisfied {
+                        let skip_result = StepResult::skipped(
+                            step_name,
+                            CheckResult::passed(outcome.description),
+                        );
                         on_progress(RunProgress::StepFinished {
                             name: step_name,
                             result: &skip_result,
@@ -387,8 +443,6 @@ impl<'a> WorkflowRunner<'a> {
                 wait_callback: None,
             };
 
-            let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
-
             let step_start = Instant::now();
             let result = match execute_step(
                 step,
@@ -420,6 +474,14 @@ impl<'a> WorkflowRunner<'a> {
             if let Some(ref mut state_store) = state {
                 record_step_state(step, step_name, &result, state_store, project_root);
             }
+
+            record_step_tree_outcome(
+                tree_session.as_ref(),
+                &mut self.tree_result_store,
+                prepared_tree.as_ref(),
+                &result,
+                options.dry_run,
+            );
 
             let status = result.status();
 

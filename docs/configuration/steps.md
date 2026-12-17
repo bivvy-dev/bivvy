@@ -158,6 +158,27 @@ steps:
 
 See [Machine-Wide Run Slots and Resource Checks](settings.md#machine-wide-run-slots-and-resource-checks) for configuring the budget, wait limit, disk floor, and load limit.
 
+## Input Files (`input_files`)
+
+When `settings.state.mode` is `tree`, set `input_files` (alias `input_globs`) to declare which files affect a step's result.
+
+```yaml
+steps:
+  rust-tests:
+    command: "cargo test"
+    input_files:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "!src/generated/**"
+```
+
+- If a worktree's diff against the step's shared baseline leaves all matching `input_files` unchanged, Bivvy counts the step as passed without running it.
+- Prefix a pattern with `!` to exclude matching paths.
+- Omit `input_files` to treat any changed file relative to the baseline as requiring a run.
+- You can also override `input_files` per environment or in workflow `overrides`.
+
 ## Timeouts and No-Output Watchdog
 
 Set `timeout` to stop a step if it runs longer than a fixed wall-clock limit, and set `no_output_timeout` to stop a step if it produces no stdout or stderr output for a set duration.

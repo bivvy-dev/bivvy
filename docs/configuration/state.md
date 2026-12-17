@@ -21,6 +21,43 @@ Projects are uniquely identified by combining:
 
 This produces a stable hash used as the state directory name, ensuring state persists even if you rename the project folder (as long as the git remote stays the same).
 
+## Shared Baselines and Worktree Diffs (`mode: tree`)
+
+If you work across many git worktrees of the same repository, per-folder state treats every worktree as a brand new project. Enable tree-keyed state to share step baselines and passing results across all worktrees of a repository:
+
+```yaml
+settings:
+  state:
+    mode: tree
+    baseline_branch: main
+    key:
+      platform: true
+      settings: true
+      environment: false
+      workflow: false
+      env: []
+      commands: []
+
+steps:
+  rust-tests:
+    command: "cargo test"
+    input_files:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+```
+
+When `settings.state.mode` is `tree`:
+
+1. **Shared baseline:** Each clean passing run on `baseline_branch` (default `main`) records that tree as the shared baseline for the repository, step, platform, and settings hash.
+2. **Per-worktree diff:** In any worktree of the repository, Bivvy compares the current tree against the shared baseline. If no changed file matches the step's `input_files` globs, the step counts as passed without running.
+3. **Changed inputs:** If the diff touches any configured `input_files` glob (or if no `input_files` are configured and any file differs), the step runs and records its outcome for that exact tree.
+4. **Exact-tree reuse:** If a worktree matches an exact tree that already passed (for example after rebasing a branch for a merge), Bivvy reuses the pass without re-running.
+5. **Failures never pass:** Failed runs are recorded as failures, never treated as passes, and never update the shared baseline.
+
+State for tree-mode repositories is stored once per repository under `~/.bivvy/repos/{repo_hash}/` instead of creating a separate folder under `~/.bivvy/projects/` for each worktree. Repositories that do not opt in keep using per-folder state under `~/.bivvy/projects/`. When an existing repository opts in, Bivvy migrates its prior `state.yml` and `preferences.yml` into `~/.bivvy/repos/{repo_hash}/` without deleting the original files.
+
 ## Step State
 
 Bivvy tracks the following for each step:

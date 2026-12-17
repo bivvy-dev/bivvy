@@ -906,6 +906,50 @@ settings:
 
 ---
 
+### state-settings
+
+**Severity:** Error (Warning when tree options are set under `mode: folder`)
+**Auto-fix:** No
+
+Validates `settings.state` and step `input_files` glob patterns.
+
+**Checks:**
+- `settings.state.baseline_branch` is not empty (Error)
+- `settings.state.max_entries` is at least `1` when set (Error)
+- Entries in `settings.state.key.env` and `settings.state.key.commands` are not empty (Error)
+- Patterns in `input_files` (on steps, environment overrides, and workflow overrides) are not empty and not a bare `!` (Error)
+- Warns if `input_files` or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
+
+**Example - Invalid:**
+```yaml
+settings:
+  state:
+    mode: tree
+    baseline_branch: ""
+    max_entries: 0
+steps:
+  test:
+    command: "cargo test"
+    input_files:
+      - "!"
+```
+
+**Example - Valid:**
+```yaml
+settings:
+  state:
+    mode: tree
+    baseline_branch: main
+steps:
+  test:
+    command: "cargo test"
+    input_files:
+      - "src/**"
+      - "!src/generated/**"
+```
+
+---
+
 ## IDE Integration
 
 ### VS Code

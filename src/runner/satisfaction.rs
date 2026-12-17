@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::{Check, CheckOutcome, CheckResult, SatisfactionCondition};
+use crate::runner::tree_cache::TreeSatisfactionOutcome;
 use crate::runner::RerunWindow;
 use crate::state::satisfaction::{
     PresenceKind as EvidencePresenceKind, SatisfactionEvidence, SatisfactionSource,
@@ -180,7 +181,28 @@ pub fn compute_satisfaction(
     rerun_window: &RerunWindow,
     last_success: Option<chrono::DateTime<chrono::Utc>>,
 ) -> ComputedSatisfaction {
-    // 1. Explicit satisfied_when (highest priority)
+    compute_satisfaction_with_tree(
+        step,
+        evaluator,
+        named_check_results,
+        step_name,
+        rerun_window,
+        last_success,
+        None,
+    )
+}
+
+/// Compute a step's satisfaction through the full hierarchy, optionally using
+/// a tree-keyed evaluation outcome instead of the time-based rerun window.
+pub fn compute_satisfaction_with_tree(
+    step: &ResolvedStep,
+    evaluator: &mut CheckEvaluator<'_>,
+    named_check_results: &HashMap<String, CheckResult>,
+    step_name: &str,
+    rerun_window: &RerunWindow,
+    last_success: Option<chrono::DateTime<chrono::Utc>>,
+    tree_outcome: Option<&TreeSatisfactionOutcome>,
+) -> ComputedSatisfaction {
     if !step.satisfied_when.is_empty() {
         if let Some(result) = evaluate_satisfaction(step, evaluator, named_check_results, step_name)
         {
@@ -191,7 +213,6 @@ pub fn compute_satisfaction(
                     .map(|r| r.description.as_str())
                     .collect();
                 let desc = descriptions.join(", ");
-                // Build evidence from each condition's check type when possible
                 let evidence_items: Vec<SatisfactionEvidence> = step
                     .satisfied_when
                     .iter()
@@ -207,8 +228,6 @@ pub fn compute_satisfaction(
                     description: desc,
                 };
             }
-            // satisfied_when exists but failed — don't fall through to checks,
-            // because the user explicitly defined what "satisfied" means
             let descriptions: Vec<&str> = result
                 .condition_results
                 .iter()
@@ -224,7 +243,6 @@ pub fn compute_satisfaction(
         }
     }
 
-    // 2. Step's check (from the check/checks field)
     if let Some(check) = step.execution.effective_check() {
         let check_result = evaluator.evaluate(&check);
         if check_result.passed_check() {
@@ -237,10 +255,6 @@ pub fn compute_satisfaction(
                 description: check_result.description.clone(),
             };
         }
-        // A definite failure is the step's own answer to "am I already done?", so it
-        // must not be overruled by execution history. An `Indeterminate` outcome is
-        // not an answer at all (a change check with no baseline, say), so that case
-        // still falls through.
         if matches!(check_result.outcome, CheckOutcome::Failed) {
             return ComputedSatisfaction {
                 satisfied: false,
@@ -249,9 +263,37 @@ pub fn compute_satisfaction(
                 description: format!("check failed: {}", check_result.description),
             };
         }
+        if tree_outcome.is_some() {
+            return ComputedSatisfaction {
+                satisfied: false,
+                source: check_to_source(&check),
+                evidence: SatisfactionEvidence::None,
+                description: format!("check indeterminate: {}", check_result.description),
+            };
+        }
     }
 
-    // 3. Within rerun window + last run succeeded
+    if let Some(outcome) = tree_outcome {
+        if outcome.satisfied {
+            return ComputedSatisfaction {
+                satisfied: true,
+                source: SatisfactionSource::TreeResult,
+                evidence: SatisfactionEvidence::TreeResult {
+                    tree: outcome.tree.clone(),
+                    baseline_tree: outcome.baseline_tree.clone(),
+                    reused_via_diff: outcome.reused_via_diff,
+                },
+                description: outcome.description.clone(),
+            };
+        }
+        return ComputedSatisfaction {
+            satisfied: false,
+            source: SatisfactionSource::TreeResult,
+            evidence: SatisfactionEvidence::None,
+            description: outcome.description.clone(),
+        };
+    }
+
     if let Some(last_run) = last_success {
         if rerun_window.is_within_window(last_run) {
             let time_since = format_time_since_brief(last_run);
@@ -267,7 +309,6 @@ pub fn compute_satisfaction(
         }
     }
 
-    // Nothing satisfied — the step needs to run
     ComputedSatisfaction {
         satisfied: false,
         source: SatisfactionSource::NeverEvaluated,

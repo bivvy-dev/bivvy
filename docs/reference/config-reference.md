@@ -47,6 +47,23 @@ Complete reference for every configurable field in Bivvy. See the annotated YAML
 | `environments` | map of [EnvironmentConfig](#environment-config) | `{}` | Custom environment definitions |
 | `defaults` | [Defaults](#defaults) | `{}` | Default values for step behavior flags |
 | `run_slots` | [RunSlots](#run-slots) | `{}` | Machine-wide run-slot budget and pre-run disk/load checks |
+| `state` | [State](#state) | `{}` | State storage mode (`folder` or `tree`) and result key configuration |
+
+### State
+
+Controls how step state is stored and what goes into tree-keyed step result keys.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `mode` | `folder` \| `tree` | `folder` | `folder` uses per-directory state; `tree` (alias `shared`) uses repo-shared baselines and worktree diffs |
+| `baseline_branch` | string | `"main"` | Branch whose clean passing runs update each step's shared baseline |
+| `max_entries` | int | `500` | Maximum exact-tree results kept per step key scope (`>= 1`) |
+| `key.platform` | bool | `true` | Include `{os}-{arch}` in the result key |
+| `key.settings` | bool | `true` | Include a hash of step command, hooks, YAML env, and `input_files` in the result key |
+| `key.environment` | bool | `false` | Include the active Bivvy environment name in the result key |
+| `key.workflow` | bool | `false` | Include the workflow name in the result key |
+| `key.env` | list | `[]` | Extra environment variable names whose values are hashed into the key |
+| `key.commands` | list | `[]` | Commands whose stdout is hashed into the key |
 
 ### Run Slots
 
@@ -112,6 +129,7 @@ At minimum, a step needs either `command` or `template`.
 | `slot_weight` | int \| `"all"` | `1` | Machine-wide run-slot weight consumed while the step runs (`0` skips slot acquisition; alias `weight`) |
 | `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
 | `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"0"`/`"none"`) |
+| `input_files` | list | `[]` | File globs (with optional `!` exclusions) judged against the shared baseline when `settings.state.mode` is `tree` (alias `input_globs`) |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |

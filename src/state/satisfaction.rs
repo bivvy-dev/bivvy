@@ -63,6 +63,8 @@ pub enum SatisfactionSource {
     ExplicitCondition,
     /// Step ran successfully within the rerun window.
     ExecutionHistory,
+    /// Shared git tree baseline diff or exact tree result matched a prior pass.
+    TreeResult,
     /// No data yet — step has never been evaluated.
     NeverEvaluated,
 }
@@ -95,6 +97,13 @@ pub enum SatisfactionEvidence {
 
     /// Multiple pieces of evidence (for `satisfied_when` with multiple conditions).
     Composite(Vec<SatisfactionEvidence>),
+
+    /// Reused a passing result from the repo-shared tree result store.
+    TreeResult {
+        tree: String,
+        baseline_tree: Option<String>,
+        reused_via_diff: bool,
+    },
 
     /// No evidence to record. Either the step has never been evaluated, or the
     /// verdict came from something that carries no evidence of its own, such as
@@ -160,6 +169,7 @@ impl SatisfactionEvidence {
             SatisfactionEvidence::Composite(evidence_list) => {
                 evidence_list.iter().all(|e| e.validate(project_root))
             }
+            SatisfactionEvidence::TreeResult { .. } => false,
             SatisfactionEvidence::None => false,
         }
     }

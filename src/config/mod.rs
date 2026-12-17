@@ -46,6 +46,7 @@ pub mod merger;
 pub mod remote;
 pub mod run_slots;
 pub mod schema;
+pub mod state;
 pub mod trust;
 pub mod validator;
 pub mod vars;
@@ -63,6 +64,10 @@ pub use schema::{
     StepConfig, StepEnvironmentOverride, StepOutputConfig, StepOutputSettings, StepOverride,
     TemplateSource, TimeoutValue, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude,
     WorkflowSettings, WorkflowStepEntry,
+};
+pub use state::{
+    collect_state_validation_errors, has_configured_input_files, validate_input_pattern,
+    ResultKeyConfig, StateMode, StateSettings, StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
 };
 
 // Workflow resolution re-exports

@@ -34,6 +34,7 @@ use super::json_report::BlockReasonKind;
 use super::patterns::StepContext;
 use super::run_slots::RunSlotsPolicy;
 use super::satisfaction;
+use super::tree_cache::TreeSatisfactionOutcome;
 
 /// Options passed from the workflow layer to control step execution.
 pub(super) struct StepExecutionOptions<'a> {
@@ -54,6 +55,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub after_always: bool,
     pub secret_patterns: &'a [String],
     pub run_slots: Option<&'a RunSlotsPolicy>,
+    pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
 }
 
 impl StepExecutionOptions<'_> {
@@ -314,6 +316,7 @@ impl<'a> StepManager<'a> {
                     satisfied_steps,
                     workflow_name: Some(opts.workflow_name),
                     unresolved_gaps: &empty_gaps,
+                    tree_outcome: opts.tree_outcome,
                 };
                 engine::evaluate_step(self.step_name, &mut engine_ctx)
             };
@@ -419,6 +422,7 @@ impl<'a> StepManager<'a> {
                 satisfied_steps,
                 workflow_name: Some(opts.workflow_name),
                 unresolved_gaps: &unresolved_gaps,
+                tree_outcome: opts.tree_outcome,
             };
             engine::evaluate_step(self.step_name, &mut engine_ctx)
         };

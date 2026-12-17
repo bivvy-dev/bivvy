@@ -131,6 +131,41 @@ Each step uses `1` slot by default when `budget` is set. Set `slot_weight` on in
 
 While a step waits for slots or a delayed check, Bivvy prints what it is waiting for. If a check refuses or `wait_timeout` expires, Bivvy blocks the step and exits with code `6` (and reports `block_reason: "slot_unavailable"` under `--json`).
 
+## Tree-Keyed State and Shared Baselines
+
+Opt in to share step baselines and exact-tree passing results across every git worktree of a repository.
+
+```yaml
+settings:
+  state:
+    mode: tree
+    baseline_branch: main
+    max_entries: 500
+    key:
+      platform: true
+      settings: true
+      environment: false
+      workflow: false
+      env:
+        - RUSTFLAGS
+      commands:
+        - "rustc --version"
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `mode` | `folder` \| `tree` | `folder` | `folder` stores state per directory under `~/.bivvy/projects/`; `tree` (alias `shared`) shares baselines and tree results per repository under `~/.bivvy/repos/`. |
+| `baseline_branch` | string | `"main"` | Branch whose clean passing runs set each step's shared baseline. |
+| `max_entries` | int | `500` | Maximum exact-tree entries retained per step key scope (minimum `1`). |
+| `key.platform` | bool | `true` | Include `{os}-{arch}` in the result key. |
+| `key.settings` | bool | `true` | Include a hash of the step command, hooks, YAML env vars, and `input_files` in the result key. |
+| `key.environment` | bool | `false` | Include the active Bivvy environment name in the result key. |
+| `key.workflow` | bool | `false` | Include the workflow name in the result key. |
+| `key.env` | list of strings | `[]` | Extra environment variable names whose effective values are hashed into the key. |
+| `key.commands` | list of strings | `[]` | Commands whose trimmed stdout is hashed into the key. If a command fails, cached results are not reused. |
+
+See [State Management](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines, worktree diffs, and exact-tree reuse work together.
+
 ## History Retention
 
 ```yaml

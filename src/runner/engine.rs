@@ -13,6 +13,7 @@ use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
 use crate::runner::decision::{BlockReason, SkipReason, StepDecision};
 use crate::runner::satisfaction::{self, ComputedSatisfaction};
+use crate::runner::tree_cache::TreeSatisfactionOutcome;
 use crate::runner::RerunWindow;
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
@@ -68,6 +69,8 @@ pub struct EngineContext<'a> {
     /// Steps with unresolved requirement gaps (after install attempts).
     /// The orchestrator populates this after attempting installation.
     pub unresolved_gaps: &'a HashSet<String>,
+    /// Pre-computed tree-keyed satisfaction verdict when `settings.state.mode` is `tree`.
+    pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
 }
 
 /// Evaluate a step through the full decision matrix.
@@ -217,13 +220,14 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
         evaluator = evaluator.with_workflow(workflow_name);
     }
 
-    let computed = satisfaction::compute_satisfaction(
+    let computed = satisfaction::compute_satisfaction_with_tree(
         step,
         &mut evaluator,
         ctx.named_check_results,
         step_name,
         &rerun_window,
         last_success,
+        ctx.tree_outcome,
     );
 
     if computed.satisfied {
@@ -396,6 +400,7 @@ mod tests {
             satisfied_steps,
             workflow_name: None,
             unresolved_gaps: &EMPTY_GAPS,
+            tree_outcome: None,
         }
     }
 
@@ -698,6 +703,7 @@ mod tests {
             satisfied_steps: &satisfied,
             workflow_name: None,
             unresolved_gaps: &HashSet::new(),
+            tree_outcome: None,
         };
 
         let result = evaluate_step("build", &mut ctx);

@@ -13,7 +13,7 @@ use super::rules::{
     InstallTemplateMissingRule, InterpolationSyntaxErrorRule, LocalConfigOverridesSecretRule,
     RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RequiredFieldsRule,
     RerunWindowFormatRule, RunSlotsRule, SecretWithoutHandlerRule, SelfDependencyRule,
-    ServiceRequirementWithoutHintRule, StepNameCollisionRule, TimeoutFormatRule,
+    ServiceRequirementWithoutHintRule, StateSettingsRule, StepNameCollisionRule, TimeoutFormatRule,
     UndefinedDependencyRule, UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule,
     UnknownEnvironmentInStepRule, UnknownIncludedWorkflowRule, UnknownRequirementRule,
     UnreachableEnvironmentOverrideRule, UnusedStepRule, UnusedTemplateSourceRule,
@@ -75,6 +75,7 @@ impl RuleRegistry {
         registry.register(Box::new(LocalConfigOverridesSecretRule));
         registry.register(Box::new(RerunWindowFormatRule));
         registry.register(Box::new(RunSlotsRule));
+        registry.register(Box::new(StateSettingsRule));
         registry.register(Box::new(TimeoutFormatRule));
 
         // Requirement rules (registered with default RequirementRegistry;

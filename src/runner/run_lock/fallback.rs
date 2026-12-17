@@ -23,8 +23,14 @@ pub(super) fn record_cancelled_fallback(project_root: &Path, info: &RunLockInfo)
         .max(0) as u64;
     let duration = Duration::from_millis(elapsed_ms);
 
-    let project_id =
-        ProjectId::from_path(&info.worktree).or_else(|_| ProjectId::from_path(project_root))?;
+    let resolve_for_dir = |dir: &Path| {
+        if let Ok(cfg) = crate::config::load_project_config(dir) {
+            ProjectId::for_config(dir, &cfg)
+        } else {
+            ProjectId::from_path(dir)
+        }
+    };
+    let project_id = resolve_for_dir(&info.worktree).or_else(|_| resolve_for_dir(project_root))?;
     let (mut state, _) = StateStore::load(&project_id)?;
     state.record_step_result(&info.step, PersistedStepStatus::Cancelled, duration);
     state.save(&project_id)?;
@@ -235,5 +241,68 @@ mod tests {
 
         append_events_to_log(&log_path, &info, &events).unwrap();
         assert_eq!(fs::read_to_string(&log_path).unwrap(), first_pass);
+    }
+
+    #[test]
+    fn record_cancelled_fallback_writes_to_repo_state_in_tree_mode() {
+        use crate::state::git_tree::test_support::{init_git_dir, CleanupDir};
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+        fs::create_dir_all(temp.path().join(".bivvy")).unwrap();
+        fs::write(
+            temp.path().join(".bivvy/config.yml"),
+            "app_name: demo\nsettings:\n  state:\n    mode: tree\nsteps:\n  test-suite:\n    command: \"true\"\n",
+        )
+        .unwrap();
+
+        let repo_id = ProjectId::from_repo(temp.path()).unwrap();
+        let folder_id = ProjectId::from_path(temp.path()).unwrap();
+        assert!(repo_id.is_repo_scoped());
+        let _cleanup_repo = CleanupDir(repo_id.state_dir());
+        let _cleanup_folder = CleanupDir(folder_id.state_dir());
+
+        let info = sample_lock_info(temp.path());
+        record_cancelled_fallback(temp.path(), &info).unwrap();
+
+        let repo_state_file = StateStore::state_file(&repo_id);
+        let folder_state_file = StateStore::state_file(&folder_id);
+        assert!(repo_state_file.exists());
+        assert!(!folder_state_file.exists());
+
+        let (loaded, _) = StateStore::load(&repo_id).unwrap();
+        assert_eq!(
+            loaded.get_step("test-suite").map(|s| s.status),
+            Some(PersistedStepStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn record_cancelled_fallback_falls_back_to_folder_state_when_config_unreadable() {
+        use crate::state::git_tree::test_support::{init_git_dir, CleanupDir};
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+        fs::create_dir_all(temp.path().join(".bivvy")).unwrap();
+        fs::write(temp.path().join(".bivvy/config.yml"), "not: [valid: yaml").unwrap();
+
+        let repo_id = ProjectId::from_repo(temp.path()).unwrap();
+        let folder_id = ProjectId::from_path(temp.path()).unwrap();
+        let _cleanup_repo = CleanupDir(repo_id.state_dir());
+        let _cleanup_folder = CleanupDir(folder_id.state_dir());
+
+        let info = sample_lock_info(temp.path());
+        record_cancelled_fallback(temp.path(), &info).unwrap();
+
+        let folder_state_file = StateStore::state_file(&folder_id);
+        let repo_state_file = StateStore::state_file(&repo_id);
+        assert!(folder_state_file.exists());
+        assert!(!repo_state_file.exists());
+
+        let (loaded, _) = StateStore::load(&folder_id).unwrap();
+        assert_eq!(
+            loaded.get_step("test-suite").map(|s| s.status),
+            Some(PersistedStepStatus::Cancelled)
+        );
     }
 }

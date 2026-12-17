@@ -20,6 +20,7 @@ pub mod satisfaction;
 mod scheduler;
 mod step_manager;
 pub mod telemetry;
+pub mod tree_cache;
 pub mod workflow;
 
 pub use dependency::{DependencyGraph, DependencyGraphBuilder, SkipBehavior};

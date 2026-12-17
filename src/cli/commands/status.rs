@@ -337,7 +337,7 @@ impl Command for StatusCommand {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
-        let project_id = ProjectId::from_path(&self.project_root)?;
+        let project_id = ProjectId::for_config(&self.project_root, &config)?;
 
         let (state, _) = StateStore::load(&project_id)?;
 

@@ -8,11 +8,23 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 
-/// Unique identifier for a project.
+use super::git_tree::resolve_git_common_dir;
+
+/// Where a project's persistent state directory is stored under `~/.bivvy/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageScope {
+    /// Per-folder directory under `~/.bivvy/projects/{hash}/`.
+    Project,
+    /// Repo-shared directory under `~/.bivvy/repos/{hash}/`.
+    Repo,
+}
+
+/// Unique identifier for a project or shared git repository.
 ///
-/// Projects are identified by a combination of their absolute path and
-/// git remote URL (if available). This produces a stable hash that can
-/// be used as a directory name for storing state.
+/// In folder mode (default), projects are identified by a combination of their
+/// absolute path and git remote URL (if available). In repo/tree mode, all
+/// worktrees of the same git repository share one identifier derived from the
+/// canonical git common directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectId {
     /// SHA256 hash of project identification data.
@@ -21,10 +33,12 @@ pub struct ProjectId {
     path: PathBuf,
     /// Git remote URL if available.
     git_remote: Option<String>,
+    /// Whether state lives under `~/.bivvy/projects/` or `~/.bivvy/repos/`.
+    scope: StorageScope,
 }
 
 impl ProjectId {
-    /// Create a ProjectId from a project path.
+    /// Create a folder-scoped `ProjectId` from a project path.
     ///
     /// The path will be canonicalized to an absolute path. Git remote
     /// detection is attempted using system git.
@@ -42,7 +56,85 @@ impl ProjectId {
             hash,
             path: abs_path,
             git_remote,
+            scope: StorageScope::Project,
         })
+    }
+
+    /// Create a repo-scoped `ProjectId` shared across all worktrees of a git repo.
+    ///
+    /// Falls back to [`Self::from_path`] when `path` is not inside a git repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be canonicalized.
+    pub fn from_repo(path: &Path) -> Result<Self> {
+        let abs_path = path.canonicalize().map_err(crate::error::BivvyError::Io)?;
+        let Some(common_dir) = resolve_git_common_dir(&abs_path) else {
+            return Self::from_path(&abs_path);
+        };
+
+        let git_remote = Self::detect_git_remote(&abs_path);
+        let hash = Self::compute_repo_hash(&common_dir);
+
+        Ok(Self {
+            hash,
+            path: abs_path,
+            git_remote,
+            scope: StorageScope::Repo,
+        })
+    }
+
+    /// Resolve a `ProjectId` according to `config.settings.state.mode`.
+    ///
+    /// Uses [`Self::from_repo`] when tree mode is enabled, and [`Self::from_path`]
+    /// for default per-folder mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be canonicalized.
+    pub fn for_config(path: &Path, config: &crate::config::BivvyConfig) -> Result<Self> {
+        if config.settings.state.is_tree_mode() {
+            Self::from_repo(path)
+        } else {
+            Self::from_path(path)
+        }
+    }
+
+    /// Return the storage scope (`Project` or `Repo`).
+    pub fn scope(&self) -> StorageScope {
+        self.scope
+    }
+
+    /// Return whether this identifier is shared across all worktrees of a git repo.
+    pub fn is_repo_scoped(&self) -> bool {
+        matches!(self.scope, StorageScope::Repo)
+    }
+
+    /// Get the state directory for this project or repository.
+    pub fn state_dir(&self) -> PathBuf {
+        let subdir = match self.scope {
+            StorageScope::Project => "projects",
+            StorageScope::Repo => "repos",
+        };
+        crate::sys::home_dir()
+            .unwrap_or_else(|| PathBuf::from("~"))
+            .join(".bivvy")
+            .join(subdir)
+            .join(&self.hash)
+    }
+
+    /// Get the path to the shared tree-keyed step results file.
+    pub fn results_path(&self) -> PathBuf {
+        self.state_dir().join("results.json")
+    }
+
+    /// Return the legacy per-folder `ProjectId` for this worktree path when
+    /// currently repo-scoped, so legacy state can be migrated without loss.
+    pub fn legacy_folder_id(&self) -> Option<Self> {
+        if !self.is_repo_scoped() {
+            return None;
+        }
+        Self::from_path(&self.path).ok()
     }
 
     /// Get the hash as a string.
@@ -109,7 +201,15 @@ impl ProjectId {
         }
 
         let result = hasher.finalize();
-        hex::encode(&result[..8]) // Use first 8 bytes (16 hex chars)
+        hex::encode(&result[..8])
+    }
+
+    fn compute_repo_hash(common_dir: &Path) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"repo:");
+        hasher.update(common_dir.to_string_lossy().as_bytes());
+        let result = hasher.finalize();
+        hex::encode(&result[..8])
     }
 }
 
@@ -175,7 +275,62 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = ProjectId::from_path(temp.path()).unwrap();
 
-        // Non-git directory should have no remote
         assert!(project.git_remote().is_none());
+    }
+
+    #[test]
+    fn repo_project_id_is_shared_across_worktrees_and_falls_back_outside_git() {
+        use crate::state::git_tree::test_support::{init_git_dir, run_git};
+
+        let non_git = TempDir::new().unwrap();
+        let fallback = ProjectId::from_repo(non_git.path()).unwrap();
+        assert!(!fallback.is_repo_scoped());
+        assert_eq!(fallback.scope(), StorageScope::Project);
+
+        let temp = TempDir::new().unwrap();
+        let main_dir = temp.path().join("main");
+        let wt_dir = temp.path().join("wt");
+        let other_repo = temp.path().join("other");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        for dir in [&main_dir, &other_repo] {
+            init_git_dir(dir);
+            std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+            run_git(dir, &["add", "."]);
+            run_git(dir, &["commit", "-m", "Init"]);
+        }
+
+        run_git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat",
+                wt_dir.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        let id_main = ProjectId::from_repo(&main_dir).unwrap();
+        let id_wt = ProjectId::from_repo(&wt_dir).unwrap();
+        let id_other = ProjectId::from_repo(&other_repo).unwrap();
+
+        assert!(id_main.is_repo_scoped());
+        assert_eq!(id_main.hash(), id_wt.hash());
+        assert_eq!(id_main.state_dir(), id_wt.state_dir());
+        assert_eq!(id_main.results_path(), id_wt.results_path());
+        assert_ne!(id_main.hash(), id_other.hash());
+        assert!(id_main.legacy_folder_id().is_some());
+
+        let mut cfg = crate::config::BivvyConfig::default();
+        assert!(!ProjectId::for_config(&main_dir, &cfg)
+            .unwrap()
+            .is_repo_scoped());
+        cfg.settings.state.mode = crate::config::StateMode::Tree;
+        assert!(ProjectId::for_config(&main_dir, &cfg)
+            .unwrap()
+            .is_repo_scoped());
     }
 }

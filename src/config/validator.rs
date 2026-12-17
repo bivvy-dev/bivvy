@@ -10,6 +10,7 @@
 //! - Computed vars must have non-empty commands
 
 use crate::config::schema::{BivvyConfig, TimeoutValue, VarDefinition, WorkflowStepEntry};
+use crate::config::state::collect_state_validation_errors;
 use crate::config::workflow_resolver::{collect_reachable_step_names, find_workflow_cycles};
 use crate::error::{BivvyError, Result};
 use std::collections::HashSet;
@@ -43,8 +44,21 @@ pub fn validate_config(config: &BivvyConfig) -> Vec<ValidationError> {
     errors.extend(validate_dependencies(config));
     errors.extend(validate_timeouts(config));
     errors.extend(validate_run_slots(config));
+    errors.extend(validate_state_settings(config));
 
     errors
+}
+
+fn validate_state_settings(config: &BivvyConfig) -> Vec<ValidationError> {
+    collect_state_validation_errors(config)
+        .into_iter()
+        .map(|issue| ValidationError {
+            rule: "invalid-state-settings".to_string(),
+            message: issue.message,
+            step: issue.step,
+            workflow: issue.workflow,
+        })
+        .collect()
 }
 
 fn validate_run_slots(config: &BivvyConfig) -> Vec<ValidationError> {

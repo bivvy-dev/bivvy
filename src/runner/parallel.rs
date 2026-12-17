@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::checks::evaluator::CheckEvaluator;
+use crate::checks::CheckResult;
 use crate::config::ResolvedWorkflow;
 use crate::error::{BivvyError, Result};
 use crate::requirements::checker::GapChecker;
@@ -17,6 +18,9 @@ use super::decision;
 use super::plan::ExecutionPlan;
 use super::run_slots::RunSlotsPolicy;
 use super::scheduler::ParallelScheduler;
+use super::tree_cache::{
+    evaluate_step_tree_outcome, record_step_tree_outcome, PreparedTreeStep, TreeRunSession,
+};
 use super::workflow::{record_step_state, RunContext, RunProgress, WorkflowResult, WorkflowRunner};
 
 /// Return whether executing `step` requires process-wide exclusive lock/signal state.
@@ -133,6 +137,15 @@ impl<'a> WorkflowRunner<'a> {
 
         let steps_map = &self.steps;
         let snapshot_store = &mut self.snapshot_store;
+        let tree_result_store = &mut self.tree_result_store;
+        let tree_session = TreeRunSession::try_new(
+            &self.config.settings.state,
+            project_root,
+            workflow_name,
+            options.active_environment.as_deref(),
+        );
+        let mut slot_prepared_tree: Vec<Option<PreparedTreeStep>> =
+            (0..total).map(|_| None).collect();
         let secret_patterns = &self.config.settings.env_vars.secret_env;
         let global_after_always = self.config.settings.defaults.after_always;
 
@@ -247,6 +260,17 @@ impl<'a> WorkflowRunner<'a> {
                     let step_forced = options.should_force(step_name)
                         || workflow_forced.contains(step_name)
                         || step.behavior.force;
+                    let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
+
+                    let prepared_tree = tree_session.as_ref().and_then(|session| {
+                        session.prepare_step(
+                            step,
+                            &step_overrides,
+                            context,
+                            step_base_env,
+                            process_env,
+                        )
+                    });
 
                     if !step_forced {
                         if let Some(check) = step.execution.effective_check() {
@@ -265,8 +289,29 @@ impl<'a> WorkflowRunner<'a> {
                                 scheduler.mark_done(idx);
                                 continue;
                             }
+                        } else if let Some(outcome) = evaluate_step_tree_outcome(
+                            tree_session.as_ref(),
+                            tree_result_store,
+                            prepared_tree.as_ref(),
+                            options.dry_run,
+                        ) {
+                            if outcome.satisfied {
+                                let skip_result = StepResult::skipped(
+                                    step_name,
+                                    CheckResult::passed(outcome.description),
+                                );
+                                on_progress(RunProgress::StepFinished {
+                                    name: step_name,
+                                    result: &skip_result,
+                                });
+                                slot_results[idx] = Some(skip_result);
+                                scheduler.mark_done(idx);
+                                continue;
+                            }
                         }
                     }
+
+                    slot_prepared_tree[idx] = prepared_tree;
 
                     on_progress(RunProgress::StepStarting {
                         name: step_name,
@@ -290,7 +335,6 @@ impl<'a> WorkflowRunner<'a> {
                         wait_callback: None,
                     };
 
-                    let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
                     let worker_tx = tx.clone();
 
                     in_flight += 1;
@@ -378,6 +422,14 @@ impl<'a> WorkflowRunner<'a> {
                     if let Some(ref mut state_store) = state {
                         record_step_state(step, step_name, &result, state_store, project_root);
                     }
+
+                    record_step_tree_outcome(
+                        tree_session.as_ref(),
+                        tree_result_store,
+                        slot_prepared_tree[done.idx].as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
 
                     let status = result.status();
 

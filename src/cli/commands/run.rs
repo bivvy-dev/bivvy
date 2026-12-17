@@ -31,7 +31,7 @@ use crate::runner::{
     WorkflowRunner,
 };
 use crate::session::SessionId;
-use crate::state::{ProjectId, StateStore};
+use crate::state::{ProjectId, StateStore, TreeResultStore};
 use crate::steps::ResolvedStep;
 use crate::ui::surface::TerminalSurface;
 use crate::ui::{hints, OutputMode, StatusKind, UserInterface};
@@ -415,6 +415,20 @@ impl Command for RunCommand {
             return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
         }
 
+        let state_errors: Vec<String> = crate::config::collect_state_validation_errors(&config)
+            .into_iter()
+            .map(|issue| issue.message)
+            .collect();
+        if !state_errors.is_empty() {
+            self.emit_error(
+                ui,
+                EXIT_CONFIG_ERROR,
+                "config",
+                &format!("Invalid configuration: {}", state_errors.join("; ")),
+            );
+            return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+        }
+
         if !self.args.json && ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
@@ -517,7 +531,7 @@ impl Command for RunCommand {
             ui.message("");
         }
 
-        let project_id = ProjectId::from_path(&self.project_root)?;
+        let project_id = ProjectId::for_config(&self.project_root, &config)?;
 
         let (mut state, baseline_migrations) = StateStore::load(&project_id)?;
 
@@ -558,6 +572,10 @@ impl Command for RunCommand {
         }
 
         let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+        if config.settings.state.is_tree_mode() {
+            runner =
+                runner.with_tree_result_store(TreeResultStore::load(project_id.results_path()));
+        }
 
         let probe = EnvironmentProbe::run();
         let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
@@ -680,6 +698,12 @@ impl Command for RunCommand {
 
             if let Err(e) = runner.snapshot_store_mut().save() {
                 tracing::warn!("Failed to save snapshot store: {}", e);
+            }
+
+            if let Some(tree_store) = runner.tree_result_store_mut() {
+                if let Err(e) = tree_store.save(config.settings.state.effective_max_entries()) {
+                    tracing::warn!("Failed to save tree result store: {}", e);
+                }
             }
         }
 

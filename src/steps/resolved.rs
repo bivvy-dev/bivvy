@@ -38,6 +38,10 @@ pub struct ResolvedExecution {
 
     /// Maximum duration without stdout or stderr output before stopping the step.
     pub no_output_timeout: Option<Duration>,
+
+    /// Configured file globs used to judge changes against the shared baseline
+    /// when `settings.state.mode` is `tree`.
+    pub input_files: Vec<String>,
 }
 
 impl ResolvedExecution {
@@ -250,6 +254,7 @@ impl ResolvedStep {
                 requires_sudo: config.execution.requires_sudo,
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
+                input_files: config.execution.input_files.clone(),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: merge_env(&step.env, &config.env_vars.env),
@@ -317,6 +322,7 @@ impl ResolvedStep {
                 requires_sudo: config.execution.requires_sudo,
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
+                input_files: config.execution.input_files.clone(),
             },
             env_vars: ResolvedEnvironmentVars {
                 env: config.env_vars.env.clone(),
@@ -438,6 +444,9 @@ impl ResolvedStep {
         }
         if let Some(w) = overrides.slot_weight {
             self.behavior.slot_weight = Some(w);
+        }
+        if let Some(ref globs) = overrides.input_files {
+            self.execution.input_files = globs.clone();
         }
     }
 }
@@ -1706,5 +1715,36 @@ mod tests {
             resolved.behavior.slot_weight,
             Some(SlotWeight::Keyword(SlotWeightKeyword::All))
         );
+    }
+
+    #[test]
+    fn input_files_propagate_from_config_template_and_environment_overrides() {
+        let mut config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("true".to_string()),
+                input_files: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut resolved = ResolvedStep::from_config("test", &config, None);
+        assert_eq!(resolved.execution.input_files, vec!["src/**"]);
+
+        let template = make_template();
+        let from_tpl =
+            ResolvedStep::from_template("from_tpl", &template, &config, &HashMap::new(), None);
+        assert_eq!(from_tpl.execution.input_files, vec!["src/**"]);
+
+        let env_override = StepEnvironmentOverride {
+            input_files: Some(vec!["src/**".to_string(), "tests/**".to_string()]),
+            ..Default::default()
+        };
+        resolved.apply_environment_overrides(&env_override);
+        assert_eq!(resolved.execution.input_files, vec!["src/**", "tests/**"]);
+
+        config.execution.input_files.clear();
+        let empty = ResolvedStep::from_config("empty", &config, None);
+        assert!(empty.execution.input_files.is_empty());
     }
 }

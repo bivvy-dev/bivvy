@@ -185,11 +185,14 @@ impl SnapshotStore {
     /// Uses `~/.bivvy/projects/{project_hash}/snapshots/` as the storage
     /// directory, matching the state store's project isolation scheme.
     pub fn load_for_project(project_id: &crate::state::ProjectId) -> Self {
+        let folder_id = project_id
+            .legacy_folder_id()
+            .unwrap_or_else(|| project_id.clone());
         let dir = crate::sys::home_dir()
             .unwrap_or_else(|| PathBuf::from("~"))
             .join(".bivvy")
             .join("projects")
-            .join(project_id.hash())
+            .join(folder_id.hash())
             .join("snapshots");
         Self::new(dir)
     }

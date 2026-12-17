@@ -703,6 +703,43 @@
         }
       ]
     },
+    "ResultKeyConfig": {
+      "additionalProperties": false,
+      "description": "Controls which dimensions are included in a step's result key.",
+      "properties": {
+        "commands": {
+          "description": "Commands whose trimmed standard output is folded into the settings hash\n(for example `rustc --version`). If a command exits non-zero, cached\nresults are not reused for that run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "description": "Additional environment variable names whose effective values are folded\ninto the settings hash. Values are hashed and never written to disk.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment": {
+          "description": "Include the active Bivvy environment name (e.g., `development`, `ci`) in the key.\nDefault: `false`.",
+          "type": "boolean"
+        },
+        "platform": {
+          "description": "Include the operating system and CPU architecture (`{os}-{arch}`) in the key.\nDefault: `true`.",
+          "type": "boolean"
+        },
+        "settings": {
+          "description": "Include a deterministic hash of the step's resolved command, hooks, YAML\nenvironment variables, and configured `input_files` globs in the key.\nDefault: `true`.",
+          "type": "boolean"
+        },
+        "workflow": {
+          "description": "Include the workflow name in the key.\nDefault: `false`.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "RunSlotsSettings": {
       "additionalProperties": false,
       "description": "Machine-wide run slot budget and pre-run resource check settings.\n\nTypically configured once in `~/.bivvy/config.yml` so all repositories and\nagent processes on the machine share the same concurrency budget, and\noptionally overridden in project or local configs.",
@@ -882,6 +919,10 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/StateSettings",
+          "description": "State storage mode and tree-keyed step result settings."
         }
       },
       "type": "object"
@@ -934,6 +975,49 @@
           "type": "string"
         }
       ]
+    },
+    "StateMode": {
+      "description": "Storage and keying mode for persistent step results.",
+      "oneOf": [
+        {
+          "const": "folder",
+          "description": "Store per-step state independently per project directory under\n`~/.bivvy/projects/{hash}/` (default).",
+          "type": "string"
+        },
+        {
+          "const": "tree",
+          "description": "Key step results to a repo-shared baseline on the baseline branch plus\neach worktree's diff against it, stored under `~/.bivvy/repos/{hash}/`.",
+          "type": "string"
+        }
+      ]
+    },
+    "StateSettings": {
+      "additionalProperties": false,
+      "description": "Project-wide state storage and tree-keyed step result settings.",
+      "properties": {
+        "baseline_branch": {
+          "description": "Branch whose clean passing runs establish each step's shared baseline.\nDefault: `\"main\"`.",
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/ResultKeyConfig",
+          "description": "Components included in the step result key."
+        },
+        "max_entries": {
+          "description": "Maximum number of exact-tree results retained per step key scope.\nDefaults to `500` when omitted. Must be at least `1` when set.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/StateMode",
+          "description": "How step state is scoped and reused: `folder` (default) or `tree`."
+        }
+      },
+      "type": "object"
     },
     "StepConfig": {
       "additionalProperties": false,
@@ -1042,6 +1126,13 @@
         "force": {
           "description": "Always re-run this step, bypassing its `check`, `checks`, and\n`satisfied_when` evaluation. Equivalent to listing the step in\n`--force` on every run. Preconditions still apply.",
           "type": "boolean"
+        },
+        "input_files": {
+          "description": "File globs whose changes relative to the shared baseline require re-running\nthis step when `settings.state.mode` is `tree`. Prefix a pattern with `!`\nto exclude matching paths.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "inputs": {
           "additionalProperties": true,
@@ -1299,6 +1390,16 @@
           "description": "Override/remove env vars (None value = remove key)",
           "type": "object"
         },
+        "input_files": {
+          "description": "Override `input_files` globs for tree-keyed step result evaluation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "no_output_timeout": {
           "anyOf": [
             {
@@ -1440,6 +1541,16 @@
           "description": "Override auto_run flag.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "input_files": {
+          "description": "Override `input_files` globs for tree-keyed step result evaluation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },

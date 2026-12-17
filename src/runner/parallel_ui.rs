@@ -16,6 +16,7 @@ use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, EventBus};
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
+use crate::state::TreeResultStore;
 use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
 use crate::ui::theme::BivvyTheme;
 use crate::ui::{OutputMode, UserInterface};
@@ -41,6 +42,9 @@ use super::scheduler::ParallelScheduler;
 use super::step_manager::{
     PreparedStep, SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager,
     StepRunChannels, WorkflowSnapshot,
+};
+use super::tree_cache::{
+    evaluate_step_tree_outcome, record_step_tree_outcome, PreparedTreeStep, TreeRunSession,
 };
 use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
 
@@ -153,10 +157,12 @@ struct SharedEnv<'a> {
     theme: &'a BivvyTheme,
     start: Instant,
     run_slots: Option<&'a RunSlotsPolicy>,
+    tree_session: Option<TreeRunSession<'a>>,
 }
 
 struct ParallelRunState {
     slot_results: Vec<Option<StepResult>>,
+    slot_prepared_tree: Vec<Option<PreparedTreeStep>>,
     reports_by_name: HashMap<String, StepRunReport>,
     all_success: bool,
     has_blocked_steps: bool,
@@ -172,10 +178,17 @@ struct ParallelRunState {
     fatal_error: Option<BivvyError>,
 }
 
+struct ActionStores<'a> {
+    snapshot_store: &'a mut SnapshotStore,
+    satisfaction_cache: &'a mut SatisfactionCache,
+    tree_result_store: &'a mut Option<TreeResultStore>,
+}
+
 impl ParallelRunState {
     fn new(total: usize, reports_by_name: HashMap<String, StepRunReport>) -> Self {
         Self {
             slot_results: (0..total).map(|_| None).collect(),
+            slot_prepared_tree: (0..total).map(|_| None).collect(),
             reports_by_name,
             all_success: true,
             has_blocked_steps: false,
@@ -198,8 +211,7 @@ impl ParallelRunState {
         action: StepAction,
         env: &SharedEnv<'_>,
         context: &InterpolationContext,
-        snapshot_store: &mut SnapshotStore,
-        satisfaction_cache: &mut SatisfactionCache,
+        stores: &mut ActionStores<'_>,
     ) {
         let step_name = &env.steps_to_run[idx];
         let step = &env.steps_map[step_name];
@@ -218,17 +230,25 @@ impl ParallelRunState {
                     config_hash: None,
                     step_hash: None,
                 };
-                satisfaction_cache.store(step_name, record);
+                stores.satisfaction_cache.store(step_name, record);
 
                 if !env.dry_run {
                     if let Some(check) = step.execution.effective_check() {
                         let mut evaluator =
-                            CheckEvaluator::new(env.project_root, context, snapshot_store)
+                            CheckEvaluator::new(env.project_root, context, stores.snapshot_store)
                                 .with_step(step_name)
                                 .with_workflow(env.workflow_name);
                         evaluator.record_run_baselines(&check);
                     }
                 }
+
+                record_step_tree_outcome(
+                    env.tree_session.as_ref(),
+                    stores.tree_result_store,
+                    self.slot_prepared_tree[idx].as_ref(),
+                    &result,
+                    env.dry_run,
+                );
 
                 self.reports_by_name.insert(
                     step_name.clone(),
@@ -326,6 +346,13 @@ impl ParallelRunState {
                 self.slot_results[idx] = Some(result);
             }
             StepAction::Failed(result) => {
+                record_step_tree_outcome(
+                    env.tree_session.as_ref(),
+                    stores.tree_result_store,
+                    self.slot_prepared_tree[idx].as_ref(),
+                    &result,
+                    env.dry_run,
+                );
                 self.all_success = false;
                 if !step.behavior.allow_failure {
                     self.failed_steps.insert(step_name.to_string());
@@ -388,6 +415,13 @@ impl ParallelRunState {
                 );
             }
             StepAction::Aborted(result) => {
+                record_step_tree_outcome(
+                    env.tree_session.as_ref(),
+                    stores.tree_result_store,
+                    self.slot_prepared_tree[idx].as_ref(),
+                    &result,
+                    env.dry_run,
+                );
                 self.reports_by_name.insert(
                     step_name.clone(),
                     build_failed_report(
@@ -474,6 +508,7 @@ struct CompletionCtx<'a, 'env> {
     scheduler: &'a mut ParallelScheduler,
     snapshot_store: &'a mut SnapshotStore,
     satisfaction_cache: &'a mut SatisfactionCache,
+    tree_result_store: &'a mut Option<TreeResultStore>,
     workflow_display: &'a mut dyn WorkflowDisplay,
     event_bus: &'a mut EventBus,
 }
@@ -492,8 +527,11 @@ impl CompletionCtx<'_, '_> {
             action,
             self.env,
             self.context,
-            self.snapshot_store,
-            self.satisfaction_cache,
+            &mut ActionStores {
+                snapshot_store: self.snapshot_store,
+                satisfaction_cache: self.satisfaction_cache,
+                tree_result_store: self.tree_result_store,
+            },
         );
         self.scheduler.mark_done(idx);
         self.workflow_display.update_progress(
@@ -774,8 +812,11 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                     action,
                     comp.env,
                     comp.context,
-                    comp.snapshot_store,
-                    comp.satisfaction_cache,
+                    &mut ActionStores {
+                        snapshot_store: comp.snapshot_store,
+                        satisfaction_cache: comp.satisfaction_cache,
+                        tree_result_store: comp.tree_result_store,
+                    },
                 );
                 comp.scheduler.mark_done(done.idx);
                 comp.workflow_display.update_progress(
@@ -793,8 +834,11 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                     action,
                     comp.env,
                     comp.context,
-                    comp.snapshot_store,
-                    comp.satisfaction_cache,
+                    &mut ActionStores {
+                        snapshot_store: comp.snapshot_store,
+                        satisfaction_cache: comp.satisfaction_cache,
+                        tree_result_store: comp.tree_result_store,
+                    },
                 );
                 comp.scheduler.mark_done(done.idx);
                 comp.workflow_display.update_progress(
@@ -1067,6 +1111,12 @@ impl<'a> WorkflowRunner<'a> {
         let mut scheduler = ParallelScheduler::new(&plan.steps_to_run, &self.steps);
         let mut run_state = ParallelRunState::new(total, reports_by_name);
 
+        let tree_session = TreeRunSession::try_new(
+            &self.config.settings.state,
+            project_root,
+            workflow_name,
+            options.active_environment.as_deref(),
+        );
         let env = SharedEnv {
             workflow_name,
             project_root,
@@ -1083,8 +1133,10 @@ impl<'a> WorkflowRunner<'a> {
             theme,
             start,
             run_slots,
+            tree_session,
         };
         let snapshot_store = &mut self.snapshot_store;
+        let tree_result_store = &mut self.tree_result_store;
         let global_after_always = self.config.settings.defaults.after_always;
 
         workflow_display.start_progress(total);
@@ -1146,6 +1198,23 @@ impl<'a> WorkflowRunner<'a> {
                     let step_interactive = ui.is_interactive() && !step_non_interactive;
                     let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
 
+                    let prepared_tree = env.tree_session.as_ref().and_then(|session| {
+                        session.prepare_step(
+                            step,
+                            effective_overrides,
+                            &context,
+                            step_base_env,
+                            process_env,
+                        )
+                    });
+                    let tree_outcome = evaluate_step_tree_outcome(
+                        env.tree_session.as_ref(),
+                        tree_result_store,
+                        prepared_tree.as_ref(),
+                        options.dry_run,
+                    );
+                    run_state.slot_prepared_tree[idx] = prepared_tree;
+
                     let exec_opts = StepExecutionOptions {
                         dry_run: options.dry_run,
                         interactive: step_interactive,
@@ -1161,6 +1230,7 @@ impl<'a> WorkflowRunner<'a> {
                         after_always: step_after_always,
                         secret_patterns: env.secret_patterns,
                         run_slots: env.run_slots,
+                        tree_outcome: tree_outcome.as_ref(),
                     };
 
                     let existing_results: Vec<StepResult> = Vec::new();
@@ -1212,8 +1282,11 @@ impl<'a> WorkflowRunner<'a> {
                                 *action,
                                 &env,
                                 &context,
-                                snapshot_store,
-                                satisfaction_cache,
+                                &mut ActionStores {
+                                    snapshot_store,
+                                    satisfaction_cache,
+                                    tree_result_store,
+                                },
                             );
                             scheduler.mark_done(idx);
                             workflow_display.update_progress(
@@ -1245,6 +1318,7 @@ impl<'a> WorkflowRunner<'a> {
                         scheduler: &mut scheduler,
                         snapshot_store,
                         satisfaction_cache,
+                        tree_result_store,
                         workflow_display,
                         event_bus,
                     };
@@ -1301,6 +1375,7 @@ impl<'a> WorkflowRunner<'a> {
                         scheduler: &mut scheduler,
                         snapshot_store,
                         satisfaction_cache,
+                        tree_result_store,
                         workflow_display,
                         event_bus,
                     };

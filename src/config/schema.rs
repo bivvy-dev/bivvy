@@ -5,6 +5,7 @@
 
 use crate::checks::{Check, SatisfactionCondition};
 use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
+use crate::config::state::StateSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -467,6 +468,10 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "RunSlotsSettings::is_default")]
     pub run_slots: RunSlotsSettings,
 
+    /// State storage mode and tree-keyed step result settings.
+    #[serde(default, skip_serializing_if = "StateSettings::is_default")]
+    pub state: StateSettings,
+
     /// Unrecognized keys under `settings:`. Because `deny_unknown_fields` is
     /// incompatible with `#[serde(flatten)]`, this catch-all captures typos and
     /// removed fields that serde would otherwise silently drop, so they can be
@@ -573,6 +578,12 @@ pub struct ExecutionConfig {
     /// Accepts whole seconds (e.g., `300`) or duration strings (e.g., `"5m"`, `"30s"`, `"0"`/`"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_output_timeout: Option<TimeoutValue>,
+
+    /// File globs whose changes relative to the shared baseline require re-running
+    /// this step when `settings.state.mode` is `tree`. Prefix a pattern with `!`
+    /// to exclude matching paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "input_globs")]
+    pub input_files: Vec<String>,
 }
 
 /// Fields related to environment variable management.
@@ -1081,6 +1092,10 @@ pub struct StepOverride {
     /// Override machine-wide run-slot weight.
     #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
+
+    /// Override `input_files` globs for tree-keyed step result evaluation.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
+    pub input_files: Option<Vec<String>>,
 }
 
 /// Workflow-level settings overrides
@@ -1443,6 +1458,10 @@ pub struct StepEnvironmentOverride {
     /// Override machine-wide run-slot weight
     #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
+
+    /// Override `input_files` globs for tree-keyed step result evaluation.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
+    pub input_files: Option<Vec<String>>,
 }
 
 impl BivvyConfig {
@@ -3569,6 +3588,61 @@ workflows:
         assert_eq!(
             config.workflows["gate"].overrides["heavy"].slot_weight,
             Some(crate::config::SlotWeight::Units(3))
+        );
+    }
+
+    #[test]
+    fn state_settings_and_input_files_parse_at_all_levels_and_omit_defaults() {
+        let default_yaml = serde_yaml::to_string(&BivvyConfig::default()).unwrap();
+        assert!(!default_yaml.contains("state:"));
+        assert!(!default_yaml.contains("input_files"));
+
+        let yaml = r#"
+settings:
+  state:
+    mode: tree
+    baseline_branch: trunk
+    max_entries: 100
+    key:
+      platform: false
+      settings: true
+      environment: true
+      workflow: true
+      env: [RUSTFLAGS]
+      commands: ["rustc --version"]
+steps:
+  test:
+    command: "cargo test"
+    input_files:
+      - "src/**"
+    environments:
+      ci:
+        input_globs:
+          - "src/**"
+          - "tests/**"
+workflows:
+  gate:
+    steps: [test]
+    overrides:
+      test:
+        input_files:
+          - "Cargo.toml"
+"#;
+        let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.settings.state.is_tree_mode());
+        assert_eq!(config.settings.state.baseline_branch, "trunk");
+        assert_eq!(config.settings.state.max_entries, Some(100));
+        assert!(!config.settings.state.key.platform);
+        assert!(config.settings.state.key.environment);
+        assert!(config.settings.state.key.workflow);
+        assert_eq!(config.steps["test"].execution.input_files, vec!["src/**"]);
+        assert_eq!(
+            config.steps["test"].scoping.environments["ci"].input_files,
+            Some(vec!["src/**".to_string(), "tests/**".to_string()])
+        );
+        assert_eq!(
+            config.workflows["gate"].overrides["test"].input_files,
+            Some(vec!["Cargo.toml".to_string()])
         );
     }
 }

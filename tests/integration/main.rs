@@ -9,3 +9,4 @@ mod run_json_test;
 mod run_lock_test;
 mod run_slots_test;
 mod timeout_test;
+mod tree_results_test;
