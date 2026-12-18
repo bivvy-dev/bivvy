@@ -35,13 +35,9 @@ pub fn build_execution_plan(
     options: &RunOptions,
     resolved_steps: &std::collections::HashMap<String, ResolvedStep>,
 ) -> Result<ExecutionPlan> {
-    // Compute skips from --skip flag
     let skipped = graph.compute_skips(&options.skip, options.skip_behavior);
-
-    // Get execution order (stable: preserves workflow declaration order for siblings)
     let order = graph.topological_order_stable(workflow_steps)?;
 
-    // Filter by only_environments and --only/--skip
     let mut env_skipped: Vec<String> = Vec::new();
     let steps_to_run: Vec<_> = order
         .iter()

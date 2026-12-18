@@ -215,6 +215,9 @@ pub struct StepResult {
     /// Git worktree snapshot captured right before the step command started,
     /// when tree-keyed state capture is enabled.
     pub starting_tree: Option<CapturedStartingTree>,
+
+    /// Whether a check-passed satisfaction came solely from execution history (`rerun_window`).
+    pub satisfied_from_history: bool,
 }
 
 impl StepResult {
@@ -242,6 +245,7 @@ impl StepResult {
             after_hook_errors: Vec::new(),
             captured_baselines: None,
             starting_tree: None,
+            satisfied_from_history: false,
         }
     }
 
@@ -272,6 +276,7 @@ impl StepResult {
             after_hook_errors: Vec::new(),
             captured_baselines: None,
             starting_tree: None,
+            satisfied_from_history: false,
         }
     }
 
@@ -304,6 +309,7 @@ impl StepResult {
             after_hook_errors: Vec::new(),
             captured_baselines: None,
             starting_tree: None,
+            satisfied_from_history: false,
         }
     }
 
@@ -331,6 +337,7 @@ impl StepResult {
             after_hook_errors: Vec::new(),
             captured_baselines: None,
             starting_tree: None,
+            satisfied_from_history: false,
         }
     }
 
@@ -363,6 +370,7 @@ impl StepResult {
             after_hook_errors: Vec::new(),
             captured_baselines: None,
             starting_tree: None,
+            satisfied_from_history: false,
         }
     }
 
@@ -423,6 +431,12 @@ impl StepResult {
     /// Attach the git worktree snapshot captured right before the step command started.
     pub fn with_starting_tree(mut self, starting_tree: Option<CapturedStartingTree>) -> Self {
         self.starting_tree = starting_tree;
+        self
+    }
+
+    /// Mark whether a check-passed result came from execution history (`rerun_window`).
+    pub fn with_satisfied_from_history(mut self, satisfied_from_history: bool) -> Self {
+        self.satisfied_from_history = satisfied_from_history;
         self
     }
 

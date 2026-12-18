@@ -38,7 +38,10 @@ use super::tree_cache::{
     evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
     RequiredStepsEvalContext, TreeRunSession,
 };
-use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
+use super::workflow::{
+    record_and_persist_step_result, RunChannels, RunContext, RunInputs, WorkflowResult,
+    WorkflowRunner,
+};
 
 impl<'a> WorkflowRunner<'a> {
     /// Run a workflow with full interactive UI support.
@@ -66,7 +69,7 @@ impl<'a> WorkflowRunner<'a> {
         } = *ctx;
         let RunInputs {
             mut gap_checker,
-            state,
+            mut state,
             satisfaction_cache,
         } = inputs;
         let RunChannels {
@@ -393,6 +396,13 @@ impl<'a> WorkflowRunner<'a> {
                         options.dry_run,
                     );
 
+                    record_and_persist_step_result(
+                        state.as_deref_mut(),
+                        self.state_project_id.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
+
                     reports_by_name.insert(
                         step_name.clone(),
                         build_completed_report(
@@ -414,6 +424,12 @@ impl<'a> WorkflowRunner<'a> {
                     match category {
                         SkipCategory::Satisfied => {
                             satisfied_steps.insert(step_name.clone());
+                            record_and_persist_step_result(
+                                state.as_deref_mut(),
+                                self.state_project_id.as_ref(),
+                                &result,
+                                options.dry_run,
+                            );
                             reports_by_name.insert(
                                 step_name.clone(),
                                 build_skipped_report(
@@ -479,6 +495,12 @@ impl<'a> WorkflowRunner<'a> {
                                     &result,
                                     options.dry_run,
                                 );
+                                record_and_persist_step_result(
+                                    state.as_deref_mut(),
+                                    self.state_project_id.as_ref(),
+                                    &result,
+                                    options.dry_run,
+                                );
                             }
                             reports_by_name.insert(
                                 step_name.clone(),
@@ -504,6 +526,12 @@ impl<'a> WorkflowRunner<'a> {
                         tree_session.as_ref(),
                         &mut self.tree_result_store,
                         prepared_tree.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
+                    record_and_persist_step_result(
+                        state.as_deref_mut(),
+                        self.state_project_id.as_ref(),
                         &result,
                         options.dry_run,
                     );
@@ -591,6 +619,12 @@ impl<'a> WorkflowRunner<'a> {
                         &result,
                         options.dry_run,
                     );
+                    record_and_persist_step_result(
+                        state.as_deref_mut(),
+                        self.state_project_id.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
                     reports_by_name.insert(
                         step_name.clone(),
                         build_failed_report(
@@ -626,6 +660,12 @@ impl<'a> WorkflowRunner<'a> {
                     if let Some(lock_id) = result.cancel_lock_id.clone() {
                         cancel_lock_ids.push(lock_id);
                     }
+                    record_and_persist_step_result(
+                        state.as_deref_mut(),
+                        self.state_project_id.as_ref(),
+                        &result,
+                        options.dry_run,
+                    );
                     reports_by_name.insert(
                         step_name.clone(),
                         build_cancelled_report(

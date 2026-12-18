@@ -1,0 +1,22 @@
+---
+source: tests/integration/status_gaps_test.rs
+expression: rendered
+---
+
+  ⛺ LayoutDemo — Status
+
+  Environment: development (default)
+
+  Last activity: <time>
+
+  Workflows:
+    ci
+      ✗ lint                 <dur>
+      ✓ test                 <dur>
+    release
+      ◌ package
+
+  Other steps:
+    ◌ orphan-tool
+
+  💡 Fix and re-run: `bivvy run -w ci --only=lint`

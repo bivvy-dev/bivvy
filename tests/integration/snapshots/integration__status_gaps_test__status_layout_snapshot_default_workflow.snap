@@ -1,0 +1,21 @@
+---
+source: tests/integration/status_gaps_test.rs
+expression: rendered
+---
+
+  ⛺ LayoutDemo — Status
+
+  Environment: development (default)
+
+  Last activity: <time>
+
+  Workflow: default
+
+  Steps:
+    ✓ rust-check           <time>
+    ✓ deps                 <dur>
+    ◌ build
+
+  Other workflows: release
+
+  💡 Run `bivvy run --only=build` to run remaining steps.

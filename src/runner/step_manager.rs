@@ -1020,11 +1020,15 @@ impl<'a> StepManager<'a> {
             step_display.message(step_header_text);
             step_display.message(&status_line);
         }
+        let from_history = eval_result.satisfaction.as_ref().is_some_and(|s| {
+            s.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory
+        });
         Ok(StepAction::Skipped(
             StepResult::check_passed(
                 &self.step.name,
                 CheckResult::passed(eval_result.reason.clone()),
-            ),
+            )
+            .with_satisfied_from_history(from_history),
             SkipCategory::Satisfied,
         ))
     }
@@ -1060,7 +1064,6 @@ impl<'a> StepManager<'a> {
                 default: Some("no".to_string()),
             };
             let answer = ui.prompt(&prompt)?;
-            // clear_lines removed — surface tracks regions
             if answer.as_string() != "yes" {
                 event_bus.emit(&BivvyEvent::StepSkipped {
                     name: self.step_name.to_string(),
@@ -1078,15 +1081,18 @@ impl<'a> StepManager<'a> {
                     step_pad,
                     StatusKind::Success.format(self.theme, &skip_label)
                 ));
+                let from_history = eval_result.satisfaction.as_ref().is_some_and(|s| {
+                    s.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory
+                });
                 return Ok(Some(StepAction::Skipped(
                     StepResult::check_passed(
                         &self.step.name,
                         CheckResult::passed(eval_result.reason.clone()),
-                    ),
+                    )
+                    .with_satisfied_from_history(from_history),
                     SkipCategory::Satisfied,
                 )));
             }
-            // User chose yes — fall through to execution
         } else if prompt_key.starts_with("autorun_") {
             let prompt_text = format!("Run {}?", self.step.title);
             let prompt = Prompt {

@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::schema::WorkflowStepEntry;
+use crate::config::schema::{BivvyConfig, WorkflowStepEntry};
 use crate::error::{BivvyError, Result};
 
 /// Lightweight discovery of bivvy config files for a project.
@@ -203,6 +203,20 @@ pub struct WorkflowHeader {
     pub steps: Vec<WorkflowStepEntry>,
 }
 
+/// Return the sorted, deduplicated names of all workflows defined inline in `config`
+/// or as split files under `.bivvy/workflows/`.
+pub fn discover_all_workflow_names(project_root: &Path, config: &BivvyConfig) -> Vec<String> {
+    let mut names: Vec<String> = config.workflows.keys().cloned().collect();
+    for split_name in Discovery::new(project_root).workflow_names() {
+        if !config.workflows.contains_key(&split_name) {
+            names.push(split_name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn is_safe_stem(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return false;
@@ -387,5 +401,30 @@ workflow:
         assert!(d
             .step_path(outside.with_extension("").to_str().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn discover_all_workflow_names_merges_inline_and_split_sorted_and_deduped() {
+        let temp = TempDir::new().unwrap();
+        let workflows_dir = temp.path().join(".bivvy").join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::write(workflows_dir.join("release.yml"), "steps: []\n").unwrap();
+        fs::write(workflows_dir.join("ci.yml"), "steps: []\n").unwrap();
+
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+workflows:
+  default:
+    steps: []
+  ci:
+    steps: []
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            discover_all_workflow_names(temp.path(), &config),
+            vec!["ci", "default", "release"]
+        );
     }
 }

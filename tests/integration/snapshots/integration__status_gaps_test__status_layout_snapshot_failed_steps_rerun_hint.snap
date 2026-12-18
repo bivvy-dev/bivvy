@@ -1,0 +1,20 @@
+---
+source: tests/integration/status_gaps_test.rs
+expression: rendered
+---
+
+  ⛺ LayoutDemo — Status
+
+  Environment: development (default)
+
+  Last activity: <time>
+
+  Workflow: commit
+
+  Steps:
+    ✓ format-check         <dur>
+    ✗ lint-check           <dur>
+    ✗ build-check          <dur>
+    ◌ release-build
+
+  💡 Fix and re-run: `bivvy run -w commit --only=lint-check,build-check`

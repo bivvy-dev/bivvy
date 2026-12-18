@@ -53,10 +53,10 @@ bivvy status --active --json
 
 ## Scope and Load Profile
 
-`bivvy status` chooses its loader based on what you ask for:
+`bivvy status` uses the same workflow resolution and configuration merge chain as `bivvy run`.
 
-- **No positional**: cheap project-only load (`.bivvy/config.yml` only) — fast enough for a status overview.
-- **Positional `<workflow>`**: same loader as `bivvy run`. Walks the full resolution chain (`extends:` → `~/.bivvy/config.yml` → `.bivvy/config.yml` → `.bivvy/steps/*.yml` → the named `.bivvy/workflows/<name>.yml` → `.bivvy/config.local.yml`) so workflow-bundled steps and overrides are visible.
+- **No workflow argument**: shows the active environment's default workflow (`default` unless overridden by `settings.environments.<env>.default_workflow`), with steps listed in workflow order. When other workflows exist in the project, they appear in an `Other workflows:` summary line.
+- **Named `<workflow>` or `-w <workflow>`**: shows that workflow's steps in workflow order, including any portable steps bundled inside `.bivvy/workflows/<workflow>.yml`.
 
 ## Example Output
 
@@ -67,6 +67,8 @@ bivvy status --active --json
 
   Last activity: 3 hours ago
 
+  Workflow: default
+
   Steps:
     ✓ hello                1.2s
     ✗ world                0.8s
@@ -74,9 +76,7 @@ bivvy status --active --json
     ⊘ ci_only              (skipped in development)
 ```
 
-The `Last activity` line is shown only when at least one step in the project
-has a recorded `last_run` timestamp. It reflects the most recent step
-timestamp regardless of which workflow ran it; no workflow name is printed.
+The `Last activity` line appears once at least one step has run or passed its satisfaction check. It reflects the most recent activity across runs, including runs where steps were already satisfied or where a run stopped before finishing.
 
 When targeting a workflow that includes other workflows (`bivvy status commit-gate`),
 `Steps:` renders the nested workflow hierarchy with per-step status indicators:
@@ -110,10 +110,16 @@ statuses.
 
 ## Recommendations
 
-When there are steps that haven't been run, the status command will suggest:
+When steps in the displayed workflow have failed, status suggests a command to re-run them in workflow order. For non-default workflows, the suggestion includes `-w <workflow>` so the command runs those steps directly.
 
 ```
-Run `bivvy run --only=database` to run remaining steps
+Fix and re-run: `bivvy run -w commit --only=lint-check,build-check`
+```
+
+When steps haven't been run yet, status suggests running the remaining steps:
+
+```
+Run `bivvy run --only=database` to run remaining steps.
 ```
 
 ## Environment
@@ -191,11 +197,10 @@ bivvy status --json
 }
 ```
 
-The top-level keys are `app_name`, `environment`, `active_run`, `steps`, and (only when
-the config declares any `requires:` entries) `requirements`. `active_run` is `null`
+The top-level keys are `app_name`, `environment`, `active_run`, `steps`, and optionally `last_activity`, `workflow`, `workflows`, and `requirements`. `steps` lists the steps in the active workflow in workflow order. `active_run` is `null`
 when idle, or an object with `pid`, `workflow`, `step`, `tree`, `started_at`, and
 `worktree` while a locked step is running. Per-step `last_run` and `duration_ms`
-are only emitted on steps that have run before.
+are only emitted on steps that have recorded state (`duration_ms` is omitted when a step was satisfied by its check without running its command).
 
 When targeting a workflow (`bivvy status <workflow> --json`), a top-level
 `workflow` object is included with `name` and nested `steps` entries (where

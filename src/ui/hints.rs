@@ -8,28 +8,38 @@ pub fn after_successful_run() -> &'static str {
     "Run `bivvy status` to verify setup health."
 }
 
-/// Generate a hint after a failed run with specific failed steps.
-pub fn after_failed_run(failed_steps: &[String]) -> String {
+/// Generate a hint after a failed run, scoping to a named workflow when non-default.
+pub fn after_failed_run_for_workflow(workflow: Option<&str>, failed_steps: &[String]) -> String {
+    let wf_flag = format_workflow_flag(workflow);
     if failed_steps.is_empty() {
-        return "Run `bivvy run` to retry.".to_string();
+        return format!("Run `bivvy run{wf_flag}` to retry.");
     }
     format!(
-        "Fix and re-run: `bivvy run --only={}`",
+        "Fix and re-run: `bivvy run{wf_flag} --only={}`",
         failed_steps.join(",")
     )
 }
 
-/// Generate a hint when all steps are pending (never run).
-pub fn all_steps_pending() -> &'static str {
-    "Run `bivvy run` to start setup."
+/// Generate a hint when all steps in a workflow are pending (never run).
+pub fn all_steps_pending_for_workflow(workflow: Option<&str>) -> String {
+    let wf_flag = format_workflow_flag(workflow);
+    format!("Run `bivvy run{wf_flag}` to start setup.")
 }
 
-/// Generate a hint when some steps are pending.
-pub fn some_steps_pending(pending: &[String]) -> String {
+/// Generate a hint when some steps in a workflow are pending.
+pub fn some_steps_pending_for_workflow(workflow: Option<&str>, pending: &[String]) -> String {
+    let wf_flag = format_workflow_flag(workflow);
     format!(
-        "Run `bivvy run --only={}` to run remaining steps.",
+        "Run `bivvy run{wf_flag} --only={}` to run remaining steps.",
         pending.join(",")
     )
+}
+
+fn format_workflow_flag(workflow: Option<&str>) -> String {
+    match workflow {
+        Some(name) => format!(" -w {name}"),
+        None => String::new(),
+    }
 }
 
 /// Generate a hint after init when the user declines to run.
@@ -57,26 +67,30 @@ mod tests {
 
     #[test]
     fn after_failed_run_with_steps() {
-        let hint = after_failed_run(&["build".to_string(), "deploy".to_string()]);
-        assert!(hint.contains("bivvy run --only=build,deploy"));
+        let hint =
+            after_failed_run_for_workflow(None, &["build".to_string(), "deploy".to_string()]);
+        assert_eq!(hint, "Fix and re-run: `bivvy run --only=build,deploy`");
     }
 
     #[test]
     fn after_failed_run_no_steps() {
-        let hint = after_failed_run(&[]);
-        assert!(hint.contains("bivvy run"));
+        let hint = after_failed_run_for_workflow(None, &[]);
+        assert_eq!(hint, "Run `bivvy run` to retry.");
     }
 
     #[test]
     fn all_pending_hint() {
-        let hint = all_steps_pending();
-        assert!(hint.contains("bivvy run"));
+        let hint = all_steps_pending_for_workflow(None);
+        assert_eq!(hint, "Run `bivvy run` to start setup.");
     }
 
     #[test]
     fn some_pending_hint() {
-        let hint = some_steps_pending(&["setup_db".to_string()]);
-        assert!(hint.contains("bivvy run --only=setup_db"));
+        let hint = some_steps_pending_for_workflow(None, &["setup_db".to_string()]);
+        assert_eq!(
+            hint,
+            "Run `bivvy run --only=setup_db` to run remaining steps."
+        );
     }
 
     #[test]
@@ -91,5 +105,34 @@ mod tests {
         let hint = after_add("bundler");
         assert!(hint.contains("bivvy run --only=bundler"));
         assert!(hint.contains("bivvy list"));
+    }
+
+    #[test]
+    fn workflow_scoped_hints_include_workflow_flag_when_provided() {
+        let failed_steps = vec!["lint-check".to_string(), "build-check".to_string()];
+        assert_eq!(
+            after_failed_run_for_workflow(Some("commit"), &failed_steps),
+            "Fix and re-run: `bivvy run -w commit --only=lint-check,build-check`"
+        );
+        assert_eq!(
+            after_failed_run_for_workflow(None, &failed_steps),
+            "Fix and re-run: `bivvy run --only=lint-check,build-check`"
+        );
+        assert_eq!(
+            after_failed_run_for_workflow(Some("commit"), &[]),
+            "Run `bivvy run -w commit` to retry."
+        );
+        assert_eq!(
+            all_steps_pending_for_workflow(Some("commit")),
+            "Run `bivvy run -w commit` to start setup."
+        );
+        assert_eq!(
+            all_steps_pending_for_workflow(None),
+            "Run `bivvy run` to start setup."
+        );
+        assert_eq!(
+            some_steps_pending_for_workflow(Some("commit"), &["doc-tests".to_string()]),
+            "Run `bivvy run -w commit --only=doc-tests` to run remaining steps."
+        );
     }
 }

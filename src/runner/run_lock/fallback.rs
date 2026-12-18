@@ -24,7 +24,9 @@ pub(super) fn record_cancelled_fallback(project_root: &Path, info: &RunLockInfo)
     let duration = Duration::from_millis(elapsed_ms);
 
     let resolve_for_dir = |dir: &Path| {
-        if let Ok(cfg) = crate::config::load_project_config(dir) {
+        if let Ok(cfg) = crate::config::load_for_run(dir, &info.workflow)
+            .or_else(|_| crate::config::load_project_config(dir))
+        {
             ProjectId::for_config(dir, &cfg)
         } else {
             ProjectId::from_path(dir)
@@ -300,6 +302,45 @@ mod tests {
         assert!(!repo_state_file.exists());
 
         let (loaded, _) = StateStore::load(&folder_id).unwrap();
+        assert_eq!(
+            loaded.get_step("test-suite").map(|s| s.status),
+            Some(PersistedStepStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn record_cancelled_fallback_honors_local_config_tree_mode() {
+        use crate::state::git_tree::test_support::{init_git_dir, CleanupDir};
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+        fs::create_dir_all(temp.path().join(".bivvy")).unwrap();
+        fs::write(
+            temp.path().join(".bivvy/config.yml"),
+            "app_name: demo\nsteps:\n  test-suite:\n    command: \"true\"\nworkflows:\n  commit-check:\n    steps: [test-suite]\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".bivvy/config.local.yml"),
+            "settings:\n  state:\n    mode: tree\n",
+        )
+        .unwrap();
+
+        let repo_id = ProjectId::from_repo(temp.path()).unwrap();
+        let folder_id = ProjectId::from_path(temp.path()).unwrap();
+        assert!(repo_id.is_repo_scoped());
+        let _cleanup_repo = CleanupDir(repo_id.state_dir());
+        let _cleanup_folder = CleanupDir(folder_id.state_dir());
+
+        let info = sample_lock_info(temp.path());
+        record_cancelled_fallback(temp.path(), &info).unwrap();
+
+        let repo_state_file = StateStore::state_file(&repo_id);
+        let folder_state_file = StateStore::state_file(&folder_id);
+        assert!(repo_state_file.exists());
+        assert!(!folder_state_file.exists());
+
+        let (loaded, _) = StateStore::load(&repo_id).unwrap();
         assert_eq!(
             loaded.get_step("test-suite").map(|s| s.status),
             Some(PersistedStepStatus::Cancelled)

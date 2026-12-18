@@ -80,8 +80,7 @@ pub use workflow_resolver::{
     WorkflowTreeItem, WorkflowTreeNode,
 };
 
-// Discovery re-exports
-pub use discovery::{Discovery, WorkflowHeader};
+pub use discovery::{discover_all_workflow_names, Discovery, WorkflowHeader};
 
 // Check type re-exports (new check system)
 pub use crate::checks::{

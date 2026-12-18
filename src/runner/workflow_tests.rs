@@ -6961,3 +6961,163 @@ fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip(
         Some(BlockReasonKind::RequiredStepsNotPassed)
     );
 }
+
+#[test]
+fn record_and_persist_step_result_covers_statuses_history_dry_run_and_missing_project_id() {
+    let temp = TempDir::new().unwrap();
+    let project_id = ProjectId::from_path(temp.path()).unwrap();
+    let mut state = StateStore::new(&project_id);
+
+    let dry_res = StepResult::success("dry-step", Duration::from_millis(12), None, None);
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &dry_res, true);
+    assert!(state.get_step("dry-step").is_none());
+    assert!(!StateStore::state_file(&project_id).exists());
+
+    let skip_res = StepResult::skipped("unexecuted-skip", crate::checks::CheckResult::passed("ok"));
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &skip_res, false);
+    assert!(state.get_step("unexecuted-skip").is_none());
+    assert!(!StateStore::state_file(&project_id).exists());
+
+    let in_mem_only = StepResult::success("mem-only", Duration::from_millis(25), None, None);
+    record_and_persist_step_result(Some(&mut state), None, &in_mem_only, false);
+    assert_eq!(
+        state.get_step("mem-only").unwrap().status,
+        crate::state::StepStatus::Success
+    );
+    assert!(!StateStore::state_file(&project_id).exists());
+
+    let ok_res = StepResult::success("ok-step", Duration::from_millis(40), None, None);
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &ok_res, false);
+
+    let fail_res = StepResult::failure(
+        "fail-step",
+        Duration::from_millis(15),
+        "boom".to_string(),
+        None,
+    );
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &fail_res, false);
+
+    let cancel_res = StepResult::cancelled("cancel-step", Duration::from_millis(5), None, None);
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &cancel_res, false);
+
+    let sat_fresh = StepResult::check_passed("sat-fresh", crate::checks::CheckResult::passed("ok"));
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &sat_fresh, false);
+
+    let past = chrono::Utc::now() - chrono::Duration::hours(2);
+    state.update_step(
+        "sat-history",
+        crate::state::StepState {
+            last_run: Some(past),
+            status: crate::state::StepStatus::Success,
+            duration_ms: Some(99),
+            error: None,
+            watches_hash: None,
+        },
+    );
+    let sat_history =
+        StepResult::check_passed("sat-history", crate::checks::CheckResult::passed("ok"))
+            .with_satisfied_from_history(true);
+    record_and_persist_step_result(Some(&mut state), Some(&project_id), &sat_history, false);
+
+    let (disk, _) = StateStore::load(&project_id).unwrap();
+    assert_eq!(
+        disk.get_step("ok-step").unwrap().status,
+        crate::state::StepStatus::Success
+    );
+    assert_eq!(disk.get_step("ok-step").unwrap().duration_ms, Some(40));
+    assert_eq!(
+        disk.get_step("fail-step").unwrap().status,
+        crate::state::StepStatus::Failed
+    );
+    assert_eq!(
+        disk.get_step("fail-step").unwrap().error.as_deref(),
+        Some("boom")
+    );
+    assert_eq!(
+        disk.get_step("cancel-step").unwrap().status,
+        crate::state::StepStatus::Cancelled
+    );
+    assert_eq!(
+        disk.get_step("sat-fresh").unwrap().status,
+        crate::state::StepStatus::Success
+    );
+    assert_eq!(disk.get_step("sat-fresh").unwrap().duration_ms, None);
+    let hist = disk.get_step("sat-history").unwrap();
+    assert_eq!(hist.status, crate::state::StepStatus::Success);
+    assert_eq!(hist.last_run, Some(past));
+    assert_eq!(hist.duration_ms, Some(99));
+    assert!(disk.latest_activity().unwrap() > past);
+}
+
+#[test]
+fn run_with_progress_persists_satisfied_and_executed_steps_sequential_and_parallel() {
+    for parallel in [false, true] {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("marker.txt"), "done").unwrap();
+
+        let yaml = format!(
+            r#"
+settings:
+  parallel: {parallel}
+  max_parallel: 2
+workflows:
+  default:
+    steps: [sat-step, run-step]
+"#
+        );
+        let config: BivvyConfig = serde_yaml::from_str(&yaml).unwrap();
+
+        let mut steps = HashMap::new();
+        steps.insert(
+            "sat-step".to_string(),
+            make_step_with_check(
+                "sat-step",
+                "rustc --version",
+                Some(crate::checks::Check::Presence {
+                    name: None,
+                    target: Some("marker.txt".to_string()),
+                    kind: Some(crate::checks::PresenceKind::File),
+                    command: None,
+                }),
+            ),
+        );
+        steps.insert(
+            "run-step".to_string(),
+            make_step("run-step", "rustc --version", vec![]),
+        );
+
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        let mut runner =
+            WorkflowRunner::new(&config, steps).with_state_project_id(project_id.clone());
+        let options = RunOptions::default();
+        let ctx = InterpolationContext::new();
+
+        let result = runner
+            .run_with_progress(
+                &RunContext {
+                    options: &options,
+                    interpolation: &ctx,
+                    project_root: temp.path(),
+                    base_env: &HashMap::new(),
+                    process_env: &HashMap::new(),
+                },
+                None,
+                Some(&mut state),
+                |_| {},
+            )
+            .unwrap();
+        assert!(result.success);
+
+        let (disk, _) = StateStore::load(&project_id).unwrap();
+        assert_eq!(
+            disk.get_step("sat-step").unwrap().status,
+            crate::state::StepStatus::Success
+        );
+        assert_eq!(
+            disk.get_step("run-step").unwrap().status,
+            crate::state::StepStatus::Success
+        );
+        assert!(disk.latest_activity().is_some());
+    }
+}

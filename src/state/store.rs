@@ -28,6 +28,10 @@ pub struct StateStore {
     /// State for each step.
     pub steps: HashMap<String, StepState>,
 
+    /// Most recent recorded run or check activity across the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<DateTime<Utc>>,
+
     #[serde(skip)]
     dirty_steps: HashSet<String>,
 
@@ -36,6 +40,12 @@ pub struct StateStore {
 
     #[serde(skip)]
     cleared_all: bool,
+
+    #[serde(skip)]
+    activity_dirty: bool,
+
+    #[serde(skip)]
+    migrated: bool,
 }
 
 /// Project information stored in state.
@@ -115,9 +125,12 @@ impl StateStore {
                 name: project_id.name().to_string(),
             },
             steps: HashMap::new(),
+            last_activity: None,
             dirty_steps: HashSet::new(),
             cleared_steps: HashSet::new(),
             cleared_all: false,
+            activity_dirty: false,
+            migrated: false,
         }
     }
 
@@ -186,9 +199,14 @@ impl StateStore {
     /// Returns baseline migrations extracted from v1 `watches_hash` fields.
     /// The caller should apply these to the `SnapshotStore`.
     fn migrate(&mut self) -> Vec<BaselineMigration> {
-        let mut baselines = Vec::new();
+        let baselines = self.migrate_v1_watches_hashes();
+        self.version = Self::CURRENT_VERSION;
+        self.migrated = true;
+        baselines
+    }
 
-        // v1 → v2: Extract watches_hash from steps into baseline migrations
+    fn migrate_v1_watches_hashes(&mut self) -> Vec<BaselineMigration> {
+        let mut baselines = Vec::new();
         if self.version < 2 {
             for (step_name, step_state) in &mut self.steps {
                 if let Some(hash) = step_state.watches_hash.take() {
@@ -199,24 +217,27 @@ impl StateStore {
                 }
             }
         }
-
-        // v2 → v3: Drop runs, last_run, last_workflow fields.
-        // These fields are simply ignored during deserialization (they're
-        // no longer in the struct). The migration just bumps the version
-        // so the cleaned state is written on next save.
-
-        self.version = Self::CURRENT_VERSION;
         baselines
     }
 
     /// Save state to disk using an exclusive file lock and atomic write.
     pub fn save(&mut self, project_id: &ProjectId) -> crate::error::Result<()> {
+        let path = Self::state_file(project_id);
+        if !self.cleared_all
+            && self.dirty_steps.is_empty()
+            && self.cleared_steps.is_empty()
+            && !self.activity_dirty
+            && !self.migrated
+            && path.exists()
+        {
+            return Ok(());
+        }
+
         let dir = Self::state_dir(project_id);
         fs::create_dir_all(&dir)?;
 
         let _lock = crate::sys::FileLock::lock_exclusive(&dir.join("state.lock"))?;
 
-        let path = Self::state_file(project_id);
         let merged = if !self.cleared_all && path.exists() {
             match fs::read_to_string(&path)
                 .ok()
@@ -233,6 +254,12 @@ impl StateStore {
                         if let Some(step_state) = self.steps.get(step) {
                             disk.steps.insert(step.clone(), step_state.clone());
                         }
+                    }
+                    if self.activity_dirty {
+                        disk.last_activity = match (disk.last_activity, self.last_activity) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
                     }
                     disk
                 }
@@ -252,9 +279,12 @@ impl StateStore {
 
         self.steps = merged.steps;
         self.version = merged.version;
+        self.last_activity = merged.last_activity;
         self.dirty_steps.clear();
         self.cleared_steps.clear();
         self.cleared_all = false;
+        self.activity_dirty = false;
+        self.migrated = false;
 
         Ok(())
     }
@@ -291,8 +321,9 @@ impl StateStore {
         duration: std::time::Duration,
         error: Option<String>,
     ) {
+        let now = Utc::now();
         let state = StepState {
-            last_run: Some(Utc::now()),
+            last_run: Some(now),
             status,
             duration_ms: Some(duration.as_millis() as u64),
             error: if status == StepStatus::Failed {
@@ -305,6 +336,56 @@ impl StateStore {
         self.cleared_steps.remove(step);
         self.dirty_steps.insert(step.to_string());
         self.steps.insert(step.to_string(), state);
+        self.record_activity(now);
+    }
+
+    /// Record a step whose satisfaction check passed without executing its command.
+    ///
+    /// When `from_history` is true (satisfied only because a prior run was within
+    /// the step's `rerun_window`), an existing successful `last_run` timestamp is
+    /// preserved so the rerun window does not slide indefinitely, while project
+    /// `last_activity` still advances to the current run.
+    pub fn record_step_satisfied(&mut self, step: &str, from_history: bool) {
+        let now = Utc::now();
+        self.record_activity(now);
+
+        let keep_existing_timestamp = from_history
+            && self
+                .steps
+                .get(step)
+                .is_some_and(|s| s.status == StepStatus::Success && s.last_run.is_some());
+
+        if keep_existing_timestamp {
+            return;
+        }
+
+        let state = StepState {
+            last_run: Some(now),
+            status: StepStatus::Success,
+            duration_ms: None,
+            error: None,
+            watches_hash: None,
+        };
+        self.cleared_steps.remove(step);
+        self.dirty_steps.insert(step.to_string());
+        self.steps.insert(step.to_string(), state);
+    }
+
+    fn record_activity(&mut self, timestamp: DateTime<Utc>) {
+        self.last_activity = Some(match self.last_activity {
+            Some(prev) => prev.max(timestamp),
+            None => timestamp,
+        });
+        self.activity_dirty = true;
+    }
+
+    /// Return the most recent activity timestamp across project runs and steps.
+    pub fn latest_activity(&self) -> Option<DateTime<Utc>> {
+        let step_max = self.steps.values().filter_map(|s| s.last_run).max();
+        match (self.last_activity, step_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Check if a step has been run successfully.
@@ -332,6 +413,8 @@ impl StateStore {
         self.dirty_steps.clear();
         self.cleared_steps.clear();
         self.cleared_all = true;
+        self.activity_dirty = false;
+        self.last_activity = None;
         self.steps.clear();
     }
 
@@ -840,5 +923,179 @@ runs:
         let passed = reloaded.get_step("test-suite").unwrap();
         assert_eq!(passed.status, StepStatus::Success);
         assert_eq!(passed.error, None);
+    }
+
+    #[test]
+    fn record_step_satisfied_records_success_and_advances_activity() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut state = StateStore::new(&project);
+        state.record_step_result_with_error(
+            "clippy",
+            StepStatus::Failed,
+            std::time::Duration::from_millis(200),
+            Some("missing component".to_string()),
+        );
+        state.save(&project).unwrap();
+
+        let (mut loaded, _) = StateStore::load(&project).unwrap();
+        loaded.record_step_satisfied("clippy", false);
+        loaded.save(&project).unwrap();
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        let step = reloaded.get_step("clippy").unwrap();
+        assert_eq!(step.status, StepStatus::Success);
+        assert_eq!(step.duration_ms, None);
+        assert_eq!(step.error, None);
+        assert!(step.last_run.is_some());
+        assert!(reloaded.latest_activity().is_some());
+    }
+
+    #[test]
+    fn record_step_satisfied_from_history_preserves_last_run_and_updates_activity() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+        let past = Utc::now() - chrono::Duration::hours(2);
+
+        let mut state = StateStore::new(&project);
+        state.update_step(
+            "deps",
+            StepState {
+                last_run: Some(past),
+                status: StepStatus::Success,
+                duration_ms: Some(250),
+                error: None,
+                watches_hash: None,
+            },
+        );
+        state.save(&project).unwrap();
+
+        let (mut loaded, _) = StateStore::load(&project).unwrap();
+        loaded.record_step_satisfied("deps", true);
+        loaded.save(&project).unwrap();
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        let step = reloaded.get_step("deps").unwrap();
+        assert_eq!(step.status, StepStatus::Success);
+        assert_eq!(step.last_run, Some(past));
+        assert_eq!(step.duration_ms, Some(250));
+        let activity = reloaded.latest_activity().unwrap();
+        assert!(activity > past);
+    }
+
+    #[test]
+    fn save_persists_schema_migration_without_dirty_steps() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let state_dir = StateStore::state_dir(&project);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state_file = state_dir.join("state.yml");
+        std::fs::write(
+            &state_file,
+            r#"version: 2
+project:
+  path: /tmp/test
+  name: test
+steps:
+  build:
+    last_run: "2026-04-25T10:00:00Z"
+    status: Success
+    duration_ms: 1500
+runs: []
+"#,
+        )
+        .unwrap();
+
+        let (mut loaded, _) = StateStore::load(&project).unwrap();
+        assert_eq!(loaded.version, StateStore::CURRENT_VERSION);
+        loaded.save(&project).unwrap();
+
+        let raw = std::fs::read_to_string(&state_file).unwrap();
+        assert!(
+            raw.contains("version: 3"),
+            "expected migrated v3 on disk:\n{raw}"
+        );
+    }
+
+    #[test]
+    fn save_skips_write_when_unchanged_and_file_exists() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut initial = StateStore::new(&project);
+        initial.record_step_result(
+            "alpha",
+            StepStatus::Success,
+            std::time::Duration::from_millis(50),
+        );
+        initial.save(&project).unwrap();
+
+        let (mut unchanged, _) = StateStore::load(&project).unwrap();
+
+        let (mut other_writer, _) = StateStore::load(&project).unwrap();
+        other_writer.record_step_result(
+            "beta",
+            StepStatus::Success,
+            std::time::Duration::from_millis(75),
+        );
+        other_writer.save(&project).unwrap();
+
+        let state_file = StateStore::state_file(&project);
+        let before = std::fs::read_to_string(&state_file).unwrap();
+        unchanged.save(&project).unwrap();
+        let after = std::fs::read_to_string(&state_file).unwrap();
+
+        assert_eq!(after, before);
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        assert!(reloaded.get_step("alpha").is_some());
+        assert!(reloaded.get_step("beta").is_some());
+    }
+
+    #[test]
+    fn save_creates_file_when_missing_even_with_no_steps() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+        let state_file = StateStore::state_file(&project);
+        assert!(!state_file.exists());
+
+        let mut state = StateStore::new(&project);
+        state.save(&project).unwrap();
+
+        assert!(state_file.exists());
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        assert!(reloaded.steps.is_empty());
+    }
+
+    #[test]
+    fn save_merges_last_activity_keeping_latest_timestamp() {
+        let temp = TempDir::new().unwrap();
+        let project = ProjectId::from_path(temp.path()).unwrap();
+
+        let mut seed = StateStore::new(&project);
+        seed.save(&project).unwrap();
+
+        let (mut older_writer, _) = StateStore::load(&project).unwrap();
+        let (mut newer_writer, _) = StateStore::load(&project).unwrap();
+
+        older_writer.record_step_satisfied("older-step", false);
+        let older_ts = older_writer.latest_activity().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        newer_writer.record_step_satisfied("newer-step", false);
+        let newer_ts = newer_writer.latest_activity().unwrap();
+        assert!(newer_ts > older_ts);
+
+        newer_writer.save(&project).unwrap();
+        older_writer.save(&project).unwrap();
+
+        assert_eq!(older_writer.latest_activity(), Some(newer_ts));
+
+        let (reloaded, _) = StateStore::load(&project).unwrap();
+        assert_eq!(reloaded.latest_activity(), Some(newer_ts));
+        assert!(reloaded.get_step("older-step").is_some());
+        assert!(reloaded.get_step("newer-step").is_some());
     }
 }

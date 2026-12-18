@@ -88,6 +88,7 @@ pub struct WorkflowRunner<'a> {
     pub(super) steps: HashMap<String, ResolvedStep>,
     pub(super) snapshot_store: SnapshotStore,
     pub(super) tree_result_store: Option<TreeResultStore>,
+    pub(super) state_project_id: Option<ProjectId>,
 }
 
 /// Result of running a workflow.
@@ -185,6 +186,7 @@ impl<'a> WorkflowRunner<'a> {
             steps,
             snapshot_store: SnapshotStore::empty(),
             tree_result_store: None,
+            state_project_id: None,
         }
     }
 
@@ -199,12 +201,19 @@ impl<'a> WorkflowRunner<'a> {
             steps,
             snapshot_store,
             tree_result_store: None,
+            state_project_id: None,
         }
     }
 
     /// Attach a shared repo-scoped tree result store for `settings.state.mode: tree`.
     pub fn with_tree_result_store(mut self, store: TreeResultStore) -> Self {
         self.tree_result_store = Some(store);
+        self
+    }
+
+    /// Attach the project identifier used to persist step state incrementally after each step.
+    pub fn with_state_project_id(mut self, project_id: ProjectId) -> Self {
+        self.state_project_id = Some(project_id);
         self
     }
 
@@ -401,6 +410,13 @@ impl<'a> WorkflowRunner<'a> {
                     });
                     if let Some(ref mut state_store) = state {
                         record_step_state(step, step_name, &fail_result, state_store, project_root);
+                        if !options.dry_run {
+                            persist_step_state(
+                                state_store,
+                                self.state_project_id.as_ref(),
+                                step_name,
+                            );
+                        }
                     }
                     all_success = false;
                     failed_steps.insert(step_name.clone());
@@ -433,6 +449,13 @@ impl<'a> WorkflowRunner<'a> {
                             name: step_name,
                             result: &skip_result,
                         });
+                        record_and_persist_satisfied(
+                            state.as_deref_mut(),
+                            self.state_project_id.as_ref(),
+                            step_name,
+                            false,
+                            options.dry_run,
+                        );
                         results.push(skip_result);
                         continue;
                     }
@@ -452,6 +475,13 @@ impl<'a> WorkflowRunner<'a> {
                             name: step_name,
                             result: &skip_result,
                         });
+                        record_and_persist_satisfied(
+                            state.as_deref_mut(),
+                            self.state_project_id.as_ref(),
+                            step_name,
+                            false,
+                            options.dry_run,
+                        );
                         results.push(skip_result);
                         continue;
                     }
@@ -522,6 +552,9 @@ impl<'a> WorkflowRunner<'a> {
 
             if let Some(ref mut state_store) = state {
                 record_step_state(step, step_name, &result, state_store, project_root);
+                if !options.dry_run {
+                    persist_step_state(state_store, self.state_project_id.as_ref(), step_name);
+                }
             }
 
             record_step_tree_outcome(
@@ -701,6 +734,78 @@ pub(super) fn record_step_state(
         result.duration,
         result.error.clone(),
     );
+}
+
+pub(super) fn persist_step_state(
+    state_store: &mut StateStore,
+    project_id: Option<&ProjectId>,
+    step_name: &str,
+) {
+    if let Some(pid) = project_id {
+        if let Err(err) = state_store.save(pid) {
+            warn!("Failed to persist step state for '{}': {}", step_name, err);
+        }
+    }
+}
+
+pub(super) fn record_and_persist_satisfied(
+    state: Option<&mut StateStore>,
+    project_id: Option<&ProjectId>,
+    step_name: &str,
+    from_history: bool,
+    dry_run: bool,
+) {
+    if dry_run {
+        return;
+    }
+    let Some(state_store) = state else {
+        return;
+    };
+    state_store.record_step_satisfied(step_name, from_history);
+    persist_step_state(state_store, project_id, step_name);
+}
+
+/// Record a UI-executed or satisfied step result into `state` and flush to disk
+/// when a `ProjectId` is attached, so partial runs survive interruptions.
+pub(super) fn record_and_persist_step_result(
+    state: Option<&mut StateStore>,
+    project_id: Option<&ProjectId>,
+    result: &StepResult,
+    dry_run: bool,
+) {
+    if dry_run {
+        return;
+    }
+    if result.was_check_passed() {
+        record_and_persist_satisfied(
+            state,
+            project_id,
+            &result.name,
+            result.satisfied_from_history,
+            dry_run,
+        );
+        return;
+    }
+    if !result.actually_executed() {
+        return;
+    }
+    let Some(state_store) = state else {
+        return;
+    };
+
+    let status = match result.status() {
+        StepStatus::Completed => crate::state::StepStatus::Success,
+        StepStatus::Failed => crate::state::StepStatus::Failed,
+        StepStatus::Cancelled => crate::state::StepStatus::Cancelled,
+        _ => crate::state::StepStatus::NeverRun,
+    };
+    state_store.record_step_result_with_error(
+        &result.name,
+        status,
+        result.duration,
+        result.error.clone(),
+    );
+    persist_step_state(state_store, project_id, &result.name);
 }
 
 #[cfg(test)]

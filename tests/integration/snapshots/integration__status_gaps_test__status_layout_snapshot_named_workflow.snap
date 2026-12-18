@@ -1,0 +1,18 @@
+---
+source: tests/integration/status_gaps_test.rs
+expression: rendered
+---
+
+  ⛺ LayoutDemo — Status
+
+  Environment: development (default)
+
+  Last activity: <time>
+
+  Workflow: ci
+
+  Steps:
+    ✓ lint                 <dur>
+    ◌ test-suite
+
+  💡 Run `bivvy run -w ci --only=test-suite` to run remaining steps.

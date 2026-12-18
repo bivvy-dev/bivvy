@@ -10,6 +10,20 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 
+const AMBIENT_ENV_DETECT_VARS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "JENKINS_URL",
+    "BUILDKITE",
+    "TRAVIS",
+    "TF_BUILD",
+    "CODESPACES",
+    "GITPOD_WORKSPACE_ID",
+    "DOCKER_CONTAINER",
+];
+
 pub fn bivvy_cmd(project: &Path, home: &Path) -> Command {
     let mut cmd = Command::cargo_bin("bivvy").unwrap();
     cmd.current_dir(project)
@@ -20,14 +34,17 @@ pub fn bivvy_cmd(project: &Path, home: &Path) -> Command {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"));
+    for var in AMBIENT_ENV_DETECT_VARS {
+        cmd.env_remove(var);
+    }
     cmd
 }
 
 #[cfg(unix)]
 pub fn spawn_bivvy_run(project: &Path, home: &Path, args: &[&str]) -> Child {
     let bin = assert_cmd::cargo::cargo_bin("bivvy");
-    StdCommand::new(bin)
-        .args(args)
+    let mut cmd = StdCommand::new(bin);
+    cmd.args(args)
         .current_dir(project)
         .env("HOME", home)
         .env("NO_COLOR", "1")
@@ -38,9 +55,11 @@ pub fn spawn_bivvy_run(project: &Path, home: &Path, args: &[&str]) -> Child {
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn bivvy")
+        .stderr(Stdio::piped());
+    for var in AMBIENT_ENV_DETECT_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.spawn().expect("failed to spawn bivvy")
 }
 
 pub fn run_git(dir: &Path, home: &Path, args: &[&str]) -> String {

@@ -111,22 +111,7 @@ impl RunLockGuard {
         let worktree = project_root
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
-        let tree = capture_starting_tree(project_root);
         let lock_id = generate_lock_id();
-
-        let info = RunLockInfo {
-            pid: std::process::id(),
-            workflow: workflow.to_string(),
-            step: step.to_string(),
-            tree,
-            started_at: Utc::now(),
-            worktree,
-            child_pid: None,
-            child_pgid: None,
-            log_path,
-            lock_id,
-            tearing_down: false,
-        };
 
         for attempt in 0..LOCK_ACQUIRE_ATTEMPTS {
             let os_file = match OpenOptions::new()
@@ -154,6 +139,21 @@ impl RunLockGuard {
                         unlock_file_logged(&os_file, &os_path);
                         continue;
                     }
+
+                    let tree = capture_starting_tree(project_root);
+                    let info = RunLockInfo {
+                        pid: std::process::id(),
+                        workflow: workflow.to_string(),
+                        step: step.to_string(),
+                        tree,
+                        started_at: Utc::now(),
+                        worktree,
+                        child_pid: None,
+                        child_pgid: None,
+                        log_path,
+                        lock_id,
+                        tearing_down: false,
+                    };
 
                     let signal_guard = CancelSignalGuard::install();
                     if let Err(err) = write_lock_info_atomic(&path, &info) {

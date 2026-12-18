@@ -15,7 +15,7 @@ use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, EventBus};
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
-use crate::state::TreeResultStore;
+use crate::state::{ProjectId, StateStore, TreeResultStore};
 use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
 use crate::ui::theme::BivvyTheme;
 use crate::ui::{OutputMode, UserInterface};
@@ -49,7 +49,10 @@ use super::tree_cache::{
     evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
     PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
-use super::workflow::{RunChannels, RunContext, RunInputs, WorkflowResult, WorkflowRunner};
+use super::workflow::{
+    record_and_persist_step_result, RunChannels, RunContext, RunInputs, WorkflowResult,
+    WorkflowRunner,
+};
 
 /// Bundled immutable arguments for [`WorkflowRunner::run_with_ui_parallel`].
 pub(super) struct ParallelUiRun<'a> {
@@ -185,6 +188,8 @@ struct ActionStores<'a> {
     snapshot_store: &'a mut SnapshotStore,
     satisfaction_cache: &'a mut SatisfactionCache,
     tree_result_store: &'a mut Option<TreeResultStore>,
+    state: Option<&'a mut StateStore>,
+    state_project_id: Option<&'a ProjectId>,
 }
 
 impl ParallelRunState {
@@ -249,6 +254,13 @@ impl ParallelRunState {
                     env.dry_run,
                 );
 
+                record_and_persist_step_result(
+                    stores.state.as_deref_mut(),
+                    stores.state_project_id,
+                    &result,
+                    env.dry_run,
+                );
+
                 self.reports_by_name.insert(
                     step_name.clone(),
                     build_completed_report(
@@ -269,6 +281,12 @@ impl ParallelRunState {
                 match category {
                     SkipCategory::Satisfied => {
                         self.satisfied_steps.insert(step_name.to_string());
+                        record_and_persist_step_result(
+                            stores.state.as_deref_mut(),
+                            stores.state_project_id,
+                            &result,
+                            env.dry_run,
+                        );
                         self.reports_by_name.insert(
                             step_name.clone(),
                             build_skipped_report(
@@ -334,6 +352,12 @@ impl ParallelRunState {
                                 &result,
                                 env.dry_run,
                             );
+                            record_and_persist_step_result(
+                                stores.state.as_deref_mut(),
+                                stores.state_project_id,
+                                &result,
+                                env.dry_run,
+                            );
                         }
                         self.reports_by_name.insert(
                             step_name.clone(),
@@ -358,6 +382,12 @@ impl ParallelRunState {
                     env.tree_session.as_ref(),
                     stores.tree_result_store,
                     self.slot_prepared_tree[idx].as_ref(),
+                    &result,
+                    env.dry_run,
+                );
+                record_and_persist_step_result(
+                    stores.state.as_deref_mut(),
+                    stores.state_project_id,
                     &result,
                     env.dry_run,
                 );
@@ -430,6 +460,12 @@ impl ParallelRunState {
                     &result,
                     env.dry_run,
                 );
+                record_and_persist_step_result(
+                    stores.state.as_deref_mut(),
+                    stores.state_project_id,
+                    &result,
+                    env.dry_run,
+                );
                 self.reports_by_name.insert(
                     step_name.clone(),
                     build_failed_report(
@@ -452,6 +488,12 @@ impl ParallelRunState {
                 if let Some(lock_id) = result.cancel_lock_id.clone() {
                     self.cancel_lock_ids.push(lock_id);
                 }
+                record_and_persist_step_result(
+                    stores.state.as_deref_mut(),
+                    stores.state_project_id,
+                    &result,
+                    env.dry_run,
+                );
                 self.reports_by_name.insert(
                     step_name.clone(),
                     build_cancelled_report(
@@ -517,6 +559,8 @@ struct CompletionCtx<'a, 'env> {
     snapshot_store: &'a mut SnapshotStore,
     satisfaction_cache: &'a mut SatisfactionCache,
     tree_result_store: &'a mut Option<TreeResultStore>,
+    state: Option<&'a mut StateStore>,
+    state_project_id: Option<&'a ProjectId>,
     workflow_display: &'a mut dyn WorkflowDisplay,
     event_bus: &'a mut EventBus,
 }
@@ -539,6 +583,8 @@ impl CompletionCtx<'_, '_> {
                 snapshot_store: self.snapshot_store,
                 satisfaction_cache: self.satisfaction_cache,
                 tree_result_store: self.tree_result_store,
+                state: self.state.as_deref_mut(),
+                state_project_id: self.state_project_id,
             },
         );
         self.scheduler.mark_done(idx);
@@ -547,6 +593,23 @@ impl CompletionCtx<'_, '_> {
             total,
             self.env.start.elapsed(),
         );
+    }
+}
+
+fn worker_message_priority(msg: &UiWorkerMessage) -> u8 {
+    match msg {
+        UiWorkerMessage::Waiting { .. } => 0,
+        UiWorkerMessage::Done(done)
+            if done.panicked
+                || matches!(
+                    done.outcome,
+                    Err(BivvyError::RunLocked { .. }) | Err(BivvyError::SlotUnavailable { .. })
+                )
+                || matches!(&done.outcome, Ok(res) if res.status() == StepStatus::Cancelled) =>
+        {
+            1
+        }
+        UiWorkerMessage::Done(_) => 2,
     }
 }
 
@@ -828,6 +891,8 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                         snapshot_store: comp.snapshot_store,
                         satisfaction_cache: comp.satisfaction_cache,
                         tree_result_store: comp.tree_result_store,
+                        state: comp.state.as_deref_mut(),
+                        state_project_id: comp.state_project_id,
                     },
                 );
                 comp.scheduler.mark_done(done.idx);
@@ -850,6 +915,8 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                         snapshot_store: comp.snapshot_store,
                         satisfaction_cache: comp.satisfaction_cache,
                         tree_result_store: comp.tree_result_store,
+                        state: comp.state.as_deref_mut(),
+                        state_project_id: comp.state_project_id,
                     },
                 );
                 comp.scheduler.mark_done(done.idx);
@@ -1108,7 +1175,7 @@ impl<'a> WorkflowRunner<'a> {
         } = *ctx;
         let RunInputs {
             mut gap_checker,
-            state,
+            mut state,
             satisfaction_cache,
         } = inputs;
         let RunChannels {
@@ -1150,6 +1217,7 @@ impl<'a> WorkflowRunner<'a> {
         };
         let snapshot_store = &mut self.snapshot_store;
         let tree_result_store = &mut self.tree_result_store;
+        let state_project_id = self.state_project_id.as_ref();
         let global_after_always = self.config.settings.defaults.after_always;
         let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
         let state_settings = &self.config.settings.state;
@@ -1330,6 +1398,8 @@ impl<'a> WorkflowRunner<'a> {
                                     snapshot_store,
                                     satisfaction_cache,
                                     tree_result_store,
+                                    state: state.as_deref_mut(),
+                                    state_project_id,
                                 },
                             );
                             scheduler.mark_done(idx);
@@ -1363,6 +1433,8 @@ impl<'a> WorkflowRunner<'a> {
                         snapshot_store,
                         satisfaction_cache,
                         tree_result_store,
+                        state: state.as_deref_mut(),
+                        state_project_id,
                         workflow_display,
                         event_bus,
                     };
@@ -1410,6 +1482,7 @@ impl<'a> WorkflowRunner<'a> {
                 while let Ok(more) = rx.try_recv() {
                     message_batch.push(more);
                 }
+                message_batch.sort_by_key(worker_message_priority);
 
                 {
                     let mut comp = CompletionCtx {
@@ -1420,6 +1493,8 @@ impl<'a> WorkflowRunner<'a> {
                         snapshot_store,
                         satisfaction_cache,
                         tree_result_store,
+                        state: state.as_deref_mut(),
+                        state_project_id,
                         workflow_display,
                         event_bus,
                     };
@@ -1516,5 +1591,118 @@ impl<'a> WorkflowRunner<'a> {
             step_reports,
             has_blocked_steps: run_state.has_blocked_steps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_done(idx: usize, outcome: Result<StepResult>, panicked: bool) -> UiWorkerMessage {
+        UiWorkerMessage::Done(Box::new(UiWorkerOutcome {
+            idx,
+            outcome,
+            elapsed: Duration::from_millis(5),
+            panicked,
+        }))
+    }
+
+    #[test]
+    fn worker_message_priority_ranks_waiting_before_fatal_before_normal() {
+        let normal_ok = make_done(
+            0,
+            Ok(StepResult::success(
+                "ok",
+                Duration::from_millis(10),
+                Some(0),
+                None,
+            )),
+            false,
+        );
+        let normal_fail = make_done(
+            1,
+            Ok(StepResult::failure(
+                "fail",
+                Duration::from_millis(10),
+                "boom".to_string(),
+                None,
+            )),
+            false,
+        );
+        let waiting = UiWorkerMessage::Waiting {
+            step_name: "heavy".to_string(),
+            reason: "slots".to_string(),
+            detail: "waiting".to_string(),
+        };
+        let run_locked = make_done(
+            2,
+            Err(BivvyError::RunLocked {
+                step: "other".to_string(),
+                workflow: "default".to_string(),
+                pid: 42,
+            }),
+            false,
+        );
+        let slot_unavail = make_done(
+            3,
+            Err(BivvyError::SlotUnavailable {
+                message: "no slot".to_string(),
+            }),
+            false,
+        );
+        let cancelled = make_done(
+            4,
+            Ok(StepResult::cancelled(
+                "cancel",
+                Duration::from_millis(5),
+                None,
+                None,
+            )),
+            false,
+        );
+        let panicked = make_done(
+            5,
+            Err(BivvyError::StepExecutionError {
+                step: "panic".to_string(),
+                message: "panicked".to_string(),
+            }),
+            true,
+        );
+
+        assert_eq!(worker_message_priority(&waiting), 0);
+        assert_eq!(worker_message_priority(&run_locked), 1);
+        assert_eq!(worker_message_priority(&slot_unavail), 1);
+        assert_eq!(worker_message_priority(&cancelled), 1);
+        assert_eq!(worker_message_priority(&panicked), 1);
+        assert_eq!(worker_message_priority(&normal_ok), 2);
+        assert_eq!(worker_message_priority(&normal_fail), 2);
+
+        let mut batch = [
+            normal_fail,
+            waiting,
+            slot_unavail,
+            normal_ok,
+            run_locked,
+            cancelled,
+        ];
+        batch.sort_by_key(worker_message_priority);
+        let priorities: Vec<u8> = batch.iter().map(worker_message_priority).collect();
+        assert_eq!(priorities, [0, 1, 1, 1, 2, 2]);
+        assert!(matches!(
+            &batch[0],
+            UiWorkerMessage::Waiting { step_name, .. } if step_name == "heavy"
+        ));
+        assert!(matches!(
+            &batch[1],
+            UiWorkerMessage::Done(done) if matches!(done.outcome, Err(BivvyError::SlotUnavailable { .. }))
+        ));
+        assert!(matches!(
+            &batch[2],
+            UiWorkerMessage::Done(done) if matches!(done.outcome, Err(BivvyError::RunLocked { .. }))
+        ));
+        assert!(matches!(
+            &batch[3],
+            UiWorkerMessage::Done(done) if matches!(&done.outcome, Ok(res) if res.status() == StepStatus::Cancelled)
+        ));
     }
 }

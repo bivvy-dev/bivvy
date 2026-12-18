@@ -10,8 +10,9 @@ use serde_json::json;
 
 use crate::cli::args::StatusArgs;
 use crate::config::{
-    any_workflow_has_includes, build_workflow_tree, load_config, load_for_run,
-    load_included_workflow_files, load_project_config, WorkflowTreeItem, WorkflowTreeNode,
+    any_workflow_has_includes, build_workflow_tree, discover_all_workflow_names, load_config,
+    load_for_run, load_included_workflow_files, load_merged_config, load_project_config,
+    BivvyConfig, WorkflowTreeItem, WorkflowTreeNode,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -120,62 +121,35 @@ impl StatusCommand {
     fn execute_json(
         &self,
         ui: &mut dyn UserInterface,
-        config: &crate::config::BivvyConfig,
+        config: &BivvyConfig,
         state: &StateStore,
         resolved_env: &ResolvedEnvironment,
         active_run: Option<&RunLockInfo>,
+        scope: &StatusScope,
     ) -> Result<CommandResult> {
         let app_name = config.app_name.as_deref().unwrap_or("Bivvy Setup");
+        let scope_steps = scope.ordered_steps();
 
-        // Build step statuses
-        let step_names: Vec<&String> = if let Some(ref step_name) = self.args.step {
-            if config.steps.contains_key(step_name) {
-                vec![step_name]
-            } else {
-                let err = json!({ "error": format!("Unknown step: {}", step_name) });
-                ui.message(
-                    &serde_json::to_string_pretty(&err)
-                        .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?,
-                );
-                return Ok(CommandResult::failure(1));
-            }
-        } else {
-            config.steps.keys().collect()
-        };
-
-        let steps: Vec<serde_json::Value> = step_names
+        let steps: Vec<serde_json::Value> = scope_steps
             .iter()
             .map(|name| step_status_json(name, config, state, resolved_env))
             .collect();
 
-        let effective_workflow = self.args.effective_workflow();
-        let workflow_json = if self.args.step.is_none() {
-            if let Some(workflow_name) = effective_workflow {
-                let Some(tree) = build_workflow_tree(config, workflow_name) else {
-                    let err = json!({ "error": format!("Unknown workflow: {}", workflow_name) });
-                    ui.message(
-                        &serde_json::to_string_pretty(&err)
-                            .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?,
-                    );
-                    return Ok(CommandResult::failure(1));
-                };
-                Some(workflow_tree_status_json(
-                    &tree,
-                    config,
-                    state,
-                    resolved_env,
-                    true,
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
+        let workflow_json = match scope {
+            StatusScope::Workflow { tree, .. } => Some(workflow_tree_status_json(
+                tree,
+                config,
+                state,
+                resolved_env,
+                true,
+            )),
+            _ => None,
         };
 
         let workflows_json = if self.args.step.is_none()
-            && effective_workflow.is_none()
-            && any_workflow_has_includes(config)
+            && self.args.effective_workflow().is_none()
+            && (any_workflow_has_includes(config)
+                || matches!(scope, StatusScope::MultipleWorkflows { .. }))
         {
             let mut names: Vec<&String> = config.workflows.keys().collect();
             names.sort();
@@ -189,39 +163,7 @@ impl StatusCommand {
             None
         };
 
-        // Build requirements
-        let all_reqs: HashSet<String> = config
-            .steps
-            .values()
-            .flat_map(|s| s.requires.iter().cloned())
-            .collect();
-
-        let requirements: Vec<serde_json::Value> = if !all_reqs.is_empty() {
-            let probe = EnvironmentProbe::run();
-            let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
-            let mut gap_checker = GapChecker::new(&req_registry, &probe, &self.project_root);
-
-            let mut sorted_reqs: Vec<&str> = all_reqs.iter().map(|s| s.as_str()).collect();
-            sorted_reqs.sort();
-
-            sorted_reqs
-                .iter()
-                .map(|req_name| {
-                    let status = gap_checker.check_one(req_name);
-                    let (status_str, detail) = json_requirement_status(&status);
-                    let mut obj = json!({
-                        "name": req_name,
-                        "status": status_str,
-                    });
-                    if let Some(d) = detail {
-                        obj["detail"] = json!(d);
-                    }
-                    obj
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let requirements = self.collect_requirements_json(config, &scope_steps);
 
         let active_run_json = match active_run {
             Some(info) => json!({
@@ -245,6 +187,10 @@ impl StatusCommand {
             "steps": steps,
         });
 
+        if let Some(last_ts) = state.latest_activity() {
+            output["last_activity"] = json!(last_ts.to_rfc3339());
+        }
+
         if let Some(wf) = workflow_json {
             output["workflow"] = wf;
         }
@@ -262,6 +208,217 @@ impl StatusCommand {
         ui.message(&json_str);
 
         Ok(CommandResult::success())
+    }
+
+    fn collect_requirements_json(
+        &self,
+        config: &BivvyConfig,
+        step_names: &[String],
+    ) -> Vec<serde_json::Value> {
+        let all_reqs = collect_sorted_requirements(config, step_names);
+        if all_reqs.is_empty() {
+            return Vec::new();
+        }
+
+        let probe = EnvironmentProbe::run();
+        let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
+        let mut gap_checker = GapChecker::new(&req_registry, &probe, &self.project_root);
+
+        all_reqs
+            .iter()
+            .map(|req_name| {
+                let status = gap_checker.check_one(req_name);
+                let (status_str, detail) = json_requirement_status(&status);
+                let mut obj = json!({
+                    "name": req_name,
+                    "status": status_str,
+                });
+                if let Some(d) = detail {
+                    obj["detail"] = json!(d);
+                }
+                obj
+            })
+            .collect()
+    }
+
+    fn load_status_config(&self) -> Result<BivvyConfig> {
+        if let Some(ref override_path) = self.config_override {
+            return load_config(&self.project_root, Some(override_path));
+        }
+
+        if let Some(workflow_name) = self.args.effective_workflow() {
+            return load_for_run(&self.project_root, workflow_name);
+        }
+
+        let phase1 = match load_project_config(&self.project_root) {
+            Ok(c) => c,
+            Err(BivvyError::ConfigNotFound { .. }) => BivvyConfig::default(),
+            Err(e) => return Err(e),
+        };
+        let (phase1_env, _) = self.resolve_environment(&phase1);
+        let default_wf = default_workflow_for_env(&phase1, &phase1_env.name);
+
+        let mut config = load_for_run(&self.project_root, &default_wf)?;
+        let (merged_env, _) = self.resolve_environment(&config);
+        let merged_default_wf = default_workflow_for_env(&config, &merged_env.name);
+        if merged_default_wf != default_wf {
+            config = load_for_run(&self.project_root, &merged_default_wf)?;
+        }
+
+        if !config.workflows.contains_key(&merged_default_wf) {
+            match load_merged_config(&self.project_root) {
+                Ok(merged) => return Ok(merged),
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to load all split workflow files for status: {}",
+                        err
+                    );
+                }
+            }
+            load_included_workflow_files(&self.project_root, &mut config)?;
+        } else if any_workflow_has_includes(&config) {
+            load_missing_included_workflow_files(&self.project_root, &mut config)?;
+        }
+        Ok(config)
+    }
+
+    fn resolve_scope(
+        &self,
+        config: &BivvyConfig,
+        default_wf: &str,
+    ) -> std::result::Result<StatusScope, String> {
+        if let Some(ref step_name) = self.args.step {
+            if !config.steps.contains_key(step_name) {
+                return Err(format!("Unknown step: {}", step_name));
+            }
+            if let Some(workflow_name) = self.args.effective_workflow() {
+                let Some(tree) = build_workflow_tree(config, workflow_name) else {
+                    return Err(format!("Unknown workflow: {}", workflow_name));
+                };
+                if !collect_tree_steps(&tree).iter().any(|s| s == step_name) {
+                    return Err(format!(
+                        "Step '{}' is not in workflow '{}'.",
+                        step_name, workflow_name
+                    ));
+                }
+                return Ok(StatusScope::SingleStep {
+                    name: step_name.clone(),
+                    workflow: Some(workflow_name.to_string()),
+                });
+            }
+            return Ok(StatusScope::SingleStep {
+                name: step_name.clone(),
+                workflow: None,
+            });
+        }
+
+        if let Some(workflow_name) = self.args.effective_workflow() {
+            let Some(tree) = build_workflow_tree(config, workflow_name) else {
+                return Err(format!("Unknown workflow: {}", workflow_name));
+            };
+            let ordered_steps = collect_tree_steps(&tree);
+            return Ok(StatusScope::Workflow {
+                name: workflow_name.to_string(),
+                tree,
+                ordered_steps,
+                other_workflows: Vec::new(),
+            });
+        }
+
+        if let Some(tree) = build_workflow_tree(config, default_wf) {
+            let ordered_steps = collect_tree_steps(&tree);
+            let other_workflows =
+                collect_other_workflow_names(&self.project_root, config, default_wf);
+            return Ok(StatusScope::Workflow {
+                name: default_wf.to_string(),
+                tree,
+                ordered_steps,
+                other_workflows,
+            });
+        }
+
+        if config.workflows.len() == 1 {
+            let wf_name = config.workflows.keys().next().expect("checked len == 1");
+            let tree = build_workflow_tree(config, wf_name).expect("workflow exists");
+            let ordered_steps = collect_tree_steps(&tree);
+            return Ok(StatusScope::Workflow {
+                name: wf_name.clone(),
+                tree,
+                ordered_steps,
+                other_workflows: Vec::new(),
+            });
+        }
+
+        if config.workflows.len() > 1 {
+            let mut wf_names: Vec<String> = config.workflows.keys().cloned().collect();
+            wf_names.sort();
+            let mut workflows = Vec::new();
+            let mut seen_steps: HashSet<String> = HashSet::new();
+            let mut all_ordered_steps = Vec::new();
+
+            for wf_name in wf_names {
+                if let Some(tree) = build_workflow_tree(config, &wf_name) {
+                    let steps = collect_tree_steps(&tree);
+                    for s in &steps {
+                        if seen_steps.insert(s.clone()) {
+                            all_ordered_steps.push(s.clone());
+                        }
+                    }
+                    workflows.push((wf_name, tree, steps));
+                }
+            }
+
+            let mut unassigned_steps: Vec<String> = config
+                .steps
+                .keys()
+                .filter(|s| !seen_steps.contains(s.as_str()))
+                .cloned()
+                .collect();
+            unassigned_steps.sort();
+            all_ordered_steps.extend(unassigned_steps.iter().cloned());
+
+            return Ok(StatusScope::MultipleWorkflows {
+                workflows,
+                unassigned_steps,
+                all_ordered_steps,
+            });
+        }
+
+        let mut sorted_steps: Vec<String> = config.steps.keys().cloned().collect();
+        sorted_steps.sort();
+        Ok(StatusScope::AllSteps(sorted_steps))
+    }
+}
+
+enum StatusScope {
+    SingleStep {
+        name: String,
+        workflow: Option<String>,
+    },
+    Workflow {
+        name: String,
+        tree: WorkflowTreeNode,
+        ordered_steps: Vec<String>,
+        other_workflows: Vec<String>,
+    },
+    MultipleWorkflows {
+        workflows: Vec<(String, WorkflowTreeNode, Vec<String>)>,
+        unassigned_steps: Vec<String>,
+        all_ordered_steps: Vec<String>,
+    },
+    AllSteps(Vec<String>),
+}
+
+impl StatusScope {
+    fn ordered_steps(&self) -> Vec<String> {
+        match self {
+            Self::SingleStep { name, .. } => vec![name.clone()],
+            Self::Workflow { ordered_steps, .. } => ordered_steps.clone(),
+            Self::MultipleWorkflows {
+                all_ordered_steps, ..
+            } => all_ordered_steps.clone(),
+            Self::AllSteps(steps) => steps.clone(),
+        }
     }
 }
 
@@ -289,48 +446,17 @@ impl Command for StatusCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        let config = if let Some(ref override_path) = self.config_override {
-            match load_config(&self.project_root, Some(override_path)) {
-                Ok(c) => c,
-                Err(BivvyError::ConfigNotFound { .. }) => {
-                    ui.error("No configuration found. Run 'bivvy init' first.");
-                    event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-                        exit_code: 2,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    });
-                    return Ok(CommandResult::failure(2));
-                }
-                Err(e) => return Err(e),
+        let config = match self.load_status_config() {
+            Ok(c) => c,
+            Err(BivvyError::ConfigNotFound { .. }) => {
+                ui.error("No configuration found. Run 'bivvy init' first.");
+                event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
+                    exit_code: 2,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
+                return Ok(CommandResult::failure(2));
             }
-        } else if let Some(workflow_name) = self.args.effective_workflow() {
-            match load_for_run(&self.project_root, workflow_name) {
-                Ok(c) => c,
-                Err(BivvyError::ConfigNotFound { .. }) => {
-                    ui.error("No configuration found. Run 'bivvy init' first.");
-                    event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-                        exit_code: 2,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    });
-                    return Ok(CommandResult::failure(2));
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            match load_project_config(&self.project_root) {
-                Ok(mut c) => {
-                    load_included_workflow_files(&self.project_root, &mut c)?;
-                    c
-                }
-                Err(BivvyError::ConfigNotFound { .. }) => {
-                    ui.error("No configuration found. Run 'bivvy init' first.");
-                    event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-                        exit_code: 2,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    });
-                    return Ok(CommandResult::failure(2));
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         };
 
         if ui.output_mode() == OutputMode::Normal {
@@ -346,11 +472,38 @@ impl Command for StatusCommand {
             ui.warning(w);
         }
 
+        let default_wf = default_workflow_for_env(&config, &resolved_env.name);
+        let scope = match self.resolve_scope(&config, &default_wf) {
+            Ok(s) => s,
+            Err(err_msg) => {
+                if self.args.json {
+                    let err = json!({ "error": err_msg });
+                    ui.message(
+                        &serde_json::to_string_pretty(&err)
+                            .map_err(|e| anyhow::anyhow!("JSON serialization failed: {e}"))?,
+                    );
+                } else {
+                    ui.error(&err_msg);
+                }
+                event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
+                    exit_code: 1,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
+                return Ok(CommandResult::failure(1));
+            }
+        };
+
         let active_run = inspect_active_run(&self.project_root)?;
 
         if self.args.json {
-            let result =
-                self.execute_json(ui, &config, &state, &resolved_env, active_run.as_ref())?;
+            let result = self.execute_json(
+                ui,
+                &config,
+                &state,
+                &resolved_env,
+                active_run.as_ref(),
+                &scope,
+            )?;
             event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
                 exit_code: result.exit_code,
                 duration_ms: start.elapsed().as_millis() as u64,
@@ -385,8 +538,7 @@ impl Command for StatusCommand {
         }
         ui.message("");
 
-        let most_recent_step_run = state.steps.values().filter_map(|s| s.last_run).max();
-        if let Some(last_ts) = most_recent_step_run {
+        if let Some(last_ts) = state.latest_activity() {
             ui.message(&format!(
                 "  {} {}",
                 theme.key.apply_to("Last activity:"),
@@ -395,155 +547,28 @@ impl Command for StatusCommand {
             ui.message("");
         }
 
-        if self.args.step.is_none() {
-            if let Some(workflow_name) = self.args.effective_workflow() {
-                let Some(tree) = build_workflow_tree(&config, workflow_name) else {
-                    ui.error(&format!("Unknown workflow: {}", workflow_name));
-                    event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-                        exit_code: 1,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    });
-                    return Ok(CommandResult::failure(1));
-                };
+        render_status_scope(
+            ui,
+            &theme,
+            &self.project_root,
+            &scope,
+            &config,
+            &state,
+            &resolved_env,
+        );
 
-                ui.message(&format!(
-                    "  {} {}",
-                    theme.key.apply_to("Workflow:"),
-                    theme.highlight.apply_to(workflow_name),
-                ));
-                ui.message("");
-                ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
-                render_status_workflow_items(
-                    ui,
-                    &theme,
-                    &tree.items,
-                    &config,
-                    &state,
-                    &resolved_env,
-                    "    ",
-                );
-            } else {
-                ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
-                for step_name in config.steps.keys() {
-                    render_status_step_line(
-                        ui,
-                        &theme,
-                        step_name,
-                        &config,
-                        &state,
-                        &resolved_env,
-                        "    ",
-                    );
-                }
+        let scope_steps = scope.ordered_steps();
+        render_requirements_section(ui, &theme, &self.project_root, &config, &scope_steps);
 
-                if any_workflow_has_includes(&config) {
-                    let mut workflow_names: Vec<&String> = config.workflows.keys().collect();
-                    workflow_names.sort();
-                    ui.message("");
-                    ui.message(&format!("  {}", theme.key.apply_to("Workflows:")));
-                    for wf_name in workflow_names {
-                        let Some(tree) = build_workflow_tree(&config, wf_name) else {
-                            continue;
-                        };
-                        if !tree.has_includes() {
-                            continue;
-                        }
-                        ui.message(&format!("    {}", theme.highlight.apply_to(wf_name)));
-                        render_status_workflow_items(
-                            ui,
-                            &theme,
-                            &tree.items,
-                            &config,
-                            &state,
-                            &resolved_env,
-                            "      ",
-                        );
-                    }
-                }
-            }
-        } else if let Some(ref step_name) = self.args.step {
-            ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
-            if config.steps.contains_key(step_name) {
-                render_status_step_line(
-                    ui,
-                    &theme,
-                    step_name,
-                    &config,
-                    &state,
-                    &resolved_env,
-                    "    ",
-                );
-            } else {
-                ui.error(&format!("Unknown step: {}", step_name));
-                event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
-                    exit_code: 1,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                });
-                return Ok(CommandResult::failure(1));
-            }
-        }
-
-        // Show requirements section
-        let all_reqs: HashSet<String> = config
-            .steps
-            .values()
-            .flat_map(|s| s.requires.iter().cloned())
-            .collect();
-
-        if !all_reqs.is_empty() {
-            ui.message("");
-            ui.message(&format!("  {}", theme.key.apply_to("Requirements:")));
-
-            let probe = EnvironmentProbe::run();
-            let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
-            let mut gap_checker = GapChecker::new(&req_registry, &probe, &self.project_root);
-
-            let mut sorted_reqs: Vec<&str> = all_reqs.iter().map(|s| s.as_str()).collect();
-            sorted_reqs.sort();
-
-            for req_name in sorted_reqs {
-                let status = gap_checker.check_one(req_name);
-                let (icon, desc) = format_requirement_status(&theme, &status);
-                ui.message(&format!("    {} {:<20} {}", icon, req_name, desc));
-            }
-        }
-
-        // Show recommendations
-        let never_run: Vec<_> = config
-            .steps
-            .keys()
-            .filter(|s| {
-                state
-                    .get_step(s)
-                    .map(|st| st.status == StepStatus::NeverRun)
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
-
-        let failed: Vec<_> = config
-            .steps
-            .keys()
-            .filter(|s| {
-                state
-                    .get_step(s)
-                    .map(|st| st.status == StepStatus::Failed)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-
-        if !failed.is_empty() {
-            ui.message("");
-            ui.show_hint(&hints::after_failed_run(&failed));
-        } else if !never_run.is_empty() {
-            ui.message("");
-            if never_run.len() == config.steps.len() {
-                ui.show_hint(hints::all_steps_pending());
-            } else {
-                ui.show_hint(&hints::some_steps_pending(&never_run));
-            }
-        }
+        render_recommendations(
+            ui,
+            &self.project_root,
+            &scope,
+            &config,
+            &state,
+            &resolved_env,
+            &default_wf,
+        );
 
         event_bus.emit(&crate::logging::BivvyEvent::SessionEnded {
             exit_code: 0,
@@ -551,6 +576,524 @@ impl Command for StatusCommand {
         });
         Ok(CommandResult::success())
     }
+}
+
+fn default_workflow_for_env(config: &BivvyConfig, env_name: &str) -> String {
+    config
+        .settings
+        .environment_profiles
+        .environments
+        .get(env_name)
+        .and_then(|env_config| env_config.default_workflow.clone())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn collect_tree_steps(node: &WorkflowTreeNode) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_tree_steps_inner(node, &mut seen, &mut out);
+    out
+}
+
+fn collect_tree_steps_inner(
+    node: &WorkflowTreeNode,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    for item in &node.items {
+        match item {
+            WorkflowTreeItem::Step(step_name) => {
+                if seen.insert(step_name.clone()) {
+                    out.push(step_name.clone());
+                }
+            }
+            WorkflowTreeItem::IncludedWorkflow(child) => {
+                collect_tree_steps_inner(child, seen, out);
+            }
+        }
+    }
+}
+
+fn collect_other_workflow_names(
+    project_root: &Path,
+    config: &BivvyConfig,
+    exclude_workflow: &str,
+) -> Vec<String> {
+    discover_all_workflow_names(project_root, config)
+        .into_iter()
+        .filter(|name| name != exclude_workflow)
+        .collect()
+}
+
+fn is_step_skipped_in_env(
+    step_name: &str,
+    config: &BivvyConfig,
+    resolved_env: &ResolvedEnvironment,
+) -> bool {
+    config
+        .steps
+        .get(step_name)
+        .map(|s| {
+            !s.scoping.only_environments.is_empty()
+                && !s
+                    .scoping
+                    .only_environments
+                    .iter()
+                    .any(|e| e == &resolved_env.name)
+        })
+        .unwrap_or(false)
+}
+
+fn collect_sorted_requirements(config: &BivvyConfig, step_names: &[String]) -> Vec<String> {
+    let reqs: HashSet<String> = step_names
+        .iter()
+        .filter_map(|name| config.steps.get(name))
+        .flat_map(|s| s.requires.iter().cloned())
+        .collect();
+    let mut sorted: Vec<String> = reqs.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+fn load_missing_included_workflow_files(
+    project_root: &Path,
+    config: &mut BivvyConfig,
+) -> Result<()> {
+    let mut temp = config.clone();
+    load_included_workflow_files(project_root, &mut temp)?;
+    for (wf_name, wf_cfg) in temp.workflows {
+        config.workflows.entry(wf_name).or_insert(wf_cfg);
+    }
+    for (step_name, step_cfg) in temp.steps {
+        config.steps.entry(step_name).or_insert(step_cfg);
+    }
+    Ok(())
+}
+
+fn render_status_scope(
+    ui: &mut dyn UserInterface,
+    theme: &BivvyTheme,
+    project_root: &Path,
+    scope: &StatusScope,
+    config: &BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+) {
+    match scope {
+        StatusScope::SingleStep {
+            name: step_name, ..
+        } => {
+            ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+            render_status_step_line(ui, theme, step_name, config, state, resolved_env, "    ");
+        }
+        StatusScope::Workflow {
+            name,
+            tree,
+            other_workflows,
+            ..
+        } => {
+            ui.message(&format!(
+                "  {} {}",
+                theme.key.apply_to("Workflow:"),
+                theme.highlight.apply_to(name),
+            ));
+            ui.message("");
+            ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+            render_status_workflow_items(
+                ui,
+                theme,
+                &tree.items,
+                config,
+                state,
+                resolved_env,
+                "    ",
+            );
+            if !other_workflows.is_empty() {
+                let mut warnings = Vec::new();
+                let summaries: Vec<String> = other_workflows
+                    .iter()
+                    .map(|wf_name| {
+                        format_other_workflow_summary(
+                            project_root,
+                            wf_name,
+                            config,
+                            state,
+                            resolved_env,
+                            &mut warnings,
+                        )
+                    })
+                    .collect();
+                ui.message("");
+                ui.message(&format!(
+                    "  {} {}",
+                    theme.key.apply_to("Other workflows:"),
+                    theme.dim.apply_to(summaries.join(", ")),
+                ));
+                for warning in warnings {
+                    ui.warning(&warning);
+                }
+            }
+        }
+        StatusScope::MultipleWorkflows {
+            workflows,
+            unassigned_steps,
+            ..
+        } => {
+            ui.message(&format!("  {}", theme.key.apply_to("Workflows:")));
+            for (wf_name, tree, _) in workflows {
+                ui.message(&format!("    {}", theme.highlight.apply_to(wf_name)));
+                render_status_workflow_items(
+                    ui,
+                    theme,
+                    &tree.items,
+                    config,
+                    state,
+                    resolved_env,
+                    "      ",
+                );
+            }
+            if !unassigned_steps.is_empty() {
+                ui.message("");
+                ui.message(&format!("  {}", theme.key.apply_to("Other steps:")));
+                for step_name in unassigned_steps {
+                    render_status_step_line(
+                        ui,
+                        theme,
+                        step_name,
+                        config,
+                        state,
+                        resolved_env,
+                        "    ",
+                    );
+                }
+            }
+        }
+        StatusScope::AllSteps(steps) => {
+            ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
+            for step_name in steps {
+                render_status_step_line(ui, theme, step_name, config, state, resolved_env, "    ");
+            }
+        }
+    }
+}
+
+fn format_other_workflow_summary(
+    project_root: &Path,
+    wf_name: &str,
+    config: &BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+    warnings: &mut Vec<String>,
+) -> String {
+    let loaded_split: Option<BivvyConfig> = if config.workflows.contains_key(wf_name) {
+        None
+    } else {
+        match load_for_run(project_root, wf_name) {
+            Ok(loaded) => Some(loaded),
+            Err(err) => {
+                let msg = format!(
+                    "Failed to load workflow '{}' for status summary: {}",
+                    wf_name, err
+                );
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+                None
+            }
+        }
+    };
+    let effective_config = loaded_split.as_ref().unwrap_or(config);
+    let failed_count = build_workflow_tree(effective_config, wf_name)
+        .map(|tree| {
+            collect_tree_steps(&tree)
+                .into_iter()
+                .filter(|step| !is_step_skipped_in_env(step, effective_config, resolved_env))
+                .filter(|step| {
+                    state
+                        .get_step(step)
+                        .is_some_and(|st| st.status == StepStatus::Failed)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    if failed_count > 0 {
+        format!("{wf_name} ({failed_count} failed)")
+    } else {
+        wf_name.to_string()
+    }
+}
+
+fn render_requirements_section(
+    ui: &mut dyn UserInterface,
+    theme: &BivvyTheme,
+    project_root: &Path,
+    config: &BivvyConfig,
+    step_names: &[String],
+) {
+    let sorted_reqs = collect_sorted_requirements(config, step_names);
+    if sorted_reqs.is_empty() {
+        return;
+    }
+
+    ui.message("");
+    ui.message(&format!("  {}", theme.key.apply_to("Requirements:")));
+
+    let probe = EnvironmentProbe::run();
+    let req_registry = RequirementRegistry::new().with_custom(&config.requirements);
+    let mut gap_checker = GapChecker::new(&req_registry, &probe, project_root);
+
+    for req_name in &sorted_reqs {
+        let status = gap_checker.check_one(req_name);
+        let (icon, desc) = format_requirement_status(theme, &status);
+        ui.message(&format!("    {} {:<20} {}", icon, req_name, desc));
+    }
+}
+
+fn render_recommendations(
+    ui: &mut dyn UserInterface,
+    project_root: &Path,
+    scope: &StatusScope,
+    config: &BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+    default_wf: &str,
+) {
+    match scope {
+        StatusScope::Workflow {
+            name,
+            ordered_steps,
+            ..
+        } => {
+            emit_step_list_hint_for_target(
+                ui,
+                ordered_steps,
+                resolve_workflow_hint_target(name, default_wf),
+                config,
+                state,
+                resolved_env,
+            );
+        }
+        StatusScope::MultipleWorkflows { workflows, .. } => {
+            let mut covered_failed: HashSet<String> = HashSet::new();
+            let mut emitted_failed = false;
+
+            for (wf_name, _, wf_steps) in workflows {
+                let target = resolve_workflow_hint_target(wf_name, default_wf);
+                let hint_wf = match target {
+                    StepHintWorkflow::Default => None,
+                    StepHintWorkflow::Named(ref wf) => Some(wf.as_str()),
+                    StepHintWorkflow::Unaddressable => continue,
+                };
+                let wf_failed: Vec<String> = wf_steps
+                    .iter()
+                    .filter(|s| !is_step_skipped_in_env(s, config, resolved_env))
+                    .filter(|s| {
+                        state
+                            .get_step(s)
+                            .is_some_and(|st| st.status == StepStatus::Failed)
+                    })
+                    .filter(|s| !covered_failed.contains(s.as_str()))
+                    .cloned()
+                    .collect();
+                if !wf_failed.is_empty() {
+                    if !emitted_failed {
+                        ui.message("");
+                        emitted_failed = true;
+                    }
+                    for s in &wf_failed {
+                        covered_failed.insert(s.clone());
+                    }
+                    ui.show_hint(&hints::after_failed_run_for_workflow(hint_wf, &wf_failed));
+                }
+            }
+
+            if !emitted_failed {
+                if let Some((wf_name, _, wf_steps)) =
+                    workflows.iter().find(|(wf_name, _, steps)| {
+                        !matches!(
+                            resolve_workflow_hint_target(wf_name, default_wf),
+                            StepHintWorkflow::Unaddressable
+                        ) && steps.iter().any(|s| {
+                            !is_step_skipped_in_env(s, config, resolved_env)
+                                && state
+                                    .get_step(s)
+                                    .map(|st| st.status == StepStatus::NeverRun)
+                                    .unwrap_or(true)
+                        })
+                    })
+                {
+                    emit_step_list_hint_for_target(
+                        ui,
+                        wf_steps,
+                        resolve_workflow_hint_target(wf_name, default_wf),
+                        config,
+                        state,
+                        resolved_env,
+                    );
+                }
+            }
+        }
+        StatusScope::SingleStep {
+            name: step_name,
+            workflow,
+        } => {
+            let hint_target = match workflow.as_deref() {
+                Some(wf) => resolve_workflow_hint_target(wf, default_wf),
+                None => find_owning_workflow_for_hint(project_root, step_name, config, default_wf),
+            };
+            emit_step_list_hint_for_target(
+                ui,
+                std::slice::from_ref(step_name),
+                hint_target,
+                config,
+                state,
+                resolved_env,
+            );
+        }
+        StatusScope::AllSteps(steps) => {
+            emit_step_list_hint(ui, steps, None, config, state, resolved_env);
+        }
+    }
+}
+
+fn emit_step_list_hint_for_target(
+    ui: &mut dyn UserInterface,
+    ordered_steps: &[String],
+    target: StepHintWorkflow,
+    config: &BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+) {
+    match target {
+        StepHintWorkflow::Default => {
+            emit_step_list_hint(ui, ordered_steps, None, config, state, resolved_env);
+        }
+        StepHintWorkflow::Named(wf) => {
+            emit_step_list_hint(
+                ui,
+                ordered_steps,
+                Some(wf.as_str()),
+                config,
+                state,
+                resolved_env,
+            );
+        }
+        StepHintWorkflow::Unaddressable => {}
+    }
+}
+
+fn emit_step_list_hint(
+    ui: &mut dyn UserInterface,
+    ordered_steps: &[String],
+    hint_workflow: Option<&str>,
+    config: &BivvyConfig,
+    state: &StateStore,
+    resolved_env: &ResolvedEnvironment,
+) {
+    let active_steps: Vec<&String> = ordered_steps
+        .iter()
+        .filter(|s| !is_step_skipped_in_env(s, config, resolved_env))
+        .collect();
+
+    let failed: Vec<String> = active_steps
+        .iter()
+        .filter(|s| {
+            state
+                .get_step(s)
+                .is_some_and(|st| st.status == StepStatus::Failed)
+        })
+        .map(|s| (*s).clone())
+        .collect();
+
+    if !failed.is_empty() {
+        ui.message("");
+        ui.show_hint(&hints::after_failed_run_for_workflow(
+            hint_workflow,
+            &failed,
+        ));
+        return;
+    }
+
+    let never_run: Vec<String> = active_steps
+        .iter()
+        .filter(|s| {
+            state
+                .get_step(s)
+                .map(|st| st.status == StepStatus::NeverRun)
+                .unwrap_or(true)
+        })
+        .map(|s| (*s).clone())
+        .collect();
+
+    if !never_run.is_empty() {
+        ui.message("");
+        if never_run.len() == active_steps.len() {
+            ui.show_hint(&hints::all_steps_pending_for_workflow(hint_workflow));
+        } else {
+            ui.show_hint(&hints::some_steps_pending_for_workflow(
+                hint_workflow,
+                &never_run,
+            ));
+        }
+    }
+}
+
+enum StepHintWorkflow {
+    Default,
+    Named(String),
+    Unaddressable,
+}
+
+fn resolve_workflow_hint_target(wf_name: &str, default_wf: &str) -> StepHintWorkflow {
+    if wf_name == default_wf {
+        StepHintWorkflow::Default
+    } else if wf_name == "default" {
+        StepHintWorkflow::Unaddressable
+    } else {
+        StepHintWorkflow::Named(wf_name.to_string())
+    }
+}
+
+fn find_owning_workflow_for_hint(
+    project_root: &Path,
+    step_name: &str,
+    config: &BivvyConfig,
+    default_wf: &str,
+) -> StepHintWorkflow {
+    if let Some(tree) = build_workflow_tree(config, default_wf) {
+        if collect_tree_steps(&tree).iter().any(|s| s == step_name) {
+            return StepHintWorkflow::Default;
+        }
+    }
+    let wf_names = discover_all_workflow_names(project_root, config);
+
+    for wf_name in wf_names {
+        if wf_name == default_wf || wf_name == "default" {
+            continue;
+        }
+        let loaded_split = if config.workflows.contains_key(&wf_name) {
+            None
+        } else {
+            match load_for_run(project_root, &wf_name) {
+                Ok(loaded) => Some(loaded),
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to load workflow '{}' while resolving hint for step '{}': {}",
+                        wf_name,
+                        step_name,
+                        err
+                    );
+                    None
+                }
+            }
+        };
+        let effective_config = loaded_split.as_ref().unwrap_or(config);
+        if let Some(tree) = build_workflow_tree(effective_config, &wf_name) {
+            if collect_tree_steps(&tree).iter().any(|s| s == step_name) {
+                return StepHintWorkflow::Named(wf_name);
+            }
+        }
+    }
+    StepHintWorkflow::Unaddressable
 }
 
 /// Build JSON status for a single step.
@@ -978,12 +1521,12 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should show app name in header
-        assert!(ui.messages().iter().any(|m| m.contains("MyApp")));
-        // Should show ⛺ tent icon
-        assert!(ui.messages().iter().any(|m| m.contains("⛺")));
-        // Should show "Status" label
-        assert!(ui.messages().iter().any(|m| m.contains("Status")));
+        let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(stripped.contains("⛺"), "got:\n{stripped}");
+        assert!(
+            stripped.contains("MyApp \u{2014} Status"),
+            "expected 'MyApp — Status' header, got:\n{stripped}"
+        );
     }
 
     #[test]
@@ -1600,5 +2143,603 @@ workflows:
         let err_json: serde_json::Value =
             serde_json::from_str(&err_ui.messages().join("\n")).unwrap();
         assert_eq!(err_json["error"], "Unknown workflow: nonexistent");
+    }
+
+    #[test]
+    fn status_lists_default_workflow_steps_in_workflow_order_and_marks_other_workflows() {
+        let config = r#"
+app_name: MultiWf
+steps:
+  z_step:
+    command: "rustc --version"
+  a_step:
+    command: "rustc --version"
+  m_step:
+    command: "rustc --version"
+  b_step:
+    command: "rustc --version"
+  c_step:
+    command: "rustc --version"
+  lint-check:
+    command: "rustc --version"
+  build-check:
+    command: "rustc --version"
+  release-build:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [z_step, a_step, m_step, b_step, c_step]
+  commit:
+    steps: [lint-check, build-check, release-build]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        for failed in ["release-build", "lint-check", "build-check"] {
+            state.record_step_result(failed, StepStatus::Failed, Duration::from_millis(20));
+        }
+        state.save(&project_id).unwrap();
+
+        let expected_order = ["z_step", "a_step", "m_step", "b_step", "c_step"];
+        for _ in 0..4 {
+            let mut ui = MockUI::new();
+            let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+            assert!(cmd.execute(&mut ui).unwrap().success);
+            let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+            assert!(stripped.contains("Workflow: default"), "got:\n{stripped}");
+            assert!(
+                stripped.contains("Other workflows: commit (3 failed)"),
+                "got:\n{stripped}"
+            );
+
+            let positions: Vec<usize> = expected_order
+                .iter()
+                .map(|name| {
+                    stripped
+                        .find(name)
+                        .unwrap_or_else(|| panic!("missing {name} in:\n{stripped}"))
+                })
+                .collect();
+            for pair in positions.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "expected stable workflow order, positions={positions:?}\n{stripped}"
+                );
+            }
+            assert!(!stripped.contains("lint-check"), "got:\n{stripped}");
+            assert!(
+                !ui.hints().iter().any(|h| h.contains("lint-check")),
+                "default status must not suggest non-default steps without -w: {:?}",
+                ui.hints()
+            );
+
+            let mut json_ui = MockUI::new();
+            let json_cmd = StatusCommand::new(
+                temp.path(),
+                StatusArgs {
+                    json: true,
+                    ..Default::default()
+                },
+            );
+            assert!(json_cmd.execute(&mut json_ui).unwrap().success);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&json_ui.messages().join("\n")).unwrap();
+            let json_names: Vec<&str> = parsed["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(json_names, expected_order);
+            assert_eq!(parsed["workflow"]["name"], "default");
+        }
+    }
+
+    #[test]
+    fn status_for_named_workflow_orders_failed_hint_and_includes_workflow_flag() {
+        let config = r#"
+app_name: MultiWf
+steps:
+  setup:
+    command: "rustc --version"
+  commit-message:
+    command: "rustc --version"
+  lint-check:
+    command: "rustc --version"
+  build-check:
+    command: "rustc --version"
+  release-build:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [setup]
+  commit:
+    steps: [commit-message, lint-check, build-check, release-build]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result(
+            "commit-message",
+            StepStatus::Success,
+            Duration::from_millis(5),
+        );
+        state.record_step_result(
+            "release-build",
+            StepStatus::Failed,
+            Duration::from_millis(20),
+        );
+        state.record_step_result("lint-check", StepStatus::Failed, Duration::from_millis(10));
+        state.record_step_result("build-check", StepStatus::Failed, Duration::from_millis(15));
+        state.save(&project_id).unwrap();
+
+        for _ in 0..4 {
+            let mut ui = MockUI::new();
+            let cmd = StatusCommand::new(
+                temp.path(),
+                StatusArgs {
+                    workflow: Some("commit".to_string()),
+                    ..Default::default()
+                },
+            );
+            assert!(cmd.execute(&mut ui).unwrap().success);
+            assert!(
+                ui.hints().iter().any(|h| {
+                    h == "Fix and re-run: `bivvy run -w commit --only=lint-check,build-check,release-build`"
+                }),
+                "expected workflow-ordered hint with -w commit, got: {:?}",
+                ui.hints()
+            );
+        }
+    }
+
+    #[test]
+    fn status_single_non_default_workflow_includes_workflow_flag_in_hint() {
+        let config = r#"
+app_name: Solo
+steps:
+  check:
+    command: "rustc --version"
+workflows:
+  commit-check:
+    steps: [check]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result("check", StepStatus::Failed, Duration::from_millis(10));
+        state.save(&project_id).unwrap();
+
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(
+            stripped.contains("Workflow: commit-check"),
+            "got:\n{stripped}"
+        );
+        assert!(
+            ui.hints()
+                .iter()
+                .any(|h| h == "Fix and re-run: `bivvy run -w commit-check --only=check`"),
+            "got hints: {:?}",
+            ui.hints()
+        );
+    }
+
+    #[test]
+    fn status_multiple_workflows_without_default_groups_each_workflow_and_suggests_working_rerun() {
+        let config = r#"
+app_name: MultiNoDefault
+steps:
+  step-one:
+    command: "rustc --version"
+  step-two:
+    command: "rustc --version"
+  step-three:
+    command: "rustc --version"
+workflows:
+  alpha:
+    steps: [step-one]
+  beta:
+    steps: [step-three, step-two]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result("step-two", StepStatus::Failed, Duration::from_millis(10));
+        state.record_step_result("step-three", StepStatus::Failed, Duration::from_millis(10));
+        state.save(&project_id).unwrap();
+
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(stripped.contains("Workflows:"), "got:\n{stripped}");
+        assert!(stripped.contains("alpha"), "got:\n{stripped}");
+        assert!(stripped.contains("beta"), "got:\n{stripped}");
+        assert!(
+            ui.hints()
+                .iter()
+                .any(|h| h == "Fix and re-run: `bivvy run -w beta --only=step-three,step-two`"),
+            "got hints: {:?}",
+            ui.hints()
+        );
+    }
+
+    #[test]
+    fn status_reflects_latest_activity_from_satisfied_step() {
+        let config = r#"
+app_name: SatTest
+steps:
+  clippy:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [clippy]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_satisfied("clippy", false);
+        state.save(&project_id).unwrap();
+
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(stripped.contains("Last activity:"), "got:\n{stripped}");
+        assert!(
+            stripped
+                .lines()
+                .any(|l| l.contains("✓") && l.contains("clippy")),
+            "expected satisfied clippy to show ✓:\n{stripped}"
+        );
+
+        let mut json_ui = MockUI::new();
+        let json_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                json: true,
+                ..Default::default()
+            },
+        );
+        assert!(json_cmd.execute(&mut json_ui).unwrap().success);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_ui.messages().join("\n")).unwrap();
+        assert_eq!(parsed["steps"][0]["status"], "success");
+        assert!(parsed["last_activity"].is_string());
+    }
+
+    #[test]
+    fn status_renders_and_warns_when_split_workflow_file_is_malformed() {
+        let config = r#"
+app_name: MalformedSplit
+steps:
+  setup:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [setup]
+"#;
+        let temp = setup_project(config);
+        let workflows_dir = temp.path().join(".bivvy").join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::write(workflows_dir.join("broken.yml"), "steps: [unclosed").unwrap();
+
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let stripped = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(stripped.contains("Workflow: default"), "got:\n{stripped}");
+        assert!(stripped.contains("setup"), "got:\n{stripped}");
+        assert!(
+            stripped.contains("Other workflows: broken"),
+            "got:\n{stripped}"
+        );
+        assert!(
+            ui.warnings()
+                .iter()
+                .any(|w| w.contains("broken") && w.contains("Failed to load workflow")),
+            "expected warning naming malformed split workflow, got: {:?}",
+            ui.warnings()
+        );
+    }
+
+    #[test]
+    fn status_step_flag_hint_uses_owning_workflow_for_inline_split_and_default() {
+        let config = r#"
+app_name: StepHints
+steps:
+  default-step:
+    command: "rustc --version"
+  inline-commit-step:
+    command: "rustc --version"
+  split-owned-step:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [default-step]
+  commit:
+    steps: [inline-commit-step]
+"#;
+        let temp = setup_project(config);
+        let workflows_dir = temp.path().join(".bivvy").join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::write(
+            workflows_dir.join("release.yml"),
+            "workflow:\n  steps: [split-owned-step]\n",
+        )
+        .unwrap();
+
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        for step in ["default-step", "inline-commit-step", "split-owned-step"] {
+            state.record_step_result(step, StepStatus::Failed, Duration::from_millis(10));
+        }
+        state.save(&project_id).unwrap();
+
+        let mut default_ui = MockUI::new();
+        let default_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                step: Some("default-step".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(default_cmd.execute(&mut default_ui).unwrap().success);
+        assert!(
+            default_ui
+                .hints()
+                .iter()
+                .any(|h| h == "Fix and re-run: `bivvy run --only=default-step`"),
+            "got hints: {:?}",
+            default_ui.hints()
+        );
+
+        let mut inline_ui = MockUI::new();
+        let inline_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                step: Some("inline-commit-step".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(inline_cmd.execute(&mut inline_ui).unwrap().success);
+        assert!(
+            inline_ui
+                .hints()
+                .iter()
+                .any(|h| h == "Fix and re-run: `bivvy run -w commit --only=inline-commit-step`"),
+            "got hints: {:?}",
+            inline_ui.hints()
+        );
+
+        let mut split_ui = MockUI::new();
+        let split_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                step: Some("split-owned-step".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(split_cmd.execute(&mut split_ui).unwrap().success);
+        assert!(
+            split_ui
+                .hints()
+                .iter()
+                .any(|h| h == "Fix and re-run: `bivvy run -w release --only=split-owned-step`"),
+            "got hints: {:?}",
+            split_ui.hints()
+        );
+    }
+
+    #[test]
+    fn status_step_flag_unowned_step_omits_rerun_hint() {
+        let config = r#"
+app_name: StepHints
+steps:
+  default-step:
+    command: "rustc --version"
+  orphan-step:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [default-step]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result("orphan-step", StepStatus::Failed, Duration::from_millis(10));
+        state.save(&project_id).unwrap();
+
+        let mut ui = MockUI::new();
+        let cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                step: Some("orphan-step".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(cmd.execute(&mut ui).unwrap().success);
+        let rendered = console::strip_ansi_codes(&ui.messages().join("\n")).into_owned();
+        assert!(rendered.contains("orphan-step"), "got:\n{rendered}");
+        assert!(
+            ui.hints().is_empty(),
+            "expected no re-run hint for step not in any workflow, got: {:?}",
+            ui.hints()
+        );
+    }
+
+    #[test]
+    fn status_step_flag_with_mismatched_workflow_errors_without_hint() {
+        let config = r#"
+app_name: StepHints
+steps:
+  default-step:
+    command: "rustc --version"
+  commit-step:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [default-step]
+  commit:
+    steps: [commit-step]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        state.record_step_result(
+            "default-step",
+            StepStatus::Failed,
+            Duration::from_millis(10),
+        );
+        state.record_step_result("commit-step", StepStatus::Failed, Duration::from_millis(10));
+        state.save(&project_id).unwrap();
+
+        let mut mismatch_ui = MockUI::new();
+        let mismatch_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                workflow_flag: Some("commit".to_string()),
+                step: Some("default-step".to_string()),
+                ..Default::default()
+            },
+        );
+        let mismatch_res = mismatch_cmd.execute(&mut mismatch_ui).unwrap();
+        assert!(!mismatch_res.success);
+        assert_eq!(mismatch_res.exit_code, 1);
+        assert_eq!(
+            mismatch_ui.errors(),
+            &["Step 'default-step' is not in workflow 'commit'."]
+        );
+        assert!(
+            mismatch_ui.hints().is_empty(),
+            "got hints: {:?}",
+            mismatch_ui.hints()
+        );
+
+        let mut matching_ui = MockUI::new();
+        let matching_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                workflow_flag: Some("commit".to_string()),
+                step: Some("commit-step".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(matching_cmd.execute(&mut matching_ui).unwrap().success);
+        assert_eq!(
+            matching_ui.hints(),
+            &["Fix and re-run: `bivvy run -w commit --only=commit-step`"]
+        );
+    }
+
+    #[test]
+    fn status_env_default_workflow_override_hints_target_addressable_workflows() {
+        let config = r#"
+app_name: EnvOverrideHints
+settings:
+  environments:
+    ci:
+      default_workflow: quick
+steps:
+  default-only:
+    command: "rustc --version"
+  fast-step:
+    command: "rustc --version"
+  custom-step:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [default-only]
+  quick:
+    steps: [fast-step]
+  custom:
+    steps: [custom-step]
+"#;
+        let temp = setup_project(config);
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        for step in ["default-only", "fast-step", "custom-step"] {
+            state.record_step_result(step, StepStatus::Failed, Duration::from_millis(10));
+        }
+        state.save(&project_id).unwrap();
+
+        let mut env_default_ui = MockUI::new();
+        let env_default_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                env: Some("ci".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            env_default_cmd
+                .execute(&mut env_default_ui)
+                .unwrap()
+                .success
+        );
+        assert_eq!(
+            env_default_ui.hints(),
+            &["Fix and re-run: `bivvy run --only=fast-step`"]
+        );
+
+        let mut custom_ui = MockUI::new();
+        let custom_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                env: Some("ci".to_string()),
+                workflow_flag: Some("custom".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(custom_cmd.execute(&mut custom_ui).unwrap().success);
+        assert_eq!(
+            custom_ui.hints(),
+            &["Fix and re-run: `bivvy run -w custom --only=custom-step`"]
+        );
+
+        let mut shadowed_default_ui = MockUI::new();
+        let shadowed_default_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                env: Some("ci".to_string()),
+                workflow: Some("default".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            shadowed_default_cmd
+                .execute(&mut shadowed_default_ui)
+                .unwrap()
+                .success
+        );
+        assert!(
+            shadowed_default_ui.hints().is_empty(),
+            "expected no hint for shadowed default workflow, got: {:?}",
+            shadowed_default_ui.hints()
+        );
+
+        let mut shadowed_step_ui = MockUI::new();
+        let shadowed_step_cmd = StatusCommand::new(
+            temp.path(),
+            StatusArgs {
+                env: Some("ci".to_string()),
+                step: Some("default-only".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            shadowed_step_cmd
+                .execute(&mut shadowed_step_ui)
+                .unwrap()
+                .success
+        );
+        assert!(
+            shadowed_step_ui.hints().is_empty(),
+            "expected no hint for step owned only by shadowed default workflow, got: {:?}",
+            shadowed_step_ui.hints()
+        );
     }
 }

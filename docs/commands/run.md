@@ -58,6 +58,8 @@ Run only database setup:
 bivvy run --only=database
 ```
 
+If any step passed to `--only` is not part of the selected workflow, Bivvy exits with code `2` and names the workflow that contains the step when one exists.
+
 Skip seeds step:
 
 ```bash

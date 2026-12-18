@@ -22,7 +22,10 @@ use super::tree_cache::{
     evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
     PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
-use super::workflow::{record_step_state, RunContext, RunProgress, WorkflowResult, WorkflowRunner};
+use super::workflow::{
+    persist_step_state, record_and_persist_satisfied, record_step_state, RunContext, RunProgress,
+    WorkflowResult, WorkflowRunner,
+};
 
 /// Return whether executing `step` requires process-wide exclusive lock/signal state.
 pub(super) fn step_requires_exclusive_guard(
@@ -141,6 +144,7 @@ impl<'a> WorkflowRunner<'a> {
         let steps_map = &self.steps;
         let snapshot_store = &mut self.snapshot_store;
         let tree_result_store = &mut self.tree_result_store;
+        let state_project_id = self.state_project_id.as_ref();
         let state_settings = &self.config.settings.state;
         let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
         let tree_session = TreeRunSession::try_new(
@@ -294,6 +298,9 @@ impl<'a> WorkflowRunner<'a> {
                                     state_store,
                                     project_root,
                                 );
+                                if !options.dry_run {
+                                    persist_step_state(state_store, state_project_id, step_name);
+                                }
                             }
                             all_success = false;
                             failed_steps.insert(step_name.clone());
@@ -333,6 +340,13 @@ impl<'a> WorkflowRunner<'a> {
                                     name: step_name,
                                     result: &skip_result,
                                 });
+                                record_and_persist_satisfied(
+                                    state.as_deref_mut(),
+                                    state_project_id,
+                                    step_name,
+                                    false,
+                                    options.dry_run,
+                                );
                                 slot_results[idx] = Some(skip_result);
                                 scheduler.mark_done(idx);
                                 continue;
@@ -353,6 +367,13 @@ impl<'a> WorkflowRunner<'a> {
                                     name: step_name,
                                     result: &skip_result,
                                 });
+                                record_and_persist_satisfied(
+                                    state.as_deref_mut(),
+                                    state_project_id,
+                                    step_name,
+                                    false,
+                                    options.dry_run,
+                                );
                                 slot_results[idx] = Some(skip_result);
                                 scheduler.mark_done(idx);
                                 continue;
@@ -473,6 +494,9 @@ impl<'a> WorkflowRunner<'a> {
 
                     if let Some(ref mut state_store) = state {
                         record_step_state(step, step_name, &result, state_store, project_root);
+                        if !options.dry_run {
+                            persist_step_state(state_store, state_project_id, step_name);
+                        }
                     }
 
                     record_step_tree_outcome(
