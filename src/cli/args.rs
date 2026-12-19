@@ -37,7 +37,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub debug: bool,
 
-    /// Trust all remote extends URLs without prompting
+    /// Trust remote config and script URLs without prompting
     #[arg(long, global = true)]
     pub trust: bool,
 

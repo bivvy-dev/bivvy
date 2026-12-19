@@ -269,19 +269,16 @@ impl Command for AddCommand {
             load_merged_config(&self.project_root)?
         };
 
-        // Build the registry, including remote sources when configured.
         let registry = if config.template_sources.is_empty() {
             Registry::new(Some(&self.project_root))?
         } else {
             Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)?
         };
+        for warning in registry.warnings() {
+            ui.warning(warning);
+        }
 
-        // Validate template exists
-        let template = registry
-            .get(template_name)
-            .ok_or_else(|| BivvyError::UnknownTemplate {
-                name: template_name.clone(),
-            })?;
+        let (template, _) = registry.resolve(template_name)?;
 
         // Determine step name
         let step_name = self

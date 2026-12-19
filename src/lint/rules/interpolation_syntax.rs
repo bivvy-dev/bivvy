@@ -25,13 +25,15 @@ use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 
 /// Built-in variable names always available during interpolation.
-const BUILTINS: &[&str] = &["bivvy_version", "project_name", "project_root"];
+const BUILTINS: &[&str] = &[
+    "bivvy_version",
+    "project_name",
+    "project_root",
+    "scripts_dir",
+];
 
-/// Recognized "namespaces" in dotted interpolation references. Bivvy
-/// itself doesn't use namespaces, but we recognize a small allowlist
-/// so users who reach for `${env.X}` or `${vars.X}` get a more
-/// targeted diagnostic.
-const KNOWN_NAMESPACES: &[&str] = &["vars", "env", "secrets", "inputs", "prompts"];
+/// Recognized "namespaces" in dotted interpolation references.
+const KNOWN_NAMESPACES: &[&str] = &["vars", "env", "secrets", "inputs", "prompts", "scripts"];
 
 /// Detects malformed interpolation in string-valued config fields.
 pub struct InterpolationSyntaxErrorRule;
@@ -57,6 +59,7 @@ impl LintRule for InterpolationSyntaxErrorRule {
         let known = KnownNames {
             vars: config.vars.keys().cloned().collect(),
             secrets: config.secrets.keys().cloned().collect(),
+            scripts: config.scripts.keys().cloned().collect(),
             prompts: config
                 .steps
                 .values()
@@ -72,7 +75,6 @@ impl LintRule for InterpolationSyntaxErrorRule {
 
         let mut diagnostics = Vec::new();
 
-        // Visit each string field, tagged with a path label.
         for (step_name, step) in &config.steps {
             if let Some(ref cmd) = step.execution.command {
                 inspect_string(
@@ -137,6 +139,7 @@ impl LintRule for InterpolationSyntaxErrorRule {
 struct KnownNames {
     vars: HashSet<String>,
     secrets: HashSet<String>,
+    scripts: HashSet<String>,
     prompts: HashSet<String>,
 }
 
@@ -153,20 +156,18 @@ fn inspect_string(value: &str, path: &str, ctx: &InspectCtx<'_>, out: &mut Vec<L
     let severity = ctx.severity;
     let known_vars = &ctx.known.vars;
     let known_secrets = &ctx.known.secrets;
+    let known_scripts = &ctx.known.scripts;
     let known_prompts = &ctx.known.prompts;
-    // 1. Unterminated `${...`. Find every `${` start that isn't escaped
-    //    (`$${`) and verify a closing brace exists before EOF.
+
     let bytes = value.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i] == b'$' && bytes[i + 1] == b'{' {
-            // Check for escape: previous char is also '$' (i.e. `$${`).
-            // The `$$` form is the escape.
-            if i > 0 && bytes[i - 1] == b'$' {
+            let is_escaped = i > 0 && bytes[i - 1] == b'$';
+            if is_escaped {
                 i += 2;
                 continue;
             }
-            // Look for closing brace.
             if value[i + 2..].find('}').is_none() {
                 out.push(
                     LintDiagnostic::new(
@@ -179,9 +180,6 @@ fn inspect_string(value: &str, path: &str, ctx: &InspectCtx<'_>, out: &mut Vec<L
                     )
                     .with_suggestion("Close the interpolation with `}`".to_string()),
                 );
-                // After reporting the unterminated start, stop scanning
-                // this string — extracted variables below will likely
-                // pick up nonsense for the unclosed segment.
                 return;
             }
             i += 2;
@@ -190,7 +188,6 @@ fn inspect_string(value: &str, path: &str, ctx: &InspectCtx<'_>, out: &mut Vec<L
         i += 1;
     }
 
-    // 2. Empty `${}`.
     if value.contains("${}") {
         out.push(
             LintDiagnostic::new(
@@ -202,23 +199,18 @@ fn inspect_string(value: &str, path: &str, ctx: &InspectCtx<'_>, out: &mut Vec<L
         );
     }
 
-    // 3. Variable name resolution. `extract_variables` returns names
-    //    found between `${` and `}` (escapes already handled).
     let names = extract_variables(value);
     for name in names {
         if name.is_empty() {
-            continue; // already reported above
+            continue;
         }
-        // Dotted reference?
         if let Some((ns, key)) = name.split_once('.') {
             if KNOWN_NAMESPACES.contains(&ns) {
-                // Recognized namespace; verify key.
                 let known = match ns {
                     "vars" => known_vars.contains(key),
                     "secrets" => known_secrets.contains(key),
+                    "scripts" => known_scripts.contains(key),
                     "prompts" => known_prompts.contains(key),
-                    // env and inputs are populated at runtime; we can't
-                    // verify them here. Treat as accepted.
                     "env" | "inputs" => true,
                     _ => false,
                 };
@@ -256,8 +248,6 @@ fn inspect_string(value: &str, path: &str, ctx: &InspectCtx<'_>, out: &mut Vec<L
                 );
             }
         } else {
-            // Flat reference. Check if it's a known var, secret, prompt,
-            // built-in, or env-var-shaped name (uppercase + underscores).
             let is_known = known_vars.contains(&name)
                 || known_secrets.contains(&name)
                 || known_prompts.contains(&name)
@@ -473,5 +463,32 @@ mod tests {
         let suggestion = diags[0].suggestion.as_ref().unwrap();
         assert!(suggestion.contains("typo_var"));
         assert!(suggestion.contains("vars"));
+    }
+
+    #[test]
+    fn accepts_scripts_dir_and_known_script_references() {
+        let rule = InterpolationSyntaxErrorRule;
+        let mut config = config_with_command("${scripts_dir}/gate.sh && ${scripts.gate.sh}");
+        config.scripts.insert(
+            "gate.sh".to_string(),
+            crate::config::ScriptConfig {
+                url: "https://api.github.com/repos/org/repo/contents/scripts/gate.sh".to_string(),
+                auth: None,
+                executable: true,
+            },
+        );
+
+        let diags = rule.check(&config);
+        assert!(diags.is_empty(), "got {:?}", diags);
+    }
+
+    #[test]
+    fn flags_unknown_script_reference() {
+        let rule = InterpolationSyntaxErrorRule;
+        let config = config_with_command("${scripts.missing.sh}");
+
+        let diags = rule.check(&config);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("scripts.missing.sh"));
     }
 }

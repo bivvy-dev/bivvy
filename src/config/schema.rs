@@ -185,6 +185,10 @@ pub struct BivvyConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extends: Option<Vec<ExtendsConfig>>,
 
+    /// Remote scripts fetched and made available to steps
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub scripts: HashMap<String, ScriptConfig>,
+
     /// Custom requirement definitions
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub requirements: HashMap<String, CustomRequirement>,
@@ -1233,11 +1237,12 @@ fn default_timeout() -> u64 {
 }
 
 /// Cache configuration for remote templates
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
-    /// Time-to-live (e.g., "7d", "24h")
-    pub ttl: String,
+    /// Legacy time-to-live field retained for compatibility; remote sources always revalidate via ETag
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
 
     /// Cache strategy: etag, git
     #[serde(default)]
@@ -1252,34 +1257,56 @@ pub enum CacheStrategy {
     Git,
 }
 
-/// Authentication for remote template sources
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// Authentication for remote configs, templates, and scripts
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Auth type: bearer, header
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub auth_type: AuthType,
 
     /// Environment variable containing the token
     pub token_env: String,
 
     /// Custom header name (for header auth type)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthType {
+    #[default]
     Bearer,
     Header,
 }
 
 /// Config inheritance source
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendsConfig {
     /// URL to base config
     pub url: String,
+
+    /// Authentication configuration for private remote configs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthConfig>,
+}
+
+/// Remote script file fetched and made available to steps
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptConfig {
+    /// URL to the script file (for example a GitHub Contents API URL)
+    pub url: String,
+
+    /// Authentication configuration for private remote scripts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthConfig>,
+
+    /// Whether to mark the fetched script executable on Unix (defaults to true)
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub executable: bool,
 }
 
 /// Secret configuration

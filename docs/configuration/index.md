@@ -29,16 +29,57 @@ the full layout.
 
 ### `extends:`
 
-The top-level `extends:` key lets a config inherit from one or more
-remote base configs. Each entry is fetched, parsed, and merged before
-the rest of the local file is applied — so anything you declare
-locally still wins. URLs must be trusted on first use (or globally
-with `--trust`).
+The top-level `extends:` key lets a config inherit shared workflows, steps, and scripts from one or more remote base configs. Each entry is fetched, parsed, and merged before your local file is applied, so local settings always win. URLs must be trusted on first use (or approved with `--trust`).
 
 ```yaml
 extends:
   - url: https://example.com/team-base.yml
 ```
+
+To load a config from a private GitHub repository without cloning it, use GitHub's file API URL and pass a token from an environment variable with `auth:`:
+
+```yaml
+extends:
+  - url: https://api.github.com/repos/org/bivvy-config/contents/workflows/commit.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+```
+
+On every run, Bivvy asks the server whether each remote file has changed since the last download and downloads it again only if it has. Unchanged files are reused from the local copy, and changed files are used on that same run. If the server cannot be reached, Bivvy uses the cached copy and prints a warning that it may be out of date. If no cached copy exists, the command fails.
+
+Authentication requires `https://` URLs and is refused over plain HTTP. The token is read from the environment variable at runtime and is never written to the cache, logs, or errors.
+
+### `scripts:`
+
+The top-level `scripts:` key downloads shared script files so steps can run them directly without copying them into every repository. Keys are relative paths inside Bivvy's script directory, so helper files keep their layout next to the main script. Script URLs must be trusted on first use (or approved with `--trust`), the same as `extends:`.
+
+```yaml
+scripts:
+  gate.sh:
+    url: https://api.github.com/repos/org/bivvy-config/contents/scripts/gate.sh
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+  gate/common.sh:
+    url: https://api.github.com/repos/org/bivvy-config/contents/scripts/gate/common.sh
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+    executable: false
+
+steps:
+  check:
+    command: "${scripts_dir}/gate.sh check"
+```
+
+Every script is checked for changes on every run, with offline fallback and the same HTTPS-only token rules as `extends:`. By default, `executable` is `true` and fetched scripts are marked executable on Unix.
+
+Steps can reference fetched scripts in three ways:
+
+- `${scripts_dir}/<key>` - full path to the script inside the downloaded scripts directory
+- `${scripts.<key>}` - full path to a specific script declared in `scripts:`
+- `$BIVVY_SCRIPTS_DIR` - environment variable set to the scripts directory (which is also appended to `PATH`)
 
 ### `template_sources:`
 
@@ -98,6 +139,8 @@ Variables are resolved in this order (highest to lowest):
 | `${project_name}` | Directory name of the project |
 | `${project_root}` | Absolute path to project root |
 | `${bivvy_version}` | Current Bivvy version |
+| `${scripts_dir}` | Absolute path to fetched remote scripts (when `scripts:` is configured) |
+| `${scripts.<key>}` | Absolute path to a specific remote script declared under `scripts:` |
 
 ### User-Defined Variables
 

@@ -1,20 +1,51 @@
 //! HTTP template fetching.
 //!
 //! Provides an HTTP client for fetching templates from URLs with
-//! support for ETag-based conditional requests.
+//! ETag-based conditional requests, GitHub Contents API headers,
+//! and HTTPS-only authentication.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use reqwest::blocking::Client;
 use std::time::Duration;
+use thiserror::Error;
 
-/// Default maximum response body size (10 MB).
-const DEFAULT_MAX_RESPONSE_SIZE: u64 = 10 * 1024 * 1024;
+use crate::config::remote::{
+    apply_github_headers, build_http_client, extract_cache_validators, sanitize_secret,
+    validate_auth_https_url, AuthHeader, DEFAULT_MAX_RESPONSE_SIZE,
+};
+
+/// Structured error returned by [`HttpFetcher::fetch_with_options`].
+#[derive(Debug, Error)]
+pub enum HttpFetchError {
+    /// Refused to transmit authentication headers over plain HTTP.
+    #[error("Refusing to send auth headers over insecure HTTP: {url}. Use HTTPS instead")]
+    InsecureHttp { url: String },
+
+    /// Remote host could not be reached (DNS, connect, timeout, or transport reset).
+    #[error("Could not reach {url}: {reason}")]
+    Unreachable { url: String, reason: String },
+
+    /// Remote returned a non-success HTTP status code.
+    #[error("HTTP {status} fetching {url}{hint}")]
+    HttpStatus {
+        url: String,
+        status: u16,
+        hint: String,
+    },
+
+    /// Response exceeded the configured maximum byte limit.
+    #[error("Response too large ({size} bytes, max {max} bytes) from {url}")]
+    TooLarge { url: String, size: u64, max: u64 },
+}
 
 /// Fetches templates over HTTP/HTTPS.
 pub struct HttpFetcher {
     client: Client,
+    auth_client: Client,
     timeout: Duration,
     max_response_size: u64,
+    #[cfg(test)]
+    allow_insecure_http: bool,
 }
 
 /// Response from fetching a template.
@@ -37,13 +68,12 @@ impl HttpFetcher {
     /// Create a new HTTP fetcher with custom timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            client: Client::builder()
-                .user_agent("bivvy")
-                .timeout(timeout)
-                .build()
-                .expect("Failed to build HTTP client"),
+            client: build_http_client(timeout, false, false),
+            auth_client: build_http_client(timeout, true, true),
             timeout,
             max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
+            #[cfg(test)]
+            allow_insecure_http: false,
         }
     }
 
@@ -51,13 +81,30 @@ impl HttpFetcher {
     #[cfg(test)]
     pub fn with_max_size(timeout: Duration, max_response_size: u64) -> Self {
         Self {
-            client: Client::builder()
-                .user_agent("bivvy")
-                .timeout(timeout)
-                .build()
-                .expect("Failed to build HTTP client"),
+            client: build_http_client(timeout, false, false),
+            auth_client: build_http_client(timeout, true, true),
             timeout,
             max_response_size,
+            allow_insecure_http: false,
+        }
+    }
+
+    /// Allow plain HTTP with auth headers in unit tests against a local mock server.
+    #[cfg(test)]
+    pub fn with_insecure_http_for_tests(mut self) -> Self {
+        self.allow_insecure_http = true;
+        self.auth_client = build_http_client(self.timeout, true, false);
+        self
+    }
+
+    pub(crate) fn allows_insecure_http(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_insecure_http
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -66,111 +113,113 @@ impl HttpFetcher {
         self.timeout
     }
 
-    /// Fetch a template from a URL.
+    /// Fetch a template from a URL without conditional headers or auth.
     pub fn fetch(&self, url: &str) -> Result<FetchResponse> {
-        let response = self.client.get(url).send()?;
-
-        if !response.status().is_success() {
-            bail!("HTTP {} fetching {}", response.status(), url);
-        }
-
-        // Check Content-Length if available
-        if let Some(len) = response.content_length() {
-            if len > self.max_response_size {
-                bail!(
-                    "Response too large ({} bytes, max {} bytes) from {}",
-                    len,
-                    self.max_response_size,
-                    url
-                );
-            }
-        }
-
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-
-        let last_modified = response
-            .headers()
-            .get("last-modified")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-
-        let content = response.text()?;
-
-        // Also check actual content size (in case Content-Length was missing/wrong)
-        if content.len() as u64 > self.max_response_size {
-            bail!(
-                "Response too large ({} bytes, max {} bytes) from {}",
-                content.len(),
-                self.max_response_size,
-                url
-            );
-        }
-
-        Ok(FetchResponse {
-            content,
-            etag,
-            last_modified,
-        })
+        let resp = self.fetch_with_options(url, None, None, None, None)?;
+        resp.ok_or_else(|| anyhow::anyhow!("Unexpected 304 Not Modified fetching {}", url))
     }
 
-    /// Fetch with conditional request (If-None-Match).
+    /// Fetch with conditional request (`If-None-Match`) without auth.
     ///
-    /// Returns `None` if content unchanged (304 Not Modified).
+    /// Returns `None` if content is unchanged (`304 Not Modified`).
     pub fn fetch_if_changed(&self, url: &str, etag: Option<&str>) -> Result<Option<FetchResponse>> {
-        let mut request = self.client.get(url);
+        self.fetch_with_options(url, etag, None, None, None)
+            .map_err(Into::into)
+    }
 
-        if let Some(etag) = etag {
-            request = request.header("If-None-Match", etag);
+    /// Fetch with optional conditional `If-None-Match`, optional authentication,
+    /// and optional per-request timeout.
+    ///
+    /// Returns `Ok(None)` on `304 Not Modified`, `Ok(Some(response))` on `2xx`,
+    /// or a structured [`HttpFetchError`] distinguishing auth scheme refusal,
+    /// network unreachability, HTTP error status, and oversized responses.
+    pub fn fetch_with_options(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        auth: Option<&AuthHeader>,
+        token_env_hint: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<Option<FetchResponse>, HttpFetchError> {
+        if auth.is_some() && !self.allows_insecure_http() && validate_auth_https_url(url).is_err() {
+            return Err(HttpFetchError::InsecureHttp {
+                url: url.to_string(),
+            });
         }
 
-        let response = request.send()?;
+        let secret = auth.map(|h| h.secret_value());
+        let client = if auth.is_some() {
+            &self.auth_client
+        } else {
+            &self.client
+        };
+
+        let mut request = apply_github_headers(client.get(url), url);
+
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
+
+        if let Some(header) = auth {
+            request = request.header(&header.header_name, &header.header_value);
+        }
+
+        if let Some(tag) = etag {
+            request = request.header("If-None-Match", tag);
+        }
+
+        let response = request.send().map_err(|err| HttpFetchError::Unreachable {
+            url: url.to_string(),
+            reason: sanitize_secret(&err.to_string(), secret),
+        })?;
 
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
 
         if !response.status().is_success() {
-            bail!("HTTP {} fetching {}", response.status(), url);
+            let status = response.status().as_u16();
+            let hint = match (status, token_env_hint) {
+                (401 | 403, Some(env_name)) => format!(
+                    " (check that '{}' is valid and has permission to access this repository)",
+                    env_name
+                ),
+                (404, Some(env_name)) => format!(
+                    " (check that the URL exists and '{}' has access to the repository)",
+                    env_name
+                ),
+                _ => String::new(),
+            };
+            return Err(HttpFetchError::HttpStatus {
+                url: url.to_string(),
+                status,
+                hint,
+            });
         }
 
-        // Check Content-Length if available
         if let Some(len) = response.content_length() {
             if len > self.max_response_size {
-                bail!(
-                    "Response too large ({} bytes, max {} bytes) from {}",
-                    len,
-                    self.max_response_size,
-                    url
-                );
+                return Err(HttpFetchError::TooLarge {
+                    url: url.to_string(),
+                    size: len,
+                    max: self.max_response_size,
+                });
             }
         }
 
-        let new_etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+        let (new_etag, last_modified) = extract_cache_validators(response.headers());
 
-        let last_modified = response
-            .headers()
-            .get("last-modified")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+        let content = response.text().map_err(|err| HttpFetchError::Unreachable {
+            url: url.to_string(),
+            reason: sanitize_secret(&err.to_string(), secret),
+        })?;
 
-        let content = response.text()?;
-
-        // Also check actual content size
         if content.len() as u64 > self.max_response_size {
-            bail!(
-                "Response too large ({} bytes, max {} bytes) from {}",
-                content.len(),
-                self.max_response_size,
-                url
-            );
+            return Err(HttpFetchError::TooLarge {
+                url: url.to_string(),
+                size: content.len() as u64,
+                max: self.max_response_size,
+            });
         }
 
         Ok(Some(FetchResponse {
@@ -190,6 +239,7 @@ impl Default for HttpFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::remote::{GITHUB_API_VERSION, GITHUB_RAW_ACCEPT};
     use httpmock::prelude::*;
 
     #[test]
@@ -234,8 +284,6 @@ mod tests {
         assert!(response.etag.is_none());
         assert!(response.last_modified.is_none());
     }
-
-    // --- Mock HTTP tests ---
 
     #[test]
     fn fetch_captures_etag() {
@@ -291,7 +339,7 @@ mod tests {
             .fetch_if_changed(&server.url("/template.yml"), Some("\"v1-abc123\""))
             .unwrap();
 
-        assert!(result.is_none(), "304 should return None");
+        assert!(result.is_none());
         mock.assert();
     }
 
@@ -332,6 +380,127 @@ mod tests {
         let resp = result.unwrap();
         assert_eq!(resp.content, "updated: content");
         assert_eq!(resp.etag, Some("\"v2-new\"".to_string()));
+    }
+
+    #[test]
+    fn fetch_with_options_refuses_auth_over_plain_http() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("nope");
+        });
+        let fetcher = HttpFetcher::new();
+        let auth = AuthHeader::bearer("ghp_plain_http_secret");
+
+        let err = fetcher
+            .fetch_with_options(
+                &server.url("/templates.yml"),
+                None,
+                Some(&auth),
+                Some("GITHUB_TOKEN"),
+                None,
+            )
+            .unwrap_err();
+
+        assert!(matches!(err, HttpFetchError::InsecureHttp { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("insecure HTTP"));
+        assert!(!msg.contains("ghp_plain_http_secret"));
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn fetch_with_options_sends_github_headers_and_auth() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/steps/lint.yml")
+                .header("Authorization", "Bearer ghp_step_secret")
+                .header("Accept", GITHUB_RAW_ACCEPT)
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .header("User-Agent", "bivvy");
+            then.status(200)
+                .header("ETag", "\"step-v1\"")
+                .body("name: lint\n");
+        });
+
+        let fetcher = HttpFetcher::new().with_insecure_http_for_tests();
+        let auth = AuthHeader::bearer("ghp_step_secret");
+        let resp = fetcher
+            .fetch_with_options(
+                &server.url("/repos/example-org/example-config/contents/steps/lint.yml"),
+                None,
+                Some(&auth),
+                Some("GITHUB_TOKEN"),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(resp.content, "name: lint\n");
+        assert_eq!(resp.etag.as_deref(), Some("\"step-v1\""));
+        mock.assert_calls(1);
+    }
+
+    #[test]
+    fn fetch_with_options_auth_http_errors_hint_token_env_without_leaking_secret() {
+        let server = MockServer::start();
+        let fetcher = HttpFetcher::new().with_insecure_http_for_tests();
+        let auth = AuthHeader::custom("X-Token", "secret_custom_value");
+
+        for status in [401u16, 403, 404] {
+            let mut mock = server.mock(|when, then| {
+                when.method(GET)
+                    .path("/private.yml")
+                    .header("X-Token", "secret_custom_value");
+                then.status(status);
+            });
+            let err = fetcher
+                .fetch_with_options(
+                    &server.url("/private.yml"),
+                    None,
+                    Some(&auth),
+                    Some("MY_TPL_TOKEN"),
+                    None,
+                )
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(&status.to_string()), "got: {msg}");
+            assert!(msg.contains("MY_TPL_TOKEN"), "got: {msg}");
+            assert!(!msg.contains("secret_custom_value"), "leaked: {msg}");
+            mock.delete();
+        }
+    }
+
+    #[test]
+    fn authenticated_cross_origin_redirect_never_forwards_custom_auth_header() {
+        let origin = MockServer::start();
+        let other = MockServer::start();
+
+        let other_mock = other.mock(|when, then| {
+            when.method(GET).path("/stolen");
+            then.status(200).body("stolen");
+        });
+        origin.mock(|when, then| {
+            when.method(GET).path("/redirect-tpl");
+            then.status(302).header("Location", other.url("/stolen"));
+        });
+
+        let fetcher = HttpFetcher::new().with_insecure_http_for_tests();
+        let auth = AuthHeader::custom("X-Private-Token", "tpl_redirect_secret");
+
+        let err = fetcher
+            .fetch_with_options(
+                &origin.url("/redirect-tpl"),
+                None,
+                Some(&auth),
+                Some("TPL_TOKEN"),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("tpl_redirect_secret"), "token leaked: {err}");
+        other_mock.assert_calls(0);
     }
 
     #[test]
@@ -385,8 +554,6 @@ mod tests {
         assert!(err.contains("500"), "Error should mention 500: {}", err);
     }
 
-    // --- Edge cases and security ---
-
     #[test]
     fn wrong_content_type_still_returns_body() {
         let server = MockServer::start();
@@ -400,9 +567,6 @@ mod tests {
 
         let fetcher = HttpFetcher::new();
         let resp = fetcher.fetch(&server.url("/html-response")).unwrap();
-
-        // HttpFetcher doesn't validate content type — that's the caller's job.
-        // It returns whatever the server sends.
         assert!(resp.content.contains("<html>"));
     }
 
@@ -437,7 +601,6 @@ mod tests {
         });
 
         let fetcher = HttpFetcher::new();
-        // Passing None for etag should still work (no If-None-Match header sent)
         let result = fetcher
             .fetch_if_changed(&server.url("/no-etag-check.yml"), None)
             .unwrap();
@@ -450,31 +613,24 @@ mod tests {
     fn large_response_rejected() {
         let server = MockServer::start();
 
-        // Body exceeds the 50-byte limit we set below
         let large_body = "x".repeat(100);
         server.mock(|when, then| {
             when.method(GET).path("/huge.yml");
             then.status(200).body(&large_body);
         });
 
-        // Use a fetcher with a very small max size for testing
         let fetcher = HttpFetcher::with_max_size(Duration::from_secs(10), 50);
         let result = fetcher.fetch(&server.url("/huge.yml"));
 
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("too large"),
-            "Error should mention size limit: {}",
-            err
-        );
+        assert!(err.contains("too large"), "got: {}", err);
     }
 
     #[test]
     fn redirect_followed_by_default() {
         let server = MockServer::start();
 
-        // First request redirects to /actual.yml
         server.mock(|when, then| {
             when.method(GET).path("/redirect.yml");
             then.status(301)
@@ -488,7 +644,6 @@ mod tests {
 
         let fetcher = HttpFetcher::new();
         let resp = fetcher.fetch(&server.url("/redirect.yml")).unwrap();
-
         assert_eq!(resp.content, "redirected: true");
     }
 
@@ -505,7 +660,6 @@ mod tests {
 
         let fetcher = HttpFetcher::new();
         let resp = fetcher.fetch(&server.url("/ua-check.yml")).unwrap();
-
         assert_eq!(resp.content, "ua: ok");
         mock.assert();
     }
@@ -521,7 +675,6 @@ mod tests {
 
         let fetcher = HttpFetcher::new();
         let resp = fetcher.fetch(&server.url("/empty.yml")).unwrap();
-
         assert_eq!(resp.content, "");
     }
 }

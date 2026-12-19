@@ -24,7 +24,8 @@ Complete reference for every configurable field in Bivvy. See the annotated YAML
 | `secrets` | map of [Secret](#secret) | `{}` | External secret providers |
 | `requirements` | map of [CustomRequirement](#custom-requirement) | `{}` | Custom requirement definitions |
 | `vars` | map of [VarDefinition](#var-definition) | `{}` | User-defined variables for interpolation |
-| `extends` | list of `{url}` | — | Base configs to inherit |
+| `extends` | list of [Extends](#extends) | - | Remote base configs to inherit |
+| `scripts` | map of [Script](#script) | `{}` | Remote script files fetched for steps to run |
 
 ### Settings
 
@@ -273,23 +274,17 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `url` | string | **required** | URL to template repository |
 | `priority` | int | `100` | Lower = higher priority |
 | `timeout` | int | `30` | Network timeout (seconds) |
-| `cache` | [Cache](#cache) | — | Cache configuration |
-| `auth` | [Auth](#auth) | — | Authentication |
+| `cache` | [Cache](#cache) | - | Legacy cache block (optional; ignored because HTTP sources always check the server for changes on every run) |
+| `auth` | [Auth](#auth) | - | Authentication |
 
 ### Cache
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `ttl` | string | **required** | Time-to-live (`"7d"`, `"24h"`) |
-| `strategy` | `etag` \| `git` | `etag` | Cache invalidation strategy |
-
-### Auth
+Retained for compatibility with older configs. On every run, Bivvy asks the server whether each remote template file has changed since the last download, with no time-based cache expiry.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `bearer` \| `header` | **required** | Auth type |
-| `token_env` | string | **required** | Env var containing the token |
-| `header` | string | — | Custom header name (for `type: header`) |
+| `ttl` | string | - | Legacy time-to-live field (ignored) |
+| `strategy` | `etag` \| `git` | `etag` | Legacy cache strategy field |
 
 ### Secret
 
@@ -343,6 +338,35 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional — only 
 | `timeout` | int \| string | Override wall-clock step timeout (`0` or `"none"` disables it) |
 | `no_output_timeout` | int \| string | Override no-output watchdog limit (`0` or `"none"` disables it) |
 | `slot_weight` | int \| `"all"` | Override machine-wide run-slot weight (alias `weight`) |
+
+### Extends
+
+Each entry in the top-level `extends` list loads a remote YAML config file.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `url` | string | **required** | URL to the base config (for example a GitHub Contents API URL) |
+| `auth` | [Auth](#auth) | - | Optional authentication for private URLs (requires `https://`) |
+
+### Script
+
+Each entry in the top-level `scripts` map downloads a remote script file into the shared scripts directory under its relative key path.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `url` | string | **required** | URL to the script file (for example a GitHub Contents API URL) |
+| `auth` | [Auth](#auth) | - | Optional authentication for private URLs (requires `https://`) |
+| `executable` | bool | `true` | Mark the fetched script executable on Unix |
+
+### Auth
+
+Shared authentication configuration used by `extends`, `template_sources`, and `scripts`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `type` | `bearer` \| `header` | `bearer` | Authentication header style |
+| `token_env` | string | **required** | Environment variable containing the token |
+| `header` | string | `X-Auth-Token` | Custom header name when `type` is `header` |
 
 ### Var Definition
 

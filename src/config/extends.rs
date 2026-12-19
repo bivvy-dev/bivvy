@@ -1,18 +1,19 @@
 //! Configuration inheritance resolution.
 //!
 //! This module handles the `extends:` configuration feature, which allows
-//! configs to inherit from remote base configurations.
+//! configs to inherit from remote base configurations with optional
+//! authentication and ETag revalidation on every run.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
 use super::merger::deep_merge_with_leaves;
-use super::remote::RemoteFetcher;
+use super::remote::{validate_auth_config_url, RemoteFetcher};
 use super::schema::{BivvyConfig, ExtendsConfig};
 
-/// Resolves configuration inheritance chain.
+/// Resolves configuration inheritance chains.
 ///
 /// # Example
 ///
@@ -21,7 +22,6 @@ use super::schema::{BivvyConfig, ExtendsConfig};
 ///
 /// let resolver = ExtendsResolver::new();
 ///
-/// // Resolve a config that extends a remote base
 /// let config: BivvyConfig = serde_yaml::from_str(r#"
 /// extends:
 ///   - url: https://example.com/base-config.yml
@@ -33,6 +33,7 @@ use super::schema::{BivvyConfig, ExtendsConfig};
 pub struct ExtendsResolver {
     fetcher: RemoteFetcher,
     max_depth: usize,
+    env_vars: HashMap<String, String>,
 }
 
 impl ExtendsResolver {
@@ -41,6 +42,7 @@ impl ExtendsResolver {
         Self {
             fetcher: RemoteFetcher::new(Duration::from_secs(30)),
             max_depth: 10,
+            env_vars: HashMap::new(),
         }
     }
 
@@ -49,7 +51,16 @@ impl ExtendsResolver {
         Self {
             fetcher,
             max_depth: 10,
+            env_vars: HashMap::new(),
         }
+    }
+
+    /// Provide explicit environment variables for resolving auth tokens without
+    /// mutating the process environment.
+    #[cfg(test)]
+    pub fn with_env_vars(mut self, env_vars: HashMap<String, String>) -> Self {
+        self.env_vars = env_vars;
+        self
     }
 
     /// Create a resolver with custom max depth.
@@ -57,20 +68,23 @@ impl ExtendsResolver {
         Self {
             fetcher: RemoteFetcher::default(),
             max_depth,
+            env_vars: HashMap::new(),
         }
     }
 
     /// Resolve all extends references and merge configs.
     pub fn resolve(&self, config: &BivvyConfig) -> Result<BivvyConfig> {
-        self.resolve_with_visited(config, &mut HashSet::new(), 0, &mut |_| Ok(()))
+        let (resolved, warnings) = self.resolve_with_trust_and_warnings(config, &mut |_| Ok(()))?;
+        for warning in warnings {
+            tracing::warn!("{}", warning);
+        }
+        Ok(resolved)
     }
 
     /// Resolve extends with a trust checker.
     ///
     /// The `trust_check` closure is called for each URL before it is fetched.
     /// It should return `Ok(())` if the URL is trusted, or an error to abort.
-    /// This enables the caller to prompt the user, check a trust store, or
-    /// reject untrusted URLs based on the current trust policy.
     pub fn resolve_with_trust<F>(
         &self,
         config: &BivvyConfig,
@@ -79,7 +93,26 @@ impl ExtendsResolver {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        self.resolve_with_visited(config, &mut HashSet::new(), 0, trust_check)
+        let (resolved, warnings) = self.resolve_with_trust_and_warnings(config, trust_check)?;
+        for warning in warnings {
+            tracing::warn!("{}", warning);
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve extends with a trust checker and return any offline-fallback warnings.
+    pub fn resolve_with_trust_and_warnings<F>(
+        &self,
+        config: &BivvyConfig,
+        trust_check: &mut F,
+    ) -> Result<(BivvyConfig, Vec<String>)>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        let mut warnings = Vec::new();
+        let resolved =
+            self.resolve_with_visited(config, &mut HashSet::new(), 0, trust_check, &mut warnings)?;
+        Ok((resolved, warnings))
     }
 
     fn resolve_with_visited<F>(
@@ -88,6 +121,7 @@ impl ExtendsResolver {
         visited: &mut HashSet<String>,
         depth: usize,
         trust_check: &mut F,
+        warnings: &mut Vec<String>,
     ) -> Result<BivvyConfig>
     where
         F: FnMut(&str) -> Result<()>,
@@ -99,52 +133,41 @@ impl ExtendsResolver {
             ));
         }
 
-        // If no extends, return config as-is
         let extends = match &config.extends {
             Some(e) if !e.is_empty() => e,
             _ => return Ok(config.clone()),
         };
 
-        // Convert current config to Value for merging
         let config_value = serde_yaml::to_value(config)?;
-
-        // Environment override blocks should replace entirely, not field-merge
         let leaf_keys = std::collections::HashSet::from(["environments"]);
-
-        // Start with empty Value
         let mut merged = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
 
-        // Process each base config in order
         for ext in extends {
-            // Check for cycles
             if visited.contains(&ext.url) {
                 return Err(anyhow!("Circular extends detected: {}", ext.url));
             }
             visited.insert(ext.url.clone());
 
-            // Check trust before fetching
             trust_check(&ext.url)?;
 
-            // Fetch and parse base config
-            let content = self.fetcher.fetch(&ext.url)?;
-            let base_config: BivvyConfig = serde_yaml::from_str(&content)?;
+            let fetch_result =
+                self.fetcher
+                    .fetch_with_options(&ext.url, ext.auth.as_ref(), &self.env_vars)?;
+            if let Some(warning) = fetch_result.warning {
+                warnings.push(warning);
+            }
 
-            // Recursively resolve base's extends
+            let base_config: BivvyConfig = serde_yaml::from_str(&fetch_result.content)?;
+
             let resolved_base =
-                self.resolve_with_visited(&base_config, visited, depth + 1, trust_check)?;
+                self.resolve_with_visited(&base_config, visited, depth + 1, trust_check, warnings)?;
 
-            // Convert to Value and merge
             let base_value = serde_yaml::to_value(&resolved_base)?;
             merged = deep_merge_with_leaves(&merged, &base_value, &leaf_keys);
         }
 
-        // Finally merge the current config on top
         let final_value = deep_merge_with_leaves(&merged, &config_value, &leaf_keys);
-
-        // Deserialize back to BivvyConfig
         let mut final_config: BivvyConfig = serde_yaml::from_value(final_value)?;
-
-        // Clear extends from final config (already resolved)
         final_config.extends = None;
 
         Ok(final_config)
@@ -162,23 +185,16 @@ impl Default for ExtendsResolver {
     }
 }
 
-/// Known private/internal hostnames that should be blocked for SSRF prevention.
 const BLOCKED_HOSTS: &[&str] = &["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
 
-/// Known cloud metadata IP addresses.
 const BLOCKED_IPS: &[&str] = &["169.254.169.254", "100.100.100.200"];
 
-/// Extract the host from an HTTP/HTTPS URL.
 fn extract_host(url: &str) -> Option<String> {
-    // Strip scheme
     let without_scheme = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    // Take everything before the first '/' or end
     let host_port = without_scheme.split('/').next()?;
-    // Strip port if present
     let host = if host_port.starts_with('[') {
-        // IPv6: [::1]:8080
         host_port.split(']').next().map(|h| format!("{}]", h))
     } else {
         Some(host_port.split(':').next().unwrap_or(host_port).to_string())
@@ -195,7 +211,9 @@ pub fn validate_extends(extends: &[ExtendsConfig]) -> Result<()> {
         if !ext.url.starts_with("http://") && !ext.url.starts_with("https://") {
             return Err(anyhow!("Extends URL must be HTTP/HTTPS: {}", ext.url));
         }
-        // SSRF prevention: block private/internal addresses
+        if let Some(ref auth) = ext.auth {
+            validate_auth_config_url(&ext.url, auth)?;
+        }
         if let Some(host) = extract_host(&ext.url) {
             let host_lower = host.to_lowercase();
             if BLOCKED_HOSTS.iter().any(|&h| host_lower == h) {
@@ -210,7 +228,6 @@ pub fn validate_extends(extends: &[ExtendsConfig]) -> Result<()> {
                     ext.url
                 ));
             }
-            // Block 10.x.x.x, 172.16-31.x.x, 192.168.x.x ranges
             if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
                 if ip.is_private() || ip.is_loopback() || ip.is_link_local() {
                     return Err(anyhow!(
@@ -226,10 +243,25 @@ pub fn validate_extends(extends: &[ExtendsConfig]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::schema::{EnvironmentScopingConfig, ExecutionConfig};
+    use super::super::schema::{AuthConfig, AuthType, EnvironmentScopingConfig, ExecutionConfig};
     use super::*;
     use httpmock::prelude::*;
     use tempfile::TempDir;
+
+    fn extends_url(url: impl Into<String>) -> ExtendsConfig {
+        ExtendsConfig {
+            url: url.into(),
+            auth: None,
+        }
+    }
+
+    fn bearer_auth(token_env: &str) -> AuthConfig {
+        AuthConfig {
+            auth_type: AuthType::Bearer,
+            token_env: token_env.to_string(),
+            header: None,
+        }
+    }
 
     #[test]
     fn resolver_has_default_max_depth() {
@@ -273,22 +305,38 @@ mod tests {
     #[test]
     fn validate_extends_accepts_valid_urls() {
         let extends = vec![
-            ExtendsConfig {
-                url: "https://example.com/config.yml".to_string(),
-            },
-            ExtendsConfig {
-                url: "http://internal.example.com/base.yml".to_string(),
-            },
+            extends_url("https://example.com/config.yml"),
+            extends_url("http://internal.example.com/base.yml"),
         ];
 
         assert!(validate_extends(&extends).is_ok());
     }
 
     #[test]
-    fn validate_extends_rejects_empty_url() {
+    fn validate_extends_rejects_plain_http_with_auth() {
         let extends = vec![ExtendsConfig {
-            url: "".to_string(),
+            url: "http://example.com/config.yml".to_string(),
+            auth: Some(bearer_auth("GITHUB_TOKEN")),
         }];
+
+        let err = validate_extends(&extends).unwrap_err();
+        assert!(err.to_string().contains("insecure HTTP"));
+    }
+
+    #[test]
+    fn validate_extends_rejects_empty_token_env() {
+        let extends = vec![ExtendsConfig {
+            url: "https://api.github.com/repos/o/r/contents/base.yml".to_string(),
+            auth: Some(bearer_auth("   ")),
+        }];
+
+        let err = validate_extends(&extends).unwrap_err();
+        assert!(err.to_string().contains("token_env"));
+    }
+
+    #[test]
+    fn validate_extends_rejects_empty_url() {
+        let extends = vec![extends_url("")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -297,9 +345,7 @@ mod tests {
 
     #[test]
     fn validate_extends_rejects_non_http_url() {
-        let extends = vec![ExtendsConfig {
-            url: "file:///etc/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("file:///etc/config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -308,9 +354,7 @@ mod tests {
 
     #[test]
     fn validate_extends_rejects_relative_path() {
-        let extends = vec![ExtendsConfig {
-            url: "./base-config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("./base-config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -318,9 +362,7 @@ mod tests {
 
     #[test]
     fn validate_extends_blocks_localhost() {
-        let extends = vec![ExtendsConfig {
-            url: "http://localhost/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("http://localhost/config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -329,9 +371,7 @@ mod tests {
 
     #[test]
     fn validate_extends_blocks_127_0_0_1() {
-        let extends = vec![ExtendsConfig {
-            url: "http://127.0.0.1/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("http://127.0.0.1/config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -340,9 +380,7 @@ mod tests {
 
     #[test]
     fn validate_extends_blocks_metadata_ip() {
-        let extends = vec![ExtendsConfig {
-            url: "http://169.254.169.254/latest/meta-data/".to_string(),
-        }];
+        let extends = vec![extends_url("http://169.254.169.254/latest/meta-data/")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -351,9 +389,7 @@ mod tests {
 
     #[test]
     fn validate_extends_blocks_private_10_range() {
-        let extends = vec![ExtendsConfig {
-            url: "http://10.0.0.1/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("http://10.0.0.1/config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -362,9 +398,7 @@ mod tests {
 
     #[test]
     fn validate_extends_blocks_private_192_168_range() {
-        let extends = vec![ExtendsConfig {
-            url: "http://192.168.1.1/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("http://192.168.1.1/config.yml")];
 
         let result = validate_extends(&extends);
         assert!(result.is_err());
@@ -373,20 +407,16 @@ mod tests {
 
     #[test]
     fn validate_extends_allows_public_ip() {
-        let extends = vec![ExtendsConfig {
-            url: "https://1.2.3.4/config.yml".to_string(),
-        }];
+        let extends = vec![extends_url("https://1.2.3.4/config.yml")];
 
         assert!(validate_extends(&extends).is_ok());
     }
 
-    // --- Mock HTTP extends integration tests ---
-
-    fn resolver_with_mock(_server: &MockServer) -> ExtendsResolver {
+    fn resolver_with_temp() -> (TempDir, ExtendsResolver) {
         let temp = TempDir::new().unwrap();
-        let cache_dir = temp.keep().join("cache");
+        let cache_dir = temp.path().join("cache");
         let fetcher = RemoteFetcher::with_cache_dir(Duration::from_secs(10), cache_dir);
-        ExtendsResolver::with_fetcher(fetcher)
+        (temp, ExtendsResolver::with_fetcher(fetcher))
     }
 
     #[test]
@@ -407,21 +437,188 @@ steps:
         });
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // Base steps appear in result
         assert!(resolved.steps.contains_key("install"));
         assert_eq!(
             resolved.steps["install"].execution.command,
             Some("npm install".to_string())
         );
+    }
+
+    #[test]
+    fn extends_with_auth_sends_token_revalidates_and_updates_immediately() {
+        let server = MockServer::start();
+        let temp = TempDir::new().unwrap();
+        let token_env = "BIVVY_TEST_EXTENDS_TOKEN_1";
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(10), temp.path().join("cache"))
+                .with_insecure_http_for_tests();
+        let resolver = ExtendsResolver::with_fetcher(fetcher).with_env_vars(HashMap::from([(
+            token_env.to_string(),
+            "ghp_extends_secret_123".to_string(),
+        )]));
+
+        let url = server.url("/repos/example-org/example-config/contents/workflows/commit.yml");
+        let config = BivvyConfig {
+            extends: Some(vec![ExtendsConfig {
+                url: url.clone(),
+                auth: Some(bearer_auth(token_env)),
+            }]),
+            ..Default::default()
+        };
+
+        let mut mock1 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/workflows/commit.yml")
+                .header("Authorization", "Bearer ghp_extends_secret_123")
+                .header("Accept", "application/vnd.github.raw+json");
+            then.status(200)
+                .header("ETag", "\"rev1\"")
+                .body("steps:\n  check:\n    command: echo v1\n");
+        });
+
+        let (resolved1, warnings1) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(warnings1.is_empty());
+        assert_eq!(
+            resolved1.steps["check"].execution.command.as_deref(),
+            Some("echo v1")
+        );
+        mock1.assert_calls(1);
+        mock1.delete();
+
+        let mut mock2 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/workflows/commit.yml")
+                .header("Authorization", "Bearer ghp_extends_secret_123")
+                .header("If-None-Match", "\"rev1\"");
+            then.status(304);
+        });
+
+        let (resolved2, warnings2) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(warnings2.is_empty());
+        assert_eq!(
+            resolved2.steps["check"].execution.command.as_deref(),
+            Some("echo v1")
+        );
+        mock2.assert_calls(1);
+        mock2.delete();
+
+        let mut mock3 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/workflows/commit.yml")
+                .header("Authorization", "Bearer ghp_extends_secret_123")
+                .header("If-None-Match", "\"rev1\"");
+            then.status(200)
+                .header("ETag", "\"rev2\"")
+                .body("steps:\n  check:\n    command: echo v2\n");
+        });
+
+        let (resolved3, warnings3) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(warnings3.is_empty());
+        assert_eq!(
+            resolved3.steps["check"].execution.command.as_deref(),
+            Some("echo v2")
+        );
+        mock3.assert_calls(1);
+        mock3.delete();
+
+        let mock4 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/workflows/commit.yml")
+                .header("If-None-Match", "\"rev2\"");
+            then.status(304);
+        });
+        let (resolved4, warnings4) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(warnings4.is_empty());
+        assert_eq!(
+            resolved4.steps["check"].execution.command.as_deref(),
+            Some("echo v2")
+        );
+        mock4.assert_calls(1);
+    }
+
+    #[test]
+    fn extends_offline_fallback_returns_cached_config_and_warning() {
+        let (url, handle) = crate::config::remote::serve_once_then_close(
+            "/base-offline.yml",
+            "steps:\n  lint:\n    command: cargo clippy\n",
+            "\"v1\"",
+        );
+
+        let (_temp, resolver) = resolver_with_temp();
+
+        let config = BivvyConfig {
+            extends: Some(vec![extends_url(url)]),
+            ..Default::default()
+        };
+
+        let (first, first_warnings) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(first.steps.contains_key("lint"));
+        assert!(first_warnings.is_empty());
+        handle.join().unwrap();
+
+        let (second, second_warnings) = resolver
+            .resolve_with_trust_and_warnings(&config, &mut |_| Ok(()))
+            .unwrap();
+        assert!(second.steps.contains_key("lint"));
+        assert_eq!(second_warnings.len(), 1);
+        assert!(second_warnings[0].contains("out of date"));
+    }
+
+    #[test]
+    fn extends_offline_without_cache_fails_clearly() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let (_temp, resolver) = resolver_with_temp();
+        let config = BivvyConfig {
+            extends: Some(vec![extends_url(format!(
+                "http://127.0.0.1:{port}/missing.yml"
+            ))]),
+            ..Default::default()
+        };
+
+        let err = resolver.resolve(&config).unwrap_err().to_string();
+        assert!(err.contains("Could not reach"), "got: {err}");
+        assert!(err.contains("no cached copy"), "got: {err}");
+    }
+
+    #[test]
+    fn extends_with_auth_over_plain_http_is_refused() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: nope\n");
+        });
+        let (_temp, resolver) = resolver_with_temp();
+        let config = BivvyConfig {
+            extends: Some(vec![ExtendsConfig {
+                url: server.url("/base.yml"),
+                auth: Some(bearer_auth("BIVVY_TEST_HTTP_REFUSED_TOKEN")),
+            }]),
+            ..Default::default()
+        };
+
+        let err = resolver.resolve(&config).unwrap_err();
+        assert!(err.to_string().contains("insecure HTTP"));
+        mock.assert_calls(0);
     }
 
     #[test]
@@ -456,17 +653,14 @@ steps:
 
         let config = BivvyConfig {
             app_name: Some("LocalApp".to_string()),
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // Local values override base
         assert_eq!(resolved.app_name, Some("LocalApp".to_string()));
         assert_eq!(
             resolved.steps["install"].execution.command,
@@ -482,7 +676,6 @@ steps:
     fn chained_extends() {
         let server = MockServer::start();
 
-        // C is the deepest base
         let c_yaml = r#"
 app_name: AppC
 steps:
@@ -490,7 +683,6 @@ steps:
     command: eslint .
 "#;
 
-        // B extends C
         let b_yaml = format!(
             r#"
 extends:
@@ -513,30 +705,24 @@ steps:
             then.status(200).body(b_yaml);
         });
 
-        // A extends B
         let config = BivvyConfig {
             app_name: Some("AppA".to_string()),
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/b.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/b.yml"))]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // A's name wins over B and C
         assert_eq!(resolved.app_name, Some("AppA".to_string()));
-        // Steps from both B and C are present
-        assert!(resolved.steps.contains_key("lint"), "lint from C");
-        assert!(resolved.steps.contains_key("test"), "test from B");
+        assert!(resolved.steps.contains_key("lint"));
+        assert!(resolved.steps.contains_key("test"));
     }
 
     #[test]
     fn circular_extends_detected() {
         let server = MockServer::start();
 
-        // A extends B, B extends A — circular
         let b_yaml = format!(
             r#"
 extends:
@@ -546,8 +732,6 @@ app_name: AppB
             server.url("/a.yml")
         );
 
-        // We need A's URL to exist for B's fetch, but it won't matter
-        // because the cycle is detected before A is re-fetched
         let a_yaml = format!(
             r#"
 extends:
@@ -568,13 +752,11 @@ app_name: AppA
         });
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/a.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/a.yml"))]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let result = resolver.resolve(&config);
 
         assert!(result.is_err());
@@ -590,15 +772,11 @@ app_name: AppA
     fn depth_limit_enforced() {
         let server = MockServer::start();
 
-        // Create a chain that's deeper than max_depth (set to 2)
-        // depth3 extends nothing
         let depth3_yaml = "app_name: depth3\n";
-        // depth2 extends depth3
         let depth2_yaml = format!(
             "extends:\n  - url: {}\napp_name: depth2\n",
             server.url("/depth3.yml")
         );
-        // depth1 extends depth2
         let depth1_yaml = format!(
             "extends:\n  - url: {}\napp_name: depth1\n",
             server.url("/depth2.yml")
@@ -618,19 +796,17 @@ app_name: AppA
         });
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/depth1.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/depth1.yml"))]),
             ..Default::default()
         };
 
-        // Use max_depth=2, chain is deeper
         let temp = TempDir::new().unwrap();
-        let cache_dir = temp.keep().join("cache");
+        let cache_dir = temp.path().join("cache");
         let fetcher = RemoteFetcher::with_cache_dir(Duration::from_secs(10), cache_dir);
         let resolver = ExtendsResolver {
             fetcher,
             max_depth: 2,
+            env_vars: HashMap::new(),
         };
 
         let result = resolver.resolve(&config);
@@ -648,13 +824,11 @@ app_name: AppA
     fn unreachable_url_reports_which_url() {
         let server = MockServer::start();
 
-        // Only the first URL works
         server.mock(|when, then| {
             when.method(GET).path("/good.yml");
             then.status(200).body("app_name: good\n");
         });
 
-        // Second URL returns 404
         server.mock(|when, then| {
             when.method(GET).path("/bad.yml");
             then.status(404).body("Not Found");
@@ -662,17 +836,13 @@ app_name: AppA
 
         let config = BivvyConfig {
             extends: Some(vec![
-                ExtendsConfig {
-                    url: server.url("/good.yml"),
-                },
-                ExtendsConfig {
-                    url: server.url("/bad.yml"),
-                },
+                extends_url(server.url("/good.yml")),
+                extends_url(server.url("/bad.yml")),
             ]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let result = resolver.resolve(&config);
 
         assert!(result.is_err());
@@ -690,13 +860,11 @@ app_name: AppA
         });
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/invalid.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/invalid.yml"))]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let result = resolver.resolve(&config);
 
         assert!(result.is_err());
@@ -712,19 +880,14 @@ app_name: AppA
         });
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        assert!(
-            resolved.extends.is_none(),
-            "extends should be cleared after resolution"
-        );
+        assert!(resolved.extends.is_none());
     }
 
     #[test]
@@ -761,24 +924,17 @@ steps:
 
         let config = BivvyConfig {
             extends: Some(vec![
-                ExtendsConfig {
-                    url: server.url("/first.yml"),
-                },
-                ExtendsConfig {
-                    url: server.url("/second.yml"),
-                },
+                extends_url(server.url("/first.yml")),
+                extends_url(server.url("/second.yml")),
             ]),
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // Both unique steps present
         assert!(resolved.steps.contains_key("step_a"));
         assert!(resolved.steps.contains_key("step_b"));
-
-        // Later base overrides earlier for shared step
         assert_eq!(
             resolved.steps["step_shared"].execution.command,
             Some("from-second".to_string())
@@ -806,7 +962,6 @@ steps:
             then.status(200).body(base_yaml);
         });
 
-        // Overlay replaces ci block entirely
         let mut steps = std::collections::HashMap::new();
         let mut envs = std::collections::HashMap::new();
         let mut env_vars = std::collections::HashMap::new();
@@ -830,22 +985,17 @@ steps:
         );
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
         let ci = &resolved.steps["db"].scoping.environments["ci"];
-        // Overlay's env is present
         assert_eq!(ci.env.get("FOO"), Some(&Some("1".to_string())));
-        // Base's command is gone (block replaced, not merged)
         assert!(ci.command.is_none());
-        // Base's env.A is gone
         assert!(!ci.env.contains_key("A"));
     }
 
@@ -868,7 +1018,6 @@ steps:
             then.status(200).body(base_yaml);
         });
 
-        // Overlay adds staging without affecting ci
         let mut steps = std::collections::HashMap::new();
         let mut envs = std::collections::HashMap::new();
         envs.insert(
@@ -890,22 +1039,18 @@ steps:
         );
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // ci preserved from base
         assert_eq!(
             resolved.steps["db"].scoping.environments["ci"].command,
             Some("ci-cmd".to_string())
         );
-        // staging added from overlay
         assert_eq!(
             resolved.steps["db"].scoping.environments["staging"].command,
             Some("staging-cmd".to_string())
@@ -933,7 +1078,6 @@ steps:
             then.status(200).body(base_yaml);
         });
 
-        // Overlay only mentions ci
         let mut steps = std::collections::HashMap::new();
         let mut envs = std::collections::HashMap::new();
         envs.insert(
@@ -955,22 +1099,18 @@ steps:
         );
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // ci replaced
         assert_eq!(
             resolved.steps["db"].scoping.environments["ci"].command,
             Some("new-ci-cmd".to_string())
         );
-        // staging preserved
         assert_eq!(
             resolved.steps["db"].scoping.environments["staging"].command,
             Some("staging-cmd".to_string())
@@ -995,7 +1135,6 @@ steps:
             then.status(200).body(base_yaml);
         });
 
-        // Overlay replaces only_environments list
         let mut steps = std::collections::HashMap::new();
         steps.insert(
             "db".to_string(),
@@ -1009,17 +1148,14 @@ steps:
         );
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // Array replaced entirely
         assert_eq!(
             resolved.steps["db"].scoping.only_environments,
             vec!["dev".to_string(), "ci".to_string()]
@@ -1030,7 +1166,6 @@ steps:
     fn extends_child_yaml_replaces_parent_ci_environment_block() {
         let server = MockServer::start();
 
-        // Parent config: step "setup" with ci environment override
         let parent_yaml = r#"
 app_name: ParentApp
 steps:
@@ -1048,7 +1183,6 @@ steps:
             then.status(200).body(parent_yaml);
         });
 
-        // Child config as YAML that extends parent and overrides the ci block
         let child_yaml = format!(
             r#"
 extends:
@@ -1065,30 +1199,16 @@ steps:
 
         let child_config: BivvyConfig = serde_yaml::from_str(&child_yaml).unwrap();
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&child_config).unwrap();
 
-        // Child's app_name wins
         assert_eq!(resolved.app_name, Some("ChildApp".to_string()));
-
-        // The ci environment block should be fully replaced by child
         let ci = &resolved.steps["setup"].scoping.environments["ci"];
-        assert_eq!(
-            ci.command,
-            Some("child-ci-cmd".to_string()),
-            "Child's ci command should replace parent's"
-        );
-        // Parent's env vars should be gone (block replaced, not deep-merged)
-        assert!(
-            !ci.env.contains_key("PARENT_VAR"),
-            "Parent's ci env vars should not survive replacement"
-        );
-
-        // Parent's default command should still be inherited (not inside environments block)
+        assert_eq!(ci.command, Some("child-ci-cmd".to_string()));
+        assert!(!ci.env.contains_key("PARENT_VAR"));
         assert_eq!(
             resolved.steps["setup"].execution.command,
-            Some("parent-default-cmd".to_string()),
-            "Parent's default command should be inherited"
+            Some("parent-default-cmd".to_string())
         );
     }
 
@@ -1110,7 +1230,6 @@ steps:
             then.status(200).body(base_yaml);
         });
 
-        // Overlay doesn't mention only_environments
         let mut steps = std::collections::HashMap::new();
         steps.insert(
             "db".to_string(),
@@ -1124,22 +1243,18 @@ steps:
         );
 
         let config = BivvyConfig {
-            extends: Some(vec![ExtendsConfig {
-                url: server.url("/base.yml"),
-            }]),
+            extends: Some(vec![extends_url(server.url("/base.yml"))]),
             steps,
             ..Default::default()
         };
 
-        let resolver = resolver_with_mock(&server);
+        let (_temp, resolver) = resolver_with_temp();
         let resolved = resolver.resolve(&config).unwrap();
 
-        // Command overridden
         assert_eq!(
             resolved.steps["db"].execution.command,
             Some("custom-cmd".to_string())
         );
-        // only_environments inherited from base
         assert_eq!(
             resolved.steps["db"].scoping.only_environments,
             vec!["dev".to_string()]

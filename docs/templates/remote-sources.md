@@ -15,10 +15,10 @@ A `template_sources` entry pulls one or more templates from a URL. The URL must 
 
 ```yaml
 template_sources:
-  - url: https://example.com/templates/index.yml
-    cache:
-      ttl: "24h"        # how long to keep the cached payload before refetching
-      strategy: etag    # use ETag headers for conditional requests
+  - url: https://api.github.com/repos/org/bivvy-config/contents/templates/steps.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
 ```
 
 ### Options
@@ -28,40 +28,22 @@ template_sources:
 | `url` | URL to a template YAML file or list | required |
 | `priority` | Source priority when the same template name appears in multiple remotes (lower = higher priority) | `100` |
 | `timeout` | Network timeout in seconds for the HTTP fetch | `30` |
-| `cache` | Cache configuration (see below) | optional |
 | `auth` | Authentication configuration (see below) | optional |
 
-If `cache` is omitted, Bivvy still caches the fetched payload using a default TTL of seven days.
+## Freshness and Offline Behavior
 
-## Cache Configuration
+On every run, Bivvy asks the server whether each remote template file has changed since the last download and downloads it again only if it has. There is no time-based cache expiry that can leave a repository on an outdated file:
 
-The `cache` block controls how long a remote source's payload is reused before Bivvy refetches it.
+- If the file has not changed, Bivvy reuses its local copy without downloading it again.
+- If the file has changed, Bivvy downloads the new version and uses it on that same run.
+- If the server cannot be reached and a local copy exists, Bivvy uses the local copy and prints a warning that it may be out of date.
+- If the server cannot be reached and no local copy exists, resolving a template from that source fails with an error.
 
-```yaml
-template_sources:
-  - url: https://example.com/templates/index.yml
-    cache:
-      ttl: "7d"
-      strategy: etag
-```
-
-| Field | Description |
-|-------|-------------|
-| `ttl` | Required. Duration string: `30s`, `15m`, `24h`, `7d`. Bare integers are treated as seconds. |
-| `strategy` | Optional. Cache validation strategy: `etag` (default) or `git`. |
-
-### Cache strategies
-
-Two strategies are recognised:
-
-- **`etag`** (default) — for HTTP sources, makes a conditional request using the cached `If-None-Match` header so the server can answer `304 Not Modified` and avoid retransmitting the body.
-- **`git`** — for remote sources backed by a Git host that surfaces commit SHAs. Bivvy validates against the cached SHA. Because Bivvy does not yet clone Git repositories directly, this strategy currently only changes how the cache decides to refresh; the fetch itself is still HTTP.
-
-> A `ttl` strategy is not configurable. The TTL is applied to every cache strategy and bounds how long the cached payload is reused before validation runs again.
+GitHub file API URLs (`https://api.github.com/repos/<owner>/<repo>/contents/<path>`) return the file's contents directly.
 
 ## Authentication
 
-Use `auth` for sources that require credentials. The token is read from the named environment variable at runtime so secrets stay out of the config file.
+Use `auth` for private sources that require a token. The token is read from the named environment variable at runtime so secrets stay out of config files, cache files, logs, and errors. Authentication requires `https://` URLs and is refused over plain HTTP.
 
 ### Bearer tokens
 
@@ -104,23 +86,17 @@ When the same template name is provided by multiple remote sources, the lower `p
 app_name: "MyApp"
 
 template_sources:
-  # Internal company templates — checked first
-  - url: https://templates.internal.example.com/bivvy/index.yml
+  # Internal company templates - checked first
+  - url: https://api.github.com/repos/myorg/bivvy-config/contents/templates/index.yml
     priority: 10
     timeout: 15
-    cache:
-      ttl: "1h"
-      strategy: etag
     auth:
       type: bearer
       token_env: COMPANY_TEMPLATES_TOKEN
 
-  # Public template registry — fallback
+  # Public template registry - fallback
   - url: https://registry.example.com/bivvy/templates.yml
     priority: 100
-    cache:
-      ttl: "24h"
-      strategy: etag
 
 steps:
   deps:

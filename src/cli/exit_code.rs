@@ -160,6 +160,7 @@ mod tests {
                 cycle: "a -> b -> a".to_string(),
             },
             BivvyError::UntrustedUrl {
+                kind: "config".to_string(),
                 url: "https://example.invalid/config.yml".to_string(),
             },
         ];

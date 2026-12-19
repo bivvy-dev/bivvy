@@ -129,6 +129,7 @@ impl CommandDispatcher {
             }
             Some(Commands::List(args)) => {
                 let cmd = super::list::ListCommand::new(&self.project_root, args.clone())
+                    .with_trust_policy(trust_policy)
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }

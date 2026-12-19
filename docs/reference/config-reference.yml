@@ -171,7 +171,18 @@ vars:
 
 
 extends:
-  - url: https://example.com/team-bivvy-config.yml
+  - url: https://api.github.com/repos/myorg/bivvy-config/contents/workflows/commit.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+
+scripts:
+  gate.sh:
+    url: https://api.github.com/repos/myorg/bivvy-config/contents/scripts/gate.sh
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+    executable: true
 
 
 # --------------------------------------------------------------------------
@@ -183,20 +194,13 @@ extends:
 # Type: list (optional)
 template_sources:
   # Example 1 — HTTP source (auto-detected from URL).
-  - url: https://example.com/templates.yml
+  - url: https://api.github.com/repos/myorg/bivvy-config/contents/templates/steps.yml
     # Priority: lower number = higher priority
     # Default: 100
     priority: 50
     # Network timeout in seconds
     # Default: 30
     timeout: 30
-    # Cache configuration
-    cache:
-      # Time-to-live: e.g., "7d", "24h", "1h"
-      ttl: "7d"
-      # Cache strategy: etag | git
-      # Default: etag
-      strategy: etag
     # Authentication for private registries
     auth:
       # Auth type: bearer | header

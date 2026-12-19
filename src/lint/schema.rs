@@ -109,6 +109,7 @@ mod tests {
             "workflows",
             "secrets",
             "extends",
+            "scripts",
             "requirements",
             "vars",
         ] {

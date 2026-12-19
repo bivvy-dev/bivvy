@@ -46,6 +46,7 @@ pub mod merger;
 pub mod remote;
 pub mod run_slots;
 pub mod schema;
+pub mod scripts;
 pub mod state;
 pub mod trust;
 pub mod validator;
@@ -58,12 +59,13 @@ pub use run_slots::{
     RunSlotsSettings, SlotWeight, SlotWeightKeyword,
 };
 pub use schema::{
-    BehaviorConfig, BivvyConfig, CustomRequirement, CustomRequirementCheck, EnvVarSettings,
-    EnvironmentProfileSettings, EnvironmentScopingConfig, EnvironmentVarsConfig, ExecutionConfig,
-    ExecutionSettings, HookConfig, OutputMode, PromptConfig, PromptType, SecretConfig, Settings,
-    StepConfig, StepEnvironmentOverride, StepOutputConfig, StepOutputSettings, StepOverride,
-    TemplateSource, TimeoutValue, VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude,
-    WorkflowSettings, WorkflowStepEntry,
+    AuthConfig, AuthType, BehaviorConfig, BivvyConfig, CustomRequirement, CustomRequirementCheck,
+    EnvVarSettings, EnvironmentProfileSettings, EnvironmentScopingConfig, EnvironmentVarsConfig,
+    ExecutionConfig, ExecutionSettings, ExtendsConfig, HookConfig, OutputMode, PromptConfig,
+    PromptType, ScriptConfig, SecretConfig, Settings, StepConfig, StepEnvironmentOverride,
+    StepOutputConfig, StepOutputSettings, StepOverride, TemplateSource, TimeoutValue,
+    VarDefinition, WorkflowConfig, WorkflowFile, WorkflowInclude, WorkflowSettings,
+    WorkflowStepEntry,
 };
 pub use state::{
     collect_requires_passed_validation_errors, collect_state_validation_errors,
@@ -91,13 +93,14 @@ pub use crate::checks::{
 // Vars re-exports
 pub use vars::evaluate_vars;
 
-// Loader re-exports
 pub use loader::{
     ensure_global_config, find_project_root, load_config, load_config_file, load_config_value,
     load_for_run, load_for_run_with_resolver, load_for_run_with_trust,
-    load_included_workflow_files, load_merged_config, load_merged_config_with_resolver,
-    load_merged_config_with_trust, load_project_config, load_single_step_file,
-    load_single_workflow_file, parse_config, parse_workflow_file_value, ConfigPaths,
+    load_for_run_with_trust_and_warnings, load_included_workflow_files, load_merged_config,
+    load_merged_config_with_resolver, load_merged_config_with_trust,
+    load_merged_config_with_trust_and_warnings, load_project_config, load_single_step_file,
+    load_single_workflow_file, parse_config, parse_workflow_file_value,
+    resolve_extends_with_trust_and_warnings, verify_remote_url_trust, ConfigPaths,
 };
 
 // Merger re-exports
@@ -117,8 +120,14 @@ pub use environment::{
     is_secret, load_env_file, load_env_file_optional, load_system_env, merge_env, SECRET_PATTERNS,
 };
 
-// Remote re-exports
-pub use remote::{resolve_auth, AuthHeader, RemoteFetcher};
+pub use remote::{
+    default_scripts_cache_dir, is_github_contents_api_url, resolve_auth, resolve_auth_config,
+    sanitize_secret, AuthHeader, FetchResult, FetchStatus, RemoteFetcher,
+};
+
+pub use scripts::{
+    validate_script_configs, validate_script_key, MaterializedScripts, ScriptResolver,
+};
 
 // Extends re-exports
 pub use extends::{validate_extends, ExtendsResolver};

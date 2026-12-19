@@ -2,7 +2,7 @@
   "$defs": {
     "AuthConfig": {
       "additionalProperties": false,
-      "description": "Authentication for remote template sources",
+      "description": "Authentication for remote configs, templates, and scripts",
       "properties": {
         "header": {
           "description": "Custom header name (for header auth type)",
@@ -17,11 +17,11 @@
         },
         "type": {
           "$ref": "#/$defs/AuthType",
+          "default": "bearer",
           "description": "Auth type: bearer, header"
         }
       },
       "required": [
-        "type",
         "token_env"
       ],
       "type": "object"
@@ -73,13 +73,13 @@
           "description": "Cache strategy: etag, git"
         },
         "ttl": {
-          "description": "Time-to-live (e.g., \"7d\", \"24h\")",
-          "type": "string"
+          "description": "Legacy time-to-live field retained for compatibility; remote sources always revalidate via ETag",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "required": [
-        "ttl"
-      ],
       "type": "object"
     },
     "CacheStrategy": {
@@ -552,6 +552,17 @@
       "additionalProperties": false,
       "description": "Config inheritance source",
       "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Authentication configuration for private remote configs"
+        },
         "url": {
           "description": "URL to base config",
           "type": "string"
@@ -852,6 +863,35 @@
         }
       ],
       "description": "A satisfaction condition entry in `satisfied_when`.\n\nCan be either an inline check or a reference to a named check."
+    },
+    "ScriptConfig": {
+      "additionalProperties": false,
+      "description": "Remote script file fetched and made available to steps",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Authentication configuration for private remote scripts"
+        },
+        "executable": {
+          "description": "Whether to mark the fetched script executable on Unix (defaults to true)",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "URL to the script file (for example a GitHub Contents API URL)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
     },
     "SecretConfig": {
       "additionalProperties": false,
@@ -2013,6 +2053,13 @@
         "$ref": "#/$defs/CustomRequirement"
       },
       "description": "Custom requirement definitions",
+      "type": "object"
+    },
+    "scripts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ScriptConfig"
+      },
+      "description": "Remote scripts fetched and made available to steps",
       "type": "object"
     },
     "secrets": {

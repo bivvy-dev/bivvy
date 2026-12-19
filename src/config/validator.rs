@@ -18,7 +18,12 @@ use crate::error::{BivvyError, Result};
 use std::collections::HashSet;
 
 /// Built-in interpolation variable names that user vars must not shadow.
-const BUILTIN_VAR_NAMES: &[&str] = &["bivvy_version", "project_name", "project_root"];
+const BUILTIN_VAR_NAMES: &[&str] = &[
+    "bivvy_version",
+    "project_name",
+    "project_root",
+    "scripts_dir",
+];
 
 /// Validation error with context.
 #[derive(Debug, Clone)]
@@ -48,6 +53,61 @@ pub fn validate_config(config: &BivvyConfig) -> Vec<ValidationError> {
     errors.extend(validate_run_slots(config));
     errors.extend(validate_state_settings(config));
     errors.extend(validate_requires_passed(config));
+    errors.extend(validate_scripts(config));
+    errors.extend(validate_remote_auth(config));
+
+    errors
+}
+
+fn validate_scripts(config: &BivvyConfig) -> Vec<ValidationError> {
+    crate::config::scripts::validate_script_configs(&config.scripts)
+        .into_iter()
+        .map(|message| ValidationError {
+            rule: "invalid-script".to_string(),
+            message,
+            step: None,
+            workflow: None,
+        })
+        .collect()
+}
+
+fn push_remote_auth_error(
+    url: &str,
+    auth: &crate::config::AuthConfig,
+    errors: &mut Vec<ValidationError>,
+) {
+    if let Err(err) = crate::config::remote::validate_auth_config_url(url, auth) {
+        let message = err.to_string();
+        let rule = if message.contains("insecure HTTP") {
+            "insecure-auth-url"
+        } else {
+            "invalid-auth"
+        };
+        errors.push(ValidationError {
+            rule: rule.to_string(),
+            message,
+            step: None,
+            workflow: None,
+        });
+    }
+}
+
+fn validate_remote_auth(config: &BivvyConfig) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+
+    if let Some(ref extends) = config.extends {
+        for ext in extends {
+            if let Some(ref auth) = ext.auth {
+                push_remote_auth_error(&ext.url, auth, &mut errors);
+            }
+        }
+    }
+
+    for source in &config.template_sources {
+        if let Some(ref auth) = source.auth {
+            push_remote_auth_error(&source.url, auth, &mut errors);
+        }
+    }
 
     errors
 }
@@ -869,5 +929,34 @@ workflows:
         .unwrap();
         let errors = validate_config(&config);
         assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+    }
+
+    #[test]
+    fn rejects_plain_http_auth_and_invalid_script_keys() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+extends:
+  - url: http://example.com/base.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+template_sources:
+  - url: http://example.com/templates.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+scripts:
+  "../escape.sh":
+    url: http://example.com/gate.sh
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+"#,
+        )
+        .unwrap();
+
+        let errors = validate_config(&config);
+        assert!(errors.iter().any(|e| e.rule == "insecure-auth-url"));
+        assert!(errors.iter().any(|e| e.rule == "invalid-script"));
     }
 }

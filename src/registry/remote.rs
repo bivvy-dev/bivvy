@@ -1,119 +1,254 @@
 //! Remote template loading from HTTP and Git sources.
 //!
-//! Fetches templates from URLs defined in `template_sources` and caches
-//! them using the shared cache infrastructure (HTTP) or the on-disk clone
-//! directory (Git).
+//! Fetches templates from URLs defined in `template_sources` using ETag
+//! revalidation on every run (no time-based expiry), optional HTTPS-only
+//! token authentication, and offline fallback to cached copies with warnings.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
-use super::fetch::{GitFetcher, HttpFetcher};
+use super::fetch::{GitFetcher, HttpFetchError, HttpFetcher};
 use super::template::Template;
-use crate::cache::{parse_ttl, CacheStore};
+use crate::cache::CacheStore;
+use crate::config::remote::{resolve_auth_config, validate_auth_https_url};
 use crate::config::schema::{TemplateSource as TemplateSourceConfig, TemplateSourceKind};
 
-/// Loads templates from remote sources with caching.
+enum SourceLoadError {
+    AuthConfig(anyhow::Error),
+    Fetch(anyhow::Error),
+}
+
+struct LoadedSource {
+    templates: Vec<Template>,
+    warning: Option<String>,
+}
+
+/// Loads templates from remote sources with ETag revalidation and offline fallback.
 #[derive(Debug, Clone)]
 pub struct RemoteLoader {
-    /// Fetched and parsed templates, keyed by `category/name`.
     templates: HashMap<String, (Template, u32)>,
+    warnings: Vec<String>,
+    source_errors: Vec<String>,
 }
 
 impl RemoteLoader {
     /// Create a new remote loader by fetching templates from the given sources.
     ///
-    /// HTTP sources are fetched into the shared `CacheStore`; Git sources are
-    /// cloned (or updated) into `git_fetcher`'s clone directory and their
-    /// templates directory is walked for `*.yml`/`*.yaml` files.
+    /// HTTP sources always check the remote server via ETag (`If-None-Match`)
+    /// with no time-based cache bypass. Authentication configuration errors
+    /// (plain HTTP with auth or missing token environment variable) fail
+    /// immediately; unreachable remotes fall back to a cached copy with a
+    /// warning, or record an error when no cached copy exists.
     pub fn new(
         sources: &[TemplateSourceConfig],
         http_fetcher: &HttpFetcher,
         git_fetcher: &GitFetcher,
         cache: &CacheStore,
     ) -> Result<Self> {
-        let mut templates = HashMap::new();
+        Self::new_with_env(sources, http_fetcher, git_fetcher, cache, &HashMap::new())
+    }
 
-        // Visit sources in priority order (lower `priority` number wins on
-        // collision). Stable sort preserves declaration order among ties so
-        // the user's listed-first source breaks the tie.
+    pub(crate) fn new_with_env(
+        sources: &[TemplateSourceConfig],
+        http_fetcher: &HttpFetcher,
+        git_fetcher: &GitFetcher,
+        cache: &CacheStore,
+        env_vars: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let mut templates = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut source_errors = Vec::new();
+
         let mut ordered: Vec<&TemplateSourceConfig> = sources.iter().collect();
         ordered.sort_by_key(|s| s.priority);
 
         for source in ordered {
             let result = match source.effective_kind() {
-                TemplateSourceKind::Http => Self::load_http_source(source, http_fetcher, cache),
-                TemplateSourceKind::Git => Self::load_git_source(source, git_fetcher),
+                TemplateSourceKind::Http => {
+                    Self::load_http_source(source, http_fetcher, cache, env_vars)
+                }
+                TemplateSourceKind::Git => Self::load_git_source(source, git_fetcher)
+                    .map(|loaded| LoadedSource {
+                        templates: loaded,
+                        warning: None,
+                    })
+                    .map_err(SourceLoadError::Fetch),
             };
 
             match result {
                 Ok(loaded) => {
-                    for template in loaded {
-                        // Higher-priority sources (lower number) win on collision.
+                    if let Some(warning) = loaded.warning {
+                        tracing::warn!("{}", warning);
+                        warnings.push(warning);
+                    }
+                    for template in loaded.templates {
                         let key = format!("{}/{}", template.category, template.name);
                         templates.entry(key).or_insert((template, source.priority));
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to load templates from {}: {}", source.url, e);
+                Err(SourceLoadError::AuthConfig(e)) => {
+                    return Err(e);
+                }
+                Err(SourceLoadError::Fetch(e)) => {
+                    let msg = e.to_string();
+                    tracing::warn!("Failed to load templates from {}: {}", source.url, msg);
+                    source_errors.push(msg);
                 }
             }
         }
 
-        Ok(Self { templates })
+        Ok(Self {
+            templates,
+            warnings,
+            source_errors,
+        })
     }
 
     /// Create an empty remote loader (no sources).
     pub fn empty() -> Self {
         Self {
             templates: HashMap::new(),
+            warnings: Vec::new(),
+            source_errors: Vec::new(),
         }
     }
 
-    /// Load templates from a single HTTP source.
+    /// Offline-fallback warnings collected while loading remote template sources.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Errors recorded for remote sources that failed without a cached copy.
+    pub fn source_errors(&self) -> &[String] {
+        &self.source_errors
+    }
+
     fn load_http_source(
         source: &TemplateSourceConfig,
         fetcher: &HttpFetcher,
         cache: &CacheStore,
-    ) -> Result<Vec<Template>> {
+        env_vars: &HashMap<String, String>,
+    ) -> std::result::Result<LoadedSource, SourceLoadError> {
+        let auth_header = match &source.auth {
+            Some(auth_cfg) => {
+                if !fetcher.allows_insecure_http() {
+                    validate_auth_https_url(&source.url).map_err(SourceLoadError::AuthConfig)?;
+                }
+                let header = resolve_auth_config(auth_cfg, &source.url, env_vars)
+                    .map_err(SourceLoadError::AuthConfig)?;
+                Some(header)
+            }
+            None => None,
+        };
+
+        let token_env_hint = source.auth.as_ref().map(|a| a.token_env.as_str());
         let source_id = format!("http:{}", source.url);
 
-        // Check cache first
-        if let Some(entry) = cache.load(&source_id, "_index")? {
-            if !entry.is_expired() {
-                let content = cache.read_content(&entry)?;
-                return Self::parse_templates(&content);
+        let existing_entry = cache
+            .load(&source_id, "_index")
+            .map_err(SourceLoadError::Fetch)?;
+        let cached_content = match &existing_entry {
+            Some(entry) if entry.content_path.exists() => {
+                Some(cache.read_content(entry).map_err(SourceLoadError::Fetch)?)
             }
-        }
-
-        // Fetch from remote
-        let response = fetcher
-            .fetch(&source.url)
-            .with_context(|| format!("Failed to fetch template source: {}", source.url))?;
-
-        // Cache the response
-        let ttl_seconds = source
-            .cache
+            _ => None,
+        };
+        let cached_etag = existing_entry
             .as_ref()
-            .and_then(|c| parse_ttl(&c.ttl).ok())
-            .map(|d| d.num_seconds() as u64)
-            .unwrap_or(604800);
-        cache.store(&source_id, "_index", &response.content, ttl_seconds)?;
+            .and_then(|entry| entry.metadata.etag.as_deref())
+            .filter(|_| cached_content.is_some());
 
-        Self::parse_templates(&response.content)
+        let timeout = Some(Duration::from_secs(source.timeout));
+        match fetcher.fetch_with_options(
+            &source.url,
+            cached_etag,
+            auth_header.as_ref(),
+            token_env_hint,
+            timeout,
+        ) {
+            Ok(None) => {
+                let content = match cached_content {
+                    Some(c) => c,
+                    None => {
+                        let fresh = fetcher
+                            .fetch_with_options(
+                                &source.url,
+                                None,
+                                auth_header.as_ref(),
+                                token_env_hint,
+                                timeout,
+                            )
+                            .map_err(|e| SourceLoadError::Fetch(e.into()))?
+                            .ok_or_else(|| {
+                                SourceLoadError::Fetch(anyhow!(
+                                    "Unexpected 304 Not Modified fetching {}",
+                                    source.url
+                                ))
+                            })?;
+                        Self::store_cached(cache, &source_id, &fresh.content, fresh.etag)
+                            .map_err(SourceLoadError::Fetch)?;
+                        fresh.content
+                    }
+                };
+                let templates = Self::parse_templates(&content).map_err(SourceLoadError::Fetch)?;
+                Ok(LoadedSource {
+                    templates,
+                    warning: None,
+                })
+            }
+            Ok(Some(response)) => {
+                Self::store_cached(cache, &source_id, &response.content, response.etag)
+                    .map_err(SourceLoadError::Fetch)?;
+                let templates =
+                    Self::parse_templates(&response.content).map_err(SourceLoadError::Fetch)?;
+                Ok(LoadedSource {
+                    templates,
+                    warning: None,
+                })
+            }
+            Err(HttpFetchError::InsecureHttp { url }) => Err(SourceLoadError::AuthConfig(anyhow!(
+                "Refusing to send auth headers over insecure HTTP: {}. Use HTTPS instead",
+                url
+            ))),
+            Err(HttpFetchError::Unreachable { url, reason }) => {
+                if let Some(content) = cached_content {
+                    let warning = format!(
+                        "Could not reach {} ({}); using cached copy, which may be out of date.",
+                        url, reason
+                    );
+                    let templates =
+                        Self::parse_templates(&content).map_err(SourceLoadError::Fetch)?;
+                    Ok(LoadedSource {
+                        templates,
+                        warning: Some(warning),
+                    })
+                } else {
+                    Err(SourceLoadError::Fetch(anyhow!(
+                        "Could not reach {} and no cached copy is available: {}",
+                        url,
+                        reason
+                    )))
+                }
+            }
+            Err(err) => Err(SourceLoadError::Fetch(err.into())),
+        }
     }
 
-    /// Load templates from a single Git source.
-    ///
-    /// Clones (or updates) the repository, then walks `source.path` (or the
-    /// repository root if `path` is unset) for `*.yml`/`*.yaml` files. Each
-    /// file is parsed as a [`Template`]. Files that fail to parse are
-    /// reported via `tracing::warn!` and skipped.
-    ///
-    /// URL scheme validation is the caller's responsibility: production code
-    /// goes through [`Registry::with_remote_sources`](crate::registry::Registry::with_remote_sources),
-    /// which validates each source up front.
+    fn store_cached(
+        cache: &CacheStore,
+        source_id: &str,
+        content: &str,
+        etag: Option<String>,
+    ) -> Result<()> {
+        let mut entry = cache.store(source_id, "_index", content, u64::MAX)?;
+        entry.metadata.etag = etag;
+        cache.update(&entry)?;
+        Ok(())
+    }
+
     fn load_git_source(
         source: &TemplateSourceConfig,
         fetcher: &GitFetcher,
@@ -140,9 +275,6 @@ impl RemoteLoader {
         Ok(templates)
     }
 
-    /// Recursively walk `dir` collecting templates from `*.yml` / `*.yaml` files.
-    /// Parse failures are logged and skipped so a single bad file does not
-    /// abort the whole source.
     fn walk_templates(dir: &Path, out: &mut Vec<Template>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -151,7 +283,6 @@ impl RemoteLoader {
         for entry in entries.flatten() {
             let path = entry.path();
 
-            // Skip the .git directory and any other dotfiles.
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -189,18 +320,11 @@ impl RemoteLoader {
         }
     }
 
-    /// Parse a YAML string containing one or more templates.
-    ///
-    /// Supports two formats:
-    /// 1. A single template YAML document
-    /// 2. A YAML array of templates
     fn parse_templates(content: &str) -> Result<Vec<Template>> {
-        // Try parsing as a list first
         if let Ok(templates) = serde_yaml::from_str::<Vec<Template>>(content) {
             return Ok(templates);
         }
 
-        // Try as a single template
         if let Ok(template) = serde_yaml::from_str::<Template>(content) {
             return Ok(vec![template]);
         }
@@ -210,7 +334,7 @@ impl RemoteLoader {
         )
     }
 
-    /// Get a template by name (unqualified — returns first match).
+    /// Get a template by name (unqualified: returns first match).
     pub fn get(&self, name: &str) -> Option<&Template> {
         if let Some((t, _)) = self.templates.get(name) {
             return Some(t);
@@ -221,7 +345,7 @@ impl RemoteLoader {
             .map(|(t, _)| t)
     }
 
-    /// Get a template with its priority (unqualified — returns first match).
+    /// Get a template with its priority (unqualified: returns first match).
     pub fn get_with_priority(&self, name: &str) -> Option<(&Template, u32)> {
         if let Some((t, p)) = self.templates.get(name) {
             return Some((t, *p));
@@ -256,12 +380,13 @@ impl RemoteLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::schema::{AuthConfig, AuthType};
     use crate::registry::fetch::git::create_bare_repo_with_templates;
     use crate::registry::fetch::HttpFetcher;
+    use httpmock::prelude::*;
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    // Serialize git-process tests to avoid flaky failures under parallel execution.
     static GIT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -269,6 +394,8 @@ mod tests {
         let loader = RemoteLoader::empty();
         assert!(!loader.has("anything"));
         assert!(loader.template_names().is_empty());
+        assert!(loader.warnings().is_empty());
+        assert!(loader.source_errors().is_empty());
     }
 
     #[test]
@@ -324,6 +451,237 @@ step:
             cache: None,
             auth: None,
         }
+    }
+
+    #[test]
+    fn http_source_revalidates_on_every_run_and_updates_immediately() {
+        let server = MockServer::start();
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new().with_insecure_http_for_tests();
+        let git = GitFetcher::new(temp.path().join("clones"));
+
+        let token_env = "BIVVY_TEST_TEMPLATE_TOKEN_1";
+        let env_vars =
+            HashMap::from([(token_env.to_string(), "ghp_template_secret_789".to_string())]);
+
+        let url = server.url("/repos/example-org/example-config/contents/steps/shared.yml");
+        let mut source = make_source(url, TemplateSourceKind::Http);
+        source.auth = Some(AuthConfig {
+            auth_type: AuthType::Bearer,
+            token_env: token_env.to_string(),
+            header: None,
+        });
+
+        let mut mock1 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/steps/shared.yml")
+                .header("Authorization", "Bearer ghp_template_secret_789")
+                .header("Accept", "application/vnd.github.raw+json");
+            then.status(200).header("ETag", "\"tpl-v1\"").body(
+                r#"
+name: shared-lint
+description: "Shared lint v1"
+category: shared
+step:
+  command: lint-v1
+"#,
+            );
+        });
+
+        let loader1 = RemoteLoader::new_with_env(
+            std::slice::from_ref(&source),
+            &http,
+            &git,
+            &cache,
+            &env_vars,
+        )
+        .unwrap();
+        assert_eq!(
+            loader1.get("shared-lint").unwrap().step.command.as_deref(),
+            Some("lint-v1")
+        );
+        mock1.assert_calls(1);
+        mock1.delete();
+
+        for entry in fs::read_dir(cache.root()).unwrap() {
+            let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!content.contains("ghp_template_secret_789"));
+        }
+
+        let mut mock2 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/steps/shared.yml")
+                .header("Authorization", "Bearer ghp_template_secret_789")
+                .header("If-None-Match", "\"tpl-v1\"");
+            then.status(304);
+        });
+
+        let loader2 = RemoteLoader::new_with_env(
+            std::slice::from_ref(&source),
+            &http,
+            &git,
+            &cache,
+            &env_vars,
+        )
+        .unwrap();
+        assert_eq!(
+            loader2.get("shared-lint").unwrap().step.command.as_deref(),
+            Some("lint-v1")
+        );
+        assert!(loader2.warnings().is_empty());
+        mock2.assert_calls(1);
+        mock2.delete();
+
+        let mut mock3 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/steps/shared.yml")
+                .header("Authorization", "Bearer ghp_template_secret_789")
+                .header("If-None-Match", "\"tpl-v1\"");
+            then.status(200).header("ETag", "\"tpl-v2\"").body(
+                r#"
+name: shared-lint
+description: "Shared lint v2"
+category: shared
+step:
+  command: lint-v2
+"#,
+            );
+        });
+
+        let loader3 = RemoteLoader::new_with_env(
+            std::slice::from_ref(&source),
+            &http,
+            &git,
+            &cache,
+            &env_vars,
+        )
+        .unwrap();
+        assert_eq!(
+            loader3.get("shared-lint").unwrap().step.command.as_deref(),
+            Some("lint-v2")
+        );
+        assert!(loader3.warnings().is_empty());
+        mock3.assert_calls(1);
+        mock3.delete();
+
+        let mock4 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/repos/example-org/example-config/contents/steps/shared.yml")
+                .header("If-None-Match", "\"tpl-v2\"");
+            then.status(304);
+        });
+        let loader4 =
+            RemoteLoader::new_with_env(&[source], &http, &git, &cache, &env_vars).unwrap();
+        assert_eq!(
+            loader4.get("shared-lint").unwrap().step.command.as_deref(),
+            Some("lint-v2")
+        );
+        mock4.assert_calls(1);
+    }
+
+    #[test]
+    fn http_source_offline_uses_cached_copy_with_warning() {
+        let (url, handle) = crate::config::remote::serve_once_then_close(
+            "/steps.yml",
+            "\nname: cached-step\ndescription: \"Cached step\"\ncategory: shared\nstep:\n  command: echo cached\n",
+            "\"v1\"",
+        );
+
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::with_timeout(Duration::from_secs(2));
+        let git = GitFetcher::new(temp.path().join("clones"));
+
+        let source = make_source(url, TemplateSourceKind::Http);
+        let first = RemoteLoader::new(std::slice::from_ref(&source), &http, &git, &cache).unwrap();
+        assert!(first.has("cached-step"));
+        assert!(first.warnings().is_empty());
+        handle.join().unwrap();
+
+        let source_id = format!("http:{}", source.url);
+        let cached_entry = cache.load(&source_id, "_index").unwrap().unwrap();
+        assert!(!cached_entry.is_expired());
+        let removed = crate::cache::CacheValidator::new(&cache)
+            .cleanup_expired()
+            .unwrap();
+        assert_eq!(removed, 0);
+
+        let second = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        assert!(second.has("cached-step"));
+        assert_eq!(second.warnings().len(), 1);
+        assert!(second.warnings()[0].contains("out of date"));
+    }
+
+    #[test]
+    fn http_source_offline_without_cache_records_clear_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::with_timeout(Duration::from_secs(2));
+        let git = GitFetcher::new(temp.path().join("clones"));
+
+        let source = make_source(
+            format!("http://127.0.0.1:{port}/missing-steps.yml"),
+            TemplateSourceKind::Http,
+        );
+        let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        assert_eq!(loader.source_errors().len(), 1);
+        assert!(loader.source_errors()[0].contains("Could not reach"));
+        assert!(loader.source_errors()[0].contains("no cached copy"));
+    }
+
+    #[test]
+    fn http_source_refuses_plain_http_with_auth() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/private.yml");
+            then.status(200).body("name: nope\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"));
+
+        let mut source = make_source(server.url("/private.yml"), TemplateSourceKind::Http);
+        source.auth = Some(AuthConfig {
+            auth_type: AuthType::Bearer,
+            token_env: "GITHUB_TOKEN".to_string(),
+            header: None,
+        });
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache).unwrap_err();
+        assert!(err.to_string().contains("insecure HTTP"));
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn http_source_fails_when_token_env_missing() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"));
+
+        let missing_env = "BIVVY_TEST_NEVER_SET_TEMPLATE_TOKEN_XYZ";
+
+        let mut source = make_source(
+            "https://api.github.com/repos/example-org/example-config/contents/steps.yml"
+                .to_string(),
+            TemplateSourceKind::Http,
+        );
+        source.auth = Some(AuthConfig {
+            auth_type: AuthType::Bearer,
+            token_env: missing_env.to_string(),
+            header: None,
+        });
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(missing_env), "got: {msg}");
+        assert!(msg.contains("not set or empty"), "got: {msg}");
     }
 
     #[test]
@@ -392,14 +750,8 @@ step:
         source.path = Some("templates".to_string());
 
         let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
-        assert!(
-            loader.has("included-tool"),
-            "included-tool should be loaded from the configured subdir"
-        );
-        assert!(
-            !loader.has("excluded-tool"),
-            "excluded-tool is outside the path filter and should not be loaded"
-        );
+        assert!(loader.has("included-tool"));
+        assert!(!loader.has("excluded-tool"));
     }
 
     #[test]
@@ -426,10 +778,7 @@ step:
         let source = make_source(bare.to_string_lossy().to_string(), TemplateSourceKind::Git);
 
         let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
-        assert!(
-            loader.has("nested-tool"),
-            "templates in nested subdirectories should be discovered"
-        );
+        assert!(loader.has("nested-tool"));
     }
 
     #[test]
@@ -460,9 +809,6 @@ step:
         )];
 
         let loader = RemoteLoader::new(&sources, &http, &git, &cache).unwrap();
-        assert!(
-            loader.has("ok-tool"),
-            "valid template should still be loaded even if a sibling fails to parse"
-        );
+        assert!(loader.has("ok-tool"));
     }
 }

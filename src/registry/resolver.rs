@@ -77,13 +77,24 @@ impl Registry {
         use crate::config::schema::TemplateSourceKind;
         use crate::registry::fetch::validate_git_url;
 
-        // Validate Git source URLs up front so the user gets a clear error
-        // before we hit the network or filesystem.
         for source in sources {
-            if source.effective_kind() == TemplateSourceKind::Git {
-                validate_git_url(&source.url).map_err(|e| BivvyError::ConfigValidationError {
-                    message: format!("Invalid git template source URL: {}", e),
-                })?;
+            match source.effective_kind() {
+                TemplateSourceKind::Git => {
+                    validate_git_url(&source.url).map_err(|e| {
+                        BivvyError::ConfigValidationError {
+                            message: format!("Invalid git template source URL: {}", e),
+                        }
+                    })?;
+                }
+                TemplateSourceKind::Http => {
+                    if source.auth.is_some() {
+                        crate::config::remote::validate_auth_https_url(&source.url).map_err(
+                            |e| BivvyError::ConfigValidationError {
+                                message: e.to_string(),
+                            },
+                        )?;
+                    }
+                }
             }
         }
 
@@ -117,6 +128,11 @@ impl Registry {
             local: LocalLoader::new(project_root)?,
             remote,
         })
+    }
+
+    /// Warnings collected while loading remote template sources (for example offline fallback).
+    pub fn warnings(&self) -> &[String] {
+        self.remote.warnings()
     }
 
     /// Resolve a template by name, with optional `category/name` syntax.
@@ -158,6 +174,16 @@ impl Registry {
         };
         if let Some(template) = builtin_result {
             return Ok((template, TemplateSource::Builtin));
+        }
+
+        if !self.remote.source_errors().is_empty() {
+            return Err(BivvyError::ConfigValidationError {
+                message: format!(
+                    "Unknown template '{}'. Remote template source error(s): {}",
+                    input,
+                    self.remote.source_errors().join("; ")
+                ),
+            });
         }
 
         Err(BivvyError::UnknownTemplate {
@@ -841,9 +867,11 @@ step:
   command: cached-tool run
 "#;
 
-        let mock = server.mock(|when, then| {
+        let mut mock1 = server.mock(|when, then| {
             when.method(GET).path("/templates.yml");
-            then.status(200).body(template_yaml);
+            then.status(200)
+                .header("ETag", "\"tpl-cache-1\"")
+                .body(template_yaml);
         });
 
         let temp = TempDir::new().unwrap();
@@ -862,13 +890,24 @@ step:
             auth: None,
         }];
 
-        // First load - hits server
-        let _remote1 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
-        mock.assert_calls(1);
+        let remote1 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        assert!(remote1.has("cached-tool"));
+        mock1.assert_calls(1);
+        mock1.delete();
 
-        // Second load - should use cache
-        let _remote2 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
-        mock.assert_calls(1); // Still 1, cache was used
+        let mock2 = server.mock(|when, then| {
+            when.method(GET)
+                .path("/templates.yml")
+                .header("If-None-Match", "\"tpl-cache-1\"");
+            then.status(304);
+        });
+
+        let remote2 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        assert_eq!(
+            remote2.get("cached-tool").unwrap().step.command.as_deref(),
+            Some("cached-tool run")
+        );
+        mock2.assert_calls(1);
     }
 
     #[test]

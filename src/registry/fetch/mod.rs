@@ -6,4 +6,4 @@ pub mod git;
 pub mod http;
 
 pub use git::{validate_git_url, GitFetchResult, GitFetcher};
-pub use http::{FetchResponse, HttpFetcher};
+pub use http::{FetchResponse, HttpFetchError, HttpFetcher};

@@ -42,9 +42,6 @@ impl TemplatesCommand {
 
 impl Command for TemplatesCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // If the project has a config with template_sources, surface those
-        // remote templates too. When there's no config (e.g. a brand-new
-        // project), fall back to the local + built-in registry.
         let registry = match load_merged_config(&self.project_root) {
             Ok(config) if !config.template_sources.is_empty() => {
                 Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)?
@@ -54,6 +51,9 @@ impl Command for TemplatesCommand {
             }
             Err(e) => return Err(e),
         };
+        for warning in registry.warnings() {
+            ui.warning(warning);
+        }
         let manifest = registry.builtin().manifest();
         let theme = BivvyTheme::new();
 

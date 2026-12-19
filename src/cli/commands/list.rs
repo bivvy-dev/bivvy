@@ -9,9 +9,10 @@ use serde::Serialize;
 
 use crate::cli::args::ListArgs;
 use crate::config::{
-    build_workflow_tree, load_config, load_merged_config, load_project_config,
-    load_single_step_file, load_single_workflow_file, BivvyConfig, Discovery, WorkflowStepEntry,
-    WorkflowTreeItem, WorkflowTreeNode,
+    build_workflow_tree, load_config, load_merged_config_with_trust_and_warnings,
+    load_project_config, load_single_step_file, load_single_workflow_file,
+    resolve_extends_with_trust_and_warnings, BivvyConfig, Discovery, ExtendsResolver, TrustPolicy,
+    TrustStore, WorkflowStepEntry, WorkflowTreeItem, WorkflowTreeNode,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -182,6 +183,7 @@ fn render_workflow_tree(
 pub struct ListCommand {
     project_root: PathBuf,
     args: ListArgs,
+    trust_policy: TrustPolicy,
     config_override: Option<PathBuf>,
 }
 
@@ -191,8 +193,15 @@ impl ListCommand {
         Self {
             project_root: project_root.to_path_buf(),
             args,
+            trust_policy: TrustPolicy::Prompt,
             config_override: None,
         }
+    }
+
+    /// Set the trust policy for remote `extends:` URLs.
+    pub fn with_trust_policy(mut self, policy: TrustPolicy) -> Self {
+        self.trust_policy = policy;
+        self
     }
 
     /// Set an override config path.
@@ -222,19 +231,47 @@ impl ListCommand {
         ResolvedEnvironment::resolve_from_config(self.args.env.as_deref(), &config.settings)
     }
 
+    fn effective_trust_policy(&self, ui: &dyn UserInterface) -> TrustPolicy {
+        if (self.args.json || !ui.is_interactive()) && self.trust_policy == TrustPolicy::Prompt {
+            TrustPolicy::Reject
+        } else {
+            self.trust_policy
+        }
+    }
+
     /// Build the configuration view to display.
     ///
     /// The selection rules:
-    /// * `--all` or `--config` override → full merged load (legacy).
-    /// * Positional `<name>` → that workflow file plus project context.
-    /// * Otherwise → project config + discovery (names from filename
+    /// * `--all` or `--config` override -> full merged load (with trust checks for extends).
+    /// * Positional `<name>` -> that workflow file plus project context.
+    /// * Otherwise -> project config + discovery (names from filename
     ///   stems, headers parsed for workflow descriptions).
-    fn build_view(&self) -> Result<BivvyConfig> {
+    fn build_view(&self, ui: &mut dyn UserInterface) -> Result<(BivvyConfig, Vec<String>)> {
+        let trust_policy = self.effective_trust_policy(ui);
+        let trust_store_path = TrustStore::default_path();
+        let resolver = ExtendsResolver::default();
+
         if self.config_override.is_some() {
-            return load_config(&self.project_root, self.config_override.as_deref());
+            let loaded = load_config(&self.project_root, self.config_override.as_deref())?;
+            if loaded.extends.is_some() {
+                return resolve_extends_with_trust_and_warnings(
+                    loaded,
+                    &resolver,
+                    trust_policy,
+                    &trust_store_path,
+                    ui,
+                );
+            }
+            return Ok((loaded, Vec::new()));
         }
         if self.args.all {
-            return load_merged_config(&self.project_root);
+            return load_merged_config_with_trust_and_warnings(
+                &self.project_root,
+                &resolver,
+                trust_policy,
+                &trust_store_path,
+                ui,
+            );
         }
 
         let discovery = Discovery::new(&self.project_root);
@@ -243,11 +280,24 @@ impl ListCommand {
             Err(BivvyError::ConfigNotFound { .. }) => BivvyConfig::default(),
             Err(e) => return Err(e),
         };
+        let mut warnings = Vec::new();
+        if cfg
+            .extends
+            .as_ref()
+            .is_some_and(|extends| !extends.is_empty())
+        {
+            let (merged, extends_warnings) = load_merged_config_with_trust_and_warnings(
+                &self.project_root,
+                &resolver,
+                trust_policy,
+                &trust_store_path,
+                ui,
+            )?;
+            cfg = merged;
+            warnings = extends_warnings;
+        }
 
         if let Some(ref name) = self.args.target {
-            // Detail view for a single workflow. Supports both split workflow
-            // files and workflows defined inline in `.bivvy/config.yml`, and
-            // loads any transitively included workflows so nesting can be shown.
             let project_workflows = std::mem::take(&mut cfg.workflows);
             if let Some(path) = discovery.workflow_path(name) {
                 let file = load_single_workflow_file(&path)?;
@@ -273,7 +323,6 @@ impl ListCommand {
                 });
             }
 
-            // Load transitively included workflows from project config or split files.
             let mut queue: Vec<String> = cfg
                 .workflows
                 .values()
@@ -315,12 +364,9 @@ impl ListCommand {
                     cfg.workflows.insert(inc_name, proj_wf.clone());
                 }
             }
-            return Ok(cfg);
+            return Ok((cfg, warnings));
         }
 
-        // Default: discovery-based summary. Augment project config with
-        // step files (full parse, cheap) and workflow file headers
-        // (light parse — no full schema deserialize).
         for path in discovery.step_files() {
             let stem = match path.file_stem().and_then(|s| s.to_str()) {
                 Some(s) => s.to_string(),
@@ -347,14 +393,12 @@ impl ListCommand {
             cfg.workflows.insert(name, workflow);
         }
 
-        Ok(cfg)
+        Ok((cfg, warnings))
     }
 }
 
 impl Command for ListCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Load configuration via the appropriate strategy (discovery vs full
-        // merge vs single-target detail view).
         let discovery = Discovery::new(&self.project_root);
         let has_any_project_files = discovery.project_config_path().is_some()
             || !discovery.workflow_files().is_empty()
@@ -365,8 +409,8 @@ impl Command for ListCommand {
             return Ok(CommandResult::failure(2));
         }
 
-        let config = match self.build_view() {
-            Ok(c) => c,
+        let (config, load_warnings) = match self.build_view(ui) {
+            Ok(loaded) => loaded,
             Err(BivvyError::ConfigNotFound { .. }) => {
                 ui.error("No configuration found. Run 'bivvy init' first.");
                 return Ok(CommandResult::failure(2));
@@ -378,22 +422,24 @@ impl Command for ListCommand {
             Err(e) => return Err(e),
         };
 
-        // Apply config default_output when no CLI flag was explicitly set
+        if !self.args.json {
+            for warning in &load_warnings {
+                ui.warning(warning);
+            }
+        }
+
         if ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
         let theme = BivvyTheme::new();
 
-        // Resolve environment and surface any detection warnings (e.g.
-        // multiple custom rules matching simultaneously).
         let (resolved_env, env_warnings) = self.resolve_environment(&config);
         for w in &env_warnings {
             ui.warning(w);
         }
         let env_name = &resolved_env.name;
 
-        // JSON output mode
         if self.args.json {
             let steps = if !self.args.workflows_only {
                 let mut entries: Vec<StepJsonEntry> = config

@@ -63,8 +63,8 @@ pub enum BivvyError {
     },
 
     /// An untrusted remote URL was encountered in non-interactive mode.
-    #[error("Untrusted remote config URL: {url}. Use --trust to auto-approve or run interactively to confirm.")]
-    UntrustedUrl { url: String },
+    #[error("Untrusted remote {kind} URL: {url}. Use --trust to auto-approve or run interactively to confirm.")]
+    UntrustedUrl { kind: String, url: String },
 
     /// Another locked run is already active in this worktree.
     #[error("Another run is active in this worktree (step '{step}' in workflow '{workflow}', pid {pid}). Stop it with 'bivvy cancel' before starting another run.")]
@@ -218,12 +218,23 @@ mod tests {
 
     #[test]
     fn untrusted_url_displays_url_and_hint() {
-        let err = BivvyError::UntrustedUrl {
+        let config_err = BivvyError::UntrustedUrl {
+            kind: "config".into(),
             url: "https://example.com/config.yml".into(),
         };
-        let msg = err.to_string();
-        assert!(msg.contains("https://example.com/config.yml"));
-        assert!(msg.contains("--trust"));
+        assert_eq!(
+            config_err.to_string(),
+            "Untrusted remote config URL: https://example.com/config.yml. Use --trust to auto-approve or run interactively to confirm."
+        );
+
+        let script_err = BivvyError::UntrustedUrl {
+            kind: "script".into(),
+            url: "https://example.com/gate.sh".into(),
+        };
+        assert_eq!(
+            script_err.to_string(),
+            "Untrusted remote script URL: https://example.com/gate.sh. Use --trust to auto-approve or run interactively to confirm."
+        );
     }
 
     #[test]

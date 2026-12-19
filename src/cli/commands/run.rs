@@ -10,8 +10,10 @@ use crate::cli::{exit_code_for_workflow, EXIT_CONFIG_ERROR, EXIT_STEP_BLOCKED, E
 #[cfg(test)]
 use crate::config::load_merged_config;
 use crate::config::{
-    discover_all_workflow_names, evaluate_vars, load_for_run_with_trust, load_project_config,
-    ConfigPaths, Discovery, ExtendsResolver, InterpolationContext, TrustPolicy, TrustStore,
+    discover_all_workflow_names, evaluate_vars, load_for_run_with_trust_and_warnings,
+    load_project_config, resolve_extends_with_trust_and_warnings, validate_script_configs,
+    verify_remote_url_trust, ConfigPaths, Discovery, ExtendsResolver, InterpolationContext,
+    MaterializedScripts, ScriptResolver, TrustPolicy, TrustStore,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -136,16 +138,15 @@ impl RunCommand {
         &self,
         config: &crate::config::BivvyConfig,
         environment: Option<&str>,
-    ) -> Result<HashMap<String, ResolvedStep>> {
+    ) -> Result<(HashMap<String, ResolvedStep>, Vec<String>)> {
         let registry = if config.template_sources.is_empty() {
             Registry::new(Some(&self.project_root))?
         } else {
             Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)?
         };
+        let warnings = registry.warnings().to_vec();
 
         let defaults = &config.settings.defaults;
-        // Resolve the effective global rerun window: prefer defaults.rerun_window,
-        // fall back to execution.default_rerun_window for backward compatibility.
         let global_rerun_window = defaults.rerun_window.as_deref().or(config
             .settings
             .execution
@@ -210,7 +211,53 @@ impl RunCommand {
 
             steps.insert(name.clone(), resolved);
         }
-        Ok(steps)
+        Ok((steps, warnings))
+    }
+
+    fn resolve_scripts(
+        &self,
+        config: &crate::config::BivvyConfig,
+        trust_policy: TrustPolicy,
+        trust_store_path: &Path,
+        ui: &mut dyn UserInterface,
+    ) -> Result<Option<MaterializedScripts>> {
+        if config.scripts.is_empty() {
+            return Ok(None);
+        }
+
+        let script_errors = validate_script_configs(&config.scripts);
+        if !script_errors.is_empty() {
+            return Err(BivvyError::ConfigValidationError {
+                message: script_errors.join("; "),
+            });
+        }
+
+        let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
+        let mut store_modified = false;
+        let mut trust_error: Option<BivvyError> = None;
+
+        let resolver = ScriptResolver::default();
+        let materialized = resolver
+            .resolve_with_trust(&config.scripts, &mut |url: &str| {
+                verify_remote_url_trust(
+                    url,
+                    "script",
+                    &mut trust_store,
+                    &mut store_modified,
+                    trust_policy,
+                    ui,
+                    &mut trust_error,
+                )
+            })
+            .map_err(|e| trust_error.take().unwrap_or(BivvyError::Other(e)))?;
+
+        if store_modified {
+            trust_store
+                .save(trust_store_path)
+                .map_err(BivvyError::Other)?;
+        }
+
+        Ok(Some(materialized))
     }
 }
 
@@ -407,8 +454,9 @@ impl Command for RunCommand {
         let run_id = SessionId::new().as_str();
         let effective_trust_policy = self.effective_trust_policy();
 
-        let config = if let Some(ref override_path) = self.config_override {
-            match crate::config::load_config_file(override_path) {
+        let trust_store_path = TrustStore::default_path();
+        let (config, extends_warnings) = if let Some(ref override_path) = self.config_override {
+            let loaded = match crate::config::load_config_file(override_path) {
                 Ok(c) => c,
                 Err(e) => {
                     self.emit_error(
@@ -423,6 +471,24 @@ impl Command for RunCommand {
                     );
                     return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
+            };
+            if loaded.extends.is_some() {
+                let resolver = ExtendsResolver::default();
+                let mut silent_load_ui = SilentRunUI::new();
+                let load_ui: &mut dyn UserInterface = if self.args.json {
+                    &mut silent_load_ui
+                } else {
+                    ui
+                };
+                resolve_extends_with_trust_and_warnings(
+                    loaded,
+                    &resolver,
+                    effective_trust_policy,
+                    &trust_store_path,
+                    load_ui,
+                )?
+            } else {
+                (loaded, Vec::new())
             }
         } else {
             let phase1 = match load_project_config(&self.project_root) {
@@ -458,8 +524,13 @@ impl Command for RunCommand {
                 self.args.workflow.clone()
             };
 
+            let has_extends = phase1
+                .extends
+                .as_ref()
+                .is_some_and(|extends| !extends.is_empty());
             let discovery = Discovery::new(&self.project_root);
-            let workflow_known = phase1.workflows.contains_key(&resolved_name)
+            let workflow_known = has_extends
+                || phase1.workflows.contains_key(&resolved_name)
                 || discovery
                     .workflow_names()
                     .iter()
@@ -483,7 +554,6 @@ impl Command for RunCommand {
                 return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
             }
 
-            let trust_store_path = TrustStore::default_path();
             let resolver = ExtendsResolver::default();
             let mut silent_load_ui = SilentRunUI::new();
             let load_ui: &mut dyn UserInterface = if self.args.json {
@@ -491,7 +561,7 @@ impl Command for RunCommand {
             } else {
                 ui
             };
-            match load_for_run_with_trust(
+            match load_for_run_with_trust_and_warnings(
                 &self.project_root,
                 &resolved_name,
                 &resolver,
@@ -499,7 +569,7 @@ impl Command for RunCommand {
                 &trust_store_path,
                 load_ui,
             ) {
-                Ok(c) => c,
+                Ok(result) => result,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     self.emit_error(
                         ui,
@@ -512,6 +582,25 @@ impl Command for RunCommand {
                 Err(e) => return Err(e),
             }
         };
+
+        for warning in &extends_warnings {
+            self.emit_warning(ui, warning);
+        }
+
+        let materialized_scripts = {
+            let mut silent_load_ui = SilentRunUI::new();
+            let load_ui: &mut dyn UserInterface = if self.args.json {
+                &mut silent_load_ui
+            } else {
+                ui
+            };
+            self.resolve_scripts(&config, effective_trust_policy, &trust_store_path, load_ui)?
+        };
+        if let Some(ref scripts) = materialized_scripts {
+            for warning in &scripts.warnings {
+                self.emit_warning(ui, warning);
+            }
+        }
 
         if self.args.ci {
             self.emit_warning(
@@ -700,7 +789,10 @@ impl Command for RunCommand {
 
         let (mut state, baseline_migrations) = StateStore::load(&project_id)?;
 
-        let steps = self.resolve_steps(&config, Some(&env_name))?;
+        let (steps, template_warnings) = self.resolve_steps(&config, Some(&env_name))?;
+        for warning in &template_warnings {
+            self.emit_warning(ui, warning);
+        }
 
         let workflow_non_interactive = force_non_interactive;
         let step_overrides = resolved_workflow.step_overrides_map();
@@ -742,12 +834,17 @@ impl Command for RunCommand {
 
         let resolved_vars = evaluate_vars(&config.vars, &self.project_root)?;
 
-        let ctx = InterpolationContext::new().with_vars(resolved_vars);
+        let mut ctx = InterpolationContext::new().with_vars(resolved_vars);
 
         let base_env =
             crate::config::build_yaml_env_stack(&config, &workflow_name, &self.project_root)?
                 .resolve();
-        let process_env: HashMap<String, String> = std::env::vars().collect();
+        let mut process_env: HashMap<String, String> = std::env::vars().collect();
+
+        if let Some(ref scripts) = materialized_scripts {
+            scripts.apply_to_interpolation(&mut ctx);
+            scripts.apply_to_env(&mut process_env);
+        }
 
         let mut event_bus = crate::logging::EventBus::new();
         if config.settings.logging.logging {
@@ -1456,7 +1553,7 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
 
         let config = load_merged_config(temp.path()).unwrap();
-        let steps = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
 
         let brew_step = steps.get("brew").unwrap();
         assert!(
@@ -1513,7 +1610,7 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
 
         let config = load_merged_config(temp.path()).unwrap();
-        let steps = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
 
         let hello_step = steps.get("hello").unwrap();
         assert_eq!(hello_step.execution.command, "echo hello");
@@ -1803,12 +1900,10 @@ workflows:
 
         let config = load_merged_config(temp.path()).unwrap();
 
-        // Without environment
-        let steps = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
         assert_eq!(steps.get("hello").unwrap().execution.command, "echo hello");
 
-        // With ci environment
-        let steps = cmd.resolve_steps(&config, Some("ci")).unwrap();
+        let (steps, _) = cmd.resolve_steps(&config, Some("ci")).unwrap();
         assert_eq!(
             steps.get("hello").unwrap().execution.command,
             "echo ci-hello"
@@ -2226,7 +2321,7 @@ workflows:
         let config: crate::config::BivvyConfig = serde_yaml::from_str(yaml).unwrap();
         let cmd = RunCommand::new(temp.path(), RunArgs::default());
 
-        let dev_steps = cmd.resolve_steps(&config, Some("development")).unwrap();
+        let (dev_steps, _) = cmd.resolve_steps(&config, Some("development")).unwrap();
         assert_eq!(
             dev_steps["from-default"].behavior.slot_weight,
             Some(SlotWeight::Units(2))
@@ -2244,7 +2339,7 @@ workflows:
             Some(SlotWeight::Units(2))
         );
 
-        let ci_steps = cmd.resolve_steps(&config, Some("ci")).unwrap();
+        let (ci_steps, _) = cmd.resolve_steps(&config, Some("ci")).unwrap();
         assert_eq!(
             ci_steps["from-default"].behavior.slot_weight,
             Some(SlotWeight::Units(2))

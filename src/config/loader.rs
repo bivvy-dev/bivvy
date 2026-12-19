@@ -825,6 +825,27 @@ pub fn load_merged_config_with_trust(
     trust_store_path: &Path,
     ui: &mut dyn Prompter,
 ) -> Result<BivvyConfig> {
+    let (config, warnings) = load_merged_config_with_trust_and_warnings(
+        project_root,
+        resolver,
+        trust_policy,
+        trust_store_path,
+        ui,
+    )?;
+    for warning in warnings {
+        tracing::warn!("{}", warning);
+    }
+    Ok(config)
+}
+
+/// Variant of [`load_merged_config_with_trust`] that also returns offline-fallback warnings.
+pub fn load_merged_config_with_trust_and_warnings(
+    project_root: &Path,
+    resolver: &ExtendsResolver,
+    trust_policy: TrustPolicy,
+    trust_store_path: &Path,
+    ui: &mut dyn Prompter,
+) -> Result<(BivvyConfig, Vec<String>)> {
     let paths = ConfigPaths::discover(project_root);
 
     if !paths.has_project_config() {
@@ -845,69 +866,96 @@ pub fn load_merged_config_with_trust(
 
     config.migrate_deprecated_fields();
 
-    resolve_extends_with_trust(config, resolver, trust_policy, trust_store_path, ui)
+    resolve_extends_with_trust_and_warnings(config, resolver, trust_policy, trust_store_path, ui)
 }
 
-fn resolve_extends_with_trust(
+/// Check trust for a remote URL against `trust_store` and `trust_policy`.
+///
+/// Updates `trust_store` and sets `store_modified` when a URL is newly trusted.
+/// Stores any structured [`BivvyError`] in `trust_error` so callers can recover
+/// it after passing through an `anyhow::Result` boundary.
+pub fn verify_remote_url_trust(
+    url: &str,
+    label: &str,
+    trust_store: &mut TrustStore,
+    store_modified: &mut bool,
+    trust_policy: TrustPolicy,
+    ui: &mut dyn Prompter,
+    trust_error: &mut Option<BivvyError>,
+) -> anyhow::Result<()> {
+    if trust_store.is_trusted(url) {
+        return Ok(());
+    }
+
+    match trust_policy {
+        TrustPolicy::TrustAll => {
+            trust_store.trust(url);
+            *store_modified = true;
+            Ok(())
+        }
+        TrustPolicy::Reject => {
+            let err = BivvyError::UntrustedUrl {
+                kind: label.to_string(),
+                url: url.to_string(),
+            };
+            let msg = err.to_string();
+            *trust_error = Some(err);
+            Err(anyhow::anyhow!(msg))
+        }
+        TrustPolicy::Prompt => {
+            let prompt = Prompt {
+                key: format!("trust_url_{}", url),
+                question: format!("Trust remote {} from {}? (y/N)", label, url),
+                prompt_type: PromptType::Confirm,
+                default: Some("false".to_string()),
+            };
+
+            match ui.prompt(&prompt) {
+                Ok(PromptResult::Bool(true)) => {
+                    trust_store.trust(url);
+                    *store_modified = true;
+                    Ok(())
+                }
+                _ => {
+                    let msg = format!("Untrusted remote {} URL rejected by user: {}", label, url);
+                    *trust_error = Some(BivvyError::ConfigValidationError {
+                        message: msg.clone(),
+                    });
+                    Err(anyhow::anyhow!(msg))
+                }
+            }
+        }
+    }
+}
+
+/// Resolve remote `extends:` entries with trust verification, returning the
+/// merged config along with any offline-fallback warnings.
+pub fn resolve_extends_with_trust_and_warnings(
     config: BivvyConfig,
     resolver: &ExtendsResolver,
     trust_policy: TrustPolicy,
     trust_store_path: &Path,
     ui: &mut dyn Prompter,
-) -> Result<BivvyConfig> {
+) -> Result<(BivvyConfig, Vec<String>)> {
     if config.extends.is_none() {
-        return Ok(config);
+        return Ok((config, Vec::new()));
     }
 
     let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
     let mut store_modified = false;
     let mut trust_error: Option<BivvyError> = None;
 
-    let resolved = resolver
-        .resolve_with_trust(&config, &mut |url: &str| {
-            if trust_store.is_trusted(url) {
-                return Ok(());
-            }
-
-            match trust_policy {
-                TrustPolicy::TrustAll => {
-                    trust_store.trust(url);
-                    store_modified = true;
-                    Ok(())
-                }
-                TrustPolicy::Reject => {
-                    let err = BivvyError::UntrustedUrl {
-                        url: url.to_string(),
-                    };
-                    let msg = err.to_string();
-                    trust_error = Some(err);
-                    Err(anyhow::anyhow!(msg))
-                }
-                TrustPolicy::Prompt => {
-                    let prompt = Prompt {
-                        key: format!("trust_url_{}", url),
-                        question: format!("Trust remote config from {}? (y/N)", url),
-                        prompt_type: PromptType::Confirm,
-                        default: Some("false".to_string()),
-                    };
-
-                    match ui.prompt(&prompt) {
-                        Ok(PromptResult::Bool(true)) => {
-                            trust_store.trust(url);
-                            store_modified = true;
-                            Ok(())
-                        }
-                        _ => {
-                            let msg =
-                                format!("Untrusted remote config URL rejected by user: {}", url);
-                            trust_error = Some(BivvyError::ConfigValidationError {
-                                message: msg.clone(),
-                            });
-                            Err(anyhow::anyhow!(msg))
-                        }
-                    }
-                }
-            }
+    let (resolved, warnings) = resolver
+        .resolve_with_trust_and_warnings(&config, &mut |url: &str| {
+            verify_remote_url_trust(
+                url,
+                "config",
+                &mut trust_store,
+                &mut store_modified,
+                trust_policy,
+                ui,
+                &mut trust_error,
+            )
         })
         .map_err(|e| trust_error.take().unwrap_or(BivvyError::Other(e)))?;
 
@@ -917,7 +965,7 @@ fn resolve_extends_with_trust(
             .map_err(BivvyError::Other)?;
     }
 
-    Ok(resolved)
+    Ok((resolved, warnings))
 }
 
 /// Load config with optional path override.
@@ -1010,6 +1058,29 @@ pub fn load_for_run_with_trust(
     trust_store_path: &Path,
     ui: &mut dyn Prompter,
 ) -> Result<BivvyConfig> {
+    let (config, warnings) = load_for_run_with_trust_and_warnings(
+        project_root,
+        workflow_name,
+        resolver,
+        trust_policy,
+        trust_store_path,
+        ui,
+    )?;
+    for warning in warnings {
+        tracing::warn!("{}", warning);
+    }
+    Ok(config)
+}
+
+/// Variant of [`load_for_run_with_trust`] that also returns offline-fallback warnings.
+pub fn load_for_run_with_trust_and_warnings(
+    project_root: &Path,
+    workflow_name: &str,
+    resolver: &ExtendsResolver,
+    trust_policy: TrustPolicy,
+    trust_store_path: &Path,
+    ui: &mut dyn Prompter,
+) -> Result<(BivvyConfig, Vec<String>)> {
     let paths = ConfigPaths::discover(project_root);
 
     if !paths.has_project_config() {
@@ -1029,7 +1100,7 @@ pub fn load_for_run_with_trust(
 
     config.migrate_deprecated_fields();
 
-    resolve_extends_with_trust(config, resolver, trust_policy, trust_store_path, ui)
+    resolve_extends_with_trust_and_warnings(config, resolver, trust_policy, trust_store_path, ui)
 }
 
 #[cfg(test)]
@@ -2667,6 +2738,102 @@ workflow:
         assert_eq!(
             cfg.steps["shared"].execution.command.as_deref(),
             Some("echo from-outer")
+        );
+    }
+
+    #[test]
+    fn verify_remote_url_trust_uses_script_label_in_reject_and_prompt() {
+        struct RecordingPrompter {
+            answer: bool,
+            seen_questions: Vec<String>,
+        }
+
+        impl Prompter for RecordingPrompter {
+            fn prompt(&mut self, prompt: &Prompt) -> Result<PromptResult> {
+                self.seen_questions.push(prompt.question.clone());
+                Ok(PromptResult::Bool(self.answer))
+            }
+        }
+
+        let url = "https://example.com/scripts/gate.sh";
+        let mut store = TrustStore::default();
+        let mut modified = false;
+        let mut trust_error = None;
+        let mut reject_ui = RecordingPrompter {
+            answer: false,
+            seen_questions: Vec::new(),
+        };
+
+        let rejected = verify_remote_url_trust(
+            url,
+            "script",
+            &mut store,
+            &mut modified,
+            TrustPolicy::Reject,
+            &mut reject_ui,
+            &mut trust_error,
+        );
+        assert!(rejected.is_err());
+        assert!(!modified);
+        assert!(reject_ui.seen_questions.is_empty());
+        assert_eq!(
+            trust_error.as_ref().unwrap().to_string(),
+            format!(
+                "Untrusted remote script URL: {}. Use --trust to auto-approve or run interactively to confirm.",
+                url
+            )
+        );
+
+        let mut deny_error = None;
+        let mut deny_ui = RecordingPrompter {
+            answer: false,
+            seen_questions: Vec::new(),
+        };
+        let denied = verify_remote_url_trust(
+            url,
+            "script",
+            &mut store,
+            &mut modified,
+            TrustPolicy::Prompt,
+            &mut deny_ui,
+            &mut deny_error,
+        );
+        assert!(denied.is_err());
+        assert!(!modified);
+        assert!(!store.is_trusted(url));
+        assert_eq!(
+            deny_ui.seen_questions,
+            vec![format!("Trust remote script from {}? (y/N)", url)]
+        );
+        assert_eq!(
+            deny_error.as_ref().unwrap().to_string(),
+            format!(
+                "Invalid configuration: Untrusted remote script URL rejected by user: {}",
+                url
+            )
+        );
+
+        let mut accept_error = None;
+        let mut accept_ui = RecordingPrompter {
+            answer: true,
+            seen_questions: Vec::new(),
+        };
+        verify_remote_url_trust(
+            url,
+            "script",
+            &mut store,
+            &mut modified,
+            TrustPolicy::Prompt,
+            &mut accept_ui,
+            &mut accept_error,
+        )
+        .unwrap();
+        assert!(accept_error.is_none());
+        assert!(modified);
+        assert!(store.is_trusted(url));
+        assert_eq!(
+            accept_ui.seen_questions,
+            vec![format!("Trust remote script from {}? (y/N)", url)]
         );
     }
 }
