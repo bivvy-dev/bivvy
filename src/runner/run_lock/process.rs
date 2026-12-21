@@ -16,9 +16,6 @@ const CHILD_TERM_GRACE_PERIOD: Duration = Duration::from_millis(200);
 const CHILD_TERM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(unix)]
-static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
-
-#[cfg(unix)]
 struct SignalCancelState {
     cancelled: AtomicBool,
     ignore_next_sigterm: AtomicBool,
@@ -61,7 +58,51 @@ impl SignalCancelState {
 static SIGNAL_STATE: SignalCancelState = SignalCancelState::new();
 
 #[cfg(unix)]
-static SIGNAL_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+struct SignalGuardRegistry {
+    guard_count: AtomicUsize,
+    active_child_pgid: AtomicI32,
+}
+
+#[cfg(unix)]
+impl SignalGuardRegistry {
+    const fn new() -> Self {
+        Self {
+            guard_count: AtomicUsize::new(0),
+            active_child_pgid: AtomicI32::new(0),
+        }
+    }
+
+    fn register(&self) -> bool {
+        let is_first = self.guard_count.fetch_add(1, Ordering::SeqCst) == 0;
+        if is_first {
+            self.active_child_pgid.store(0, Ordering::SeqCst);
+        }
+        is_first
+    }
+
+    fn unregister(&self) -> bool {
+        let is_last = self.guard_count.fetch_sub(1, Ordering::SeqCst) == 1;
+        if is_last {
+            self.active_child_pgid.store(0, Ordering::SeqCst);
+        }
+        is_last
+    }
+
+    fn set_active_child_pgid(&self, pgid: Option<u32>) {
+        let value = pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+            .unwrap_or(0);
+        self.active_child_pgid.store(value, Ordering::SeqCst);
+    }
+
+    fn active_child_pgid(&self) -> i32 {
+        self.active_child_pgid.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+static SIGNAL_GUARDS: SignalGuardRegistry = SignalGuardRegistry::new();
 
 #[cfg(unix)]
 struct SavedSignals {
@@ -77,7 +118,7 @@ extern "C" fn handle_cancel_signal(sig: libc::c_int) {
     if !SIGNAL_STATE.on_signal(sig) {
         return;
     }
-    let pgid = ACTIVE_CHILD_PGID.load(Ordering::SeqCst);
+    let pgid = SIGNAL_GUARDS.active_child_pgid();
     if pgid > 1 {
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
@@ -103,10 +144,8 @@ impl CancelSignalGuard {
             let mut saved = SAVED_SIGNALS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev_count = SIGNAL_GUARD_COUNT.fetch_add(1, Ordering::SeqCst);
-            if prev_count == 0 {
+            if SIGNAL_GUARDS.register() {
                 SIGNAL_STATE.reset();
-                ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
                 let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
                 action.sa_sigaction = handle_cancel_signal as *const () as usize;
                 action.sa_flags = 0;
@@ -134,9 +173,7 @@ impl Drop for CancelSignalGuard {
             let mut saved = SAVED_SIGNALS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let remaining = SIGNAL_GUARD_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
-            if remaining == 0 {
-                ACTIVE_CHILD_PGID.store(0, Ordering::SeqCst);
+            if SIGNAL_GUARDS.unregister() {
                 if let Some(prev) = saved.take() {
                     unsafe {
                         libc::sigaction(libc::SIGTERM, &prev.sigterm, std::ptr::null_mut());
@@ -153,11 +190,7 @@ impl Drop for CancelSignalGuard {
 pub(crate) fn set_active_child_pgid(pgid: Option<u32>) {
     #[cfg(unix)]
     {
-        let value = pgid
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|&id| id > 1)
-            .unwrap_or(0);
-        ACTIVE_CHILD_PGID.store(value, Ordering::SeqCst);
+        SIGNAL_GUARDS.set_active_child_pgid(pgid);
     }
     #[cfg(not(unix))]
     {
@@ -231,34 +264,31 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn is_zombie(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(after_comm) = stat.rfind(')') {
-                if let Some(state) = stat[after_comm + 1..].trim_start().chars().next() {
-                    return state == 'Z';
-                }
-            }
-        }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let stat = String::from_utf8_lossy(&out.stdout);
-                stat.trim().starts_with('Z')
-            }
-            _ => false,
+    };
+    let Some(after_comm) = stat.rfind(')') else {
+        return false;
+    };
+    stat[after_comm + 1..].trim_start().starts_with('Z')
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_zombie(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            stat.trim().starts_with('Z')
         }
+        _ => false,
     }
 }
 
@@ -595,6 +625,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unreaped_exited_child_is_a_zombie_and_not_alive() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_zombie(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let became_zombie = is_zombie(pid);
+        let alive_while_zombie = is_process_alive(pid);
+        child.wait().unwrap();
+        assert!(became_zombie);
+        assert!(!alive_while_zombie);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_process_is_not_a_zombie() {
+        assert!(!is_zombie(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn descendants_from_entries_finds_nested_children_and_pgid_members() {
         let entries = vec![
             ProcEntry {
@@ -807,23 +862,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nested_cancel_signal_guards_preserve_active_child_pgid_until_last_drop() {
-        let outer = CancelSignalGuard::install();
-        let inner = CancelSignalGuard::install();
-        set_active_child_pgid(Some(4242));
-        assert_eq!(ACTIVE_CHILD_PGID.load(Ordering::SeqCst), 4242);
+        let registry = SignalGuardRegistry::new();
+        assert!(registry.register());
+        assert!(!registry.register());
+        registry.set_active_child_pgid(Some(4242));
+        assert_eq!(registry.active_child_pgid(), 4242);
 
-        drop(inner);
+        assert!(!registry.unregister());
         assert_eq!(
-            ACTIVE_CHILD_PGID.load(Ordering::SeqCst),
+            registry.active_child_pgid(),
             4242,
             "dropping a nested guard must not clear another active step's child pgid"
         );
 
-        drop(outer);
+        assert!(registry.unregister());
         assert_eq!(
-            ACTIVE_CHILD_PGID.load(Ordering::SeqCst),
+            registry.active_child_pgid(),
             0,
             "dropping the last guard must clear ACTIVE_CHILD_PGID"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_guard_registration_clears_stale_child_pgid() {
+        let registry = SignalGuardRegistry::new();
+        registry.set_active_child_pgid(Some(4242));
+        assert!(registry.register());
+        assert_eq!(registry.active_child_pgid(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_child_pgid_ignores_missing_reserved_and_out_of_range_ids() {
+        let registry = SignalGuardRegistry::new();
+        for pgid in [None, Some(0), Some(1), Some(u32::MAX)] {
+            registry.set_active_child_pgid(Some(4242));
+            registry.set_active_child_pgid(pgid);
+            assert_eq!(registry.active_child_pgid(), 0, "pgid {pgid:?}");
+        }
+        registry.set_active_child_pgid(Some(2));
+        assert_eq!(registry.active_child_pgid(), 2);
     }
 }
