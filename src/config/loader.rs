@@ -26,6 +26,8 @@ enum WorkflowSelection<'a> {
     All,
     /// Include only the workflow file matching the given filename stem.
     One(&'a str),
+    /// Include no split workflow files (used by `bivvy run --step`).
+    None,
 }
 
 /// Paths to configuration files in priority order (later overrides earlier).
@@ -726,6 +728,7 @@ fn collect_config_values(
             )?;
             configs.extend(workflow_partials);
         }
+        WorkflowSelection::None => {}
     }
 
     if let Some(v) = project_local {
@@ -966,6 +969,15 @@ pub fn load_for_run(project_root: &Path, workflow_name: &str) -> Result<BivvyCon
 /// check them before anything is downloaded.
 pub fn load_for_run_unresolved(project_root: &Path, workflow_name: &str) -> Result<BivvyConfig> {
     merge_config_files(project_root, WorkflowSelection::One(workflow_name))
+}
+
+/// Load and merge project config and split step files without loading any
+/// split workflow files or downloading `extends:` URLs.
+///
+/// Used by `bivvy run --step` so no workflow file participates in the load
+/// chain and malformed workflow files cannot break direct step runs.
+pub fn load_for_steps_unresolved(project_root: &Path) -> Result<BivvyConfig> {
+    merge_config_files(project_root, WorkflowSelection::None)
 }
 
 /// Variant of [`load_for_run`] with trust verification for remote `extends:` URLs.
@@ -2759,6 +2771,75 @@ workflow:
         assert_eq!(
             cfg.steps["shared"].execution.command.as_deref(),
             Some("echo from-outer")
+        );
+    }
+
+    #[test]
+    fn load_for_steps_unresolved_loads_split_steps_and_skips_workflow_files() {
+        let temp = TempDir::new().unwrap();
+        let bivvy = temp.path().join(".bivvy");
+        let steps_dir = bivvy.join("steps");
+        let workflows_dir = bivvy.join("workflows");
+        fs::create_dir_all(&steps_dir).unwrap();
+        fs::create_dir_all(&workflows_dir).unwrap();
+
+        fs::write(
+            bivvy.join("config.yml"),
+            r#"
+app_name: StepLoaderTest
+steps:
+  inline_step:
+    command: "rustc --version"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            bivvy.join("config.local.yml"),
+            r#"
+steps:
+  local_step:
+    command: "rustc --version"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            steps_dir.join("split_step.yml"),
+            "command: \"rustc --version\"\n",
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("other.yml"),
+            r#"
+steps:
+  portable_only:
+    command: "rustc --version"
+workflow:
+  steps:
+    - portable_only
+"#,
+        )
+        .unwrap();
+        fs::write(
+            workflows_dir.join("broken.yml"),
+            "this: is: not: valid: yaml: at all",
+        )
+        .unwrap();
+
+        let cfg = load_for_steps_unresolved(temp.path()).unwrap();
+        assert!(cfg.steps.contains_key("inline_step"));
+        assert!(cfg.steps.contains_key("split_step"));
+        assert!(cfg.steps.contains_key("local_step"));
+        assert!(!cfg.steps.contains_key("portable_only"));
+        assert!(cfg.workflows.is_empty());
+    }
+
+    #[test]
+    fn load_for_steps_unresolved_returns_config_not_found_when_missing() {
+        let temp = TempDir::new().unwrap();
+        let err = load_for_steps_unresolved(temp.path()).unwrap_err();
+        assert!(
+            matches!(err, BivvyError::ConfigNotFound { .. }),
+            "expected ConfigNotFound, got {err:?}"
         );
     }
 }

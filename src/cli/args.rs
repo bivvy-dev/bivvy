@@ -109,8 +109,17 @@ pub enum Commands {
 #[derive(Debug, Clone, clap::Args)]
 pub struct RunArgs {
     /// Workflow to run
-    #[arg(short, long, default_value = "default")]
+    #[arg(short, long, default_value = "default", conflicts_with = "step")]
     pub workflow: String,
+
+    /// Run specific steps without a workflow (comma-separated)
+    #[arg(
+        short = 's',
+        long = "step",
+        value_delimiter = ',',
+        conflicts_with = "workflow"
+    )]
+    pub step: Vec<String>,
 
     /// Run only specified steps (comma-separated)
     #[arg(long, value_delimiter = ',')]
@@ -182,6 +191,7 @@ impl Default for RunArgs {
     fn default() -> Self {
         Self {
             workflow: "default".to_string(),
+            step: Vec::new(),
             only: Vec::new(),
             skip: Vec::new(),
             skip_behavior: "skip_with_dependents".to_string(),
@@ -564,6 +574,97 @@ mod tests {
                 assert_eq!(args.effective_workflow(), Some("commit-check"));
             }
             other => panic!("expected Status command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_long_single_parses() {
+        let cli = Cli::parse_from(["bivvy", "run", "--step", "install_deps"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.step, vec!["install_deps"]);
+                assert!(args.only.is_empty());
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_short_single_parses() {
+        let cli = Cli::parse_from(["bivvy", "run", "-s", "install_deps"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.step, vec!["install_deps"]);
+                assert!(args.only.is_empty());
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_long_comma_separated_parses() {
+        let cli = Cli::parse_from(["bivvy", "run", "--step", "install_deps,migrate_db"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.step, vec!["install_deps", "migrate_db"]);
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_short_comma_separated_parses() {
+        let cli = Cli::parse_from(["bivvy", "run", "-s", "install_deps,migrate_db"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.step, vec!["install_deps", "migrate_db"]);
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_repeated_flag_parses() {
+        let cli = Cli::parse_from(["bivvy", "run", "-s", "install_deps", "-s", "migrate_db"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.step, vec!["install_deps", "migrate_db"]);
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_step_conflicts_with_workflow_flags() {
+        let long_conflict =
+            Cli::try_parse_from(["bivvy", "run", "--step", "install_deps", "--workflow", "ci"]);
+        assert!(long_conflict.is_err());
+        let long_err = long_conflict.unwrap_err().to_string();
+        assert!(long_err.contains("--step"), "error: {long_err}");
+        assert!(long_err.contains("--workflow"), "error: {long_err}");
+
+        let short_conflict =
+            Cli::try_parse_from(["bivvy", "run", "-s", "install_deps", "-w", "ci"]);
+        assert!(short_conflict.is_err());
+        let short_err = short_conflict.unwrap_err().to_string();
+        assert!(short_err.contains("--step"), "error: {short_err}");
+        assert!(short_err.contains("--workflow"), "error: {short_err}");
+
+        let explicit_default_conflict =
+            Cli::try_parse_from(["bivvy", "run", "--step", "install_deps", "-w", "default"]);
+        assert!(explicit_default_conflict.is_err());
+    }
+
+    #[test]
+    fn run_only_parses_independently_of_step() {
+        let cli = Cli::parse_from(["bivvy", "run", "--only", "install_deps,migrate_db"]);
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.workflow, "default");
+                assert_eq!(args.only, vec!["install_deps", "migrate_db"]);
+                assert!(args.step.is_empty());
+            }
+            other => panic!("expected Run command, got {other:?}"),
         }
     }
 }

@@ -20,6 +20,17 @@ pub fn after_failed_run_for_workflow(workflow: Option<&str>, failed_steps: &[Str
     )
 }
 
+/// Generate a hint after a failed direct `--step` run.
+pub fn after_failed_run_for_steps(failed_steps: &[String]) -> String {
+    if failed_steps.is_empty() {
+        return "Run `bivvy run` to retry.".to_string();
+    }
+    format!(
+        "Fix and re-run: `bivvy run --step {}`",
+        failed_steps.join(",")
+    )
+}
+
 /// Generate a hint when all steps in a workflow are pending (never run).
 pub fn all_steps_pending_for_workflow(workflow: Option<&str>) -> String {
     let wf_flag = format_workflow_flag(workflow);
@@ -133,6 +144,19 @@ mod tests {
         assert_eq!(
             some_steps_pending_for_workflow(Some("commit"), &["doc-tests".to_string()]),
             "Run `bivvy run -w commit --only=doc-tests` to run remaining steps."
+        );
+    }
+
+    #[test]
+    fn after_failed_run_for_steps_formats_step_flag() {
+        assert_eq!(after_failed_run_for_steps(&[]), "Run `bivvy run` to retry.");
+        assert_eq!(
+            after_failed_run_for_steps(&["install_deps".to_string()]),
+            "Fix and re-run: `bivvy run --step install_deps`"
+        );
+        assert_eq!(
+            after_failed_run_for_steps(&["install_deps".to_string(), "migrate_db".to_string()]),
+            "Fix and re-run: `bivvy run --step install_deps,migrate_db`"
         );
     }
 }

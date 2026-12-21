@@ -553,3 +553,466 @@ fn run_only_unknown_step_errors_in_human_and_json() {
     assert_eq!(parsed["kind"], "config");
     assert!(parsed["message"].as_str().unwrap().contains("ghost-step"));
 }
+
+const NO_WORKFLOW_STEPS_CONFIG: &str = r#"
+app_name: DirectSteps
+steps:
+  install_deps:
+    command: "rustc --version > install_deps.marker"
+    rerun_window: "0"
+  migrate_db:
+    command: "rustc --version > migrate_db.marker"
+    rerun_window: "0"
+  seed_db:
+    command: "rustc --version > seed_db.marker"
+    rerun_window: "0"
+"#;
+
+#[test]
+fn run_step_single_without_workflow() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+    let out = project
+        .cmd()
+        .args(["run", "--step", "install_deps", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("install_deps"), "stdout:\n{stdout}");
+    assert!(stdout.contains("1 run"), "stdout:\n{stdout}");
+    assert!(
+        !stdout.contains("default workflow"),
+        "step run header should not display default workflow:\n{stdout}"
+    );
+    assert!(project.root.join("install_deps.marker").exists());
+    assert!(!project.root.join("migrate_db.marker").exists());
+    assert!(!project.root.join("seed_db.marker").exists());
+}
+
+#[test]
+fn run_step_short_comma_separated_without_workflow() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+    let out = project
+        .cmd()
+        .args(["run", "-s", "install_deps,migrate_db", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("install_deps"), "stdout:\n{stdout}");
+    assert!(stdout.contains("migrate_db"), "stdout:\n{stdout}");
+    assert!(stdout.contains("2 run"), "stdout:\n{stdout}");
+    assert!(project.root.join("install_deps.marker").exists());
+    assert!(project.root.join("migrate_db.marker").exists());
+    assert!(!project.root.join("seed_db.marker").exists());
+}
+
+#[test]
+fn run_step_ignores_unselected_dependencies_and_orders_selected() {
+    let config = r#"
+app_name: StepDeps
+steps:
+  install_deps:
+    command: "rustc --version > install_deps.marker"
+    rerun_window: "0"
+  migrate_db:
+    command: "rustc --version > migrate_db.marker"
+    depends_on: [install_deps]
+    rerun_window: "0"
+"#;
+    let project_single = setup_project(config);
+    let single_out = project_single
+        .cmd()
+        .args(["run", "--step", "migrate_db", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        single_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let single_json: serde_json::Value =
+        serde_json::from_slice(&single_out.stdout).expect("valid JSON report");
+    assert!(single_json["workflow"].is_null());
+    let single_names: Vec<&str> = single_json["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(single_names, vec!["migrate_db"]);
+    assert!(project_single.root.join("migrate_db.marker").exists());
+    assert!(!project_single.root.join("install_deps.marker").exists());
+
+    let project_pair = setup_project(config);
+    let pair_out = project_pair
+        .cmd()
+        .args(["run", "-s", "migrate_db,install_deps", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pair_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let pair_json: serde_json::Value =
+        serde_json::from_slice(&pair_out.stdout).expect("valid JSON report");
+    assert!(pair_json["workflow"].is_null());
+    let pair_names: Vec<&str> = pair_json["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(pair_names, vec!["install_deps", "migrate_db"]);
+    assert!(project_pair.root.join("install_deps.marker").exists());
+    assert!(project_pair.root.join("migrate_db.marker").exists());
+}
+
+#[test]
+fn run_step_does_not_inherit_default_workflow_env_or_force() {
+    let echo_cmd = if cfg!(windows) {
+        "echo global=%GLOBAL_STEP_VAR% leak=%LEAKED_WORKFLOW_VAR%"
+    } else {
+        "echo global=$GLOBAL_STEP_VAR leak=$LEAKED_WORKFLOW_VAR"
+    };
+    let config = format!(
+        r#"
+app_name: NoWorkflowLeak
+settings:
+  env:
+    GLOBAL_STEP_VAR: "from-global"
+steps:
+  already_done:
+    command: "rustc --version > forced.marker"
+    check:
+      type: execution
+      command: "rustc --version"
+  check_env:
+    command: "{echo_cmd}"
+    rerun_window: "0"
+workflows:
+  default:
+    steps: [already_done, check_env]
+    force_all: true
+    env:
+      LEAKED_WORKFLOW_VAR: "from-default"
+"#
+    );
+    let project = setup_project(&config);
+    let out = project
+        .cmd()
+        .args(["run", "-s", "already_done,check_env", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert!(report["workflow"].is_null());
+    assert_eq!(report["steps"][0]["name"], "already_done");
+    assert_eq!(report["steps"][0]["ran"], false);
+    assert!(!project.root.join("forced.marker").exists());
+    assert_eq!(report["steps"][1]["name"], "check_env");
+    assert_eq!(report["steps"][1]["ran"], true);
+    let env_stdout = report["steps"][1]["output"]["stdout"].as_str().unwrap();
+    assert!(
+        env_stdout.contains("global=from-global"),
+        "expected global env var to expand in --step run: {env_stdout}"
+    );
+    assert!(
+        !env_stdout.contains("from-default"),
+        "default workflow env leaked into --step run: {env_stdout}"
+    );
+}
+
+#[test]
+fn run_step_conflicts_with_workflow_flag() {
+    let project = setup_project(MULTI_STEP_CONFIG);
+
+    let long_out = project
+        .cmd()
+        .args(["run", "--step", "alpha", "--workflow", "default"])
+        .output()
+        .unwrap();
+    assert_eq!(long_out.status.code(), Some(2));
+    let long_stderr = String::from_utf8_lossy(&long_out.stderr);
+    assert!(long_stderr.contains("--step"), "stderr:\n{long_stderr}");
+    assert!(long_stderr.contains("--workflow"), "stderr:\n{long_stderr}");
+
+    let short_out = project
+        .cmd()
+        .args(["run", "-s", "alpha", "-w", "default"])
+        .output()
+        .unwrap();
+    assert_eq!(short_out.status.code(), Some(2));
+    let short_stderr = String::from_utf8_lossy(&short_out.stderr);
+    assert!(short_stderr.contains("--step"), "stderr:\n{short_stderr}");
+    assert!(
+        short_stderr.contains("--workflow"),
+        "stderr:\n{short_stderr}"
+    );
+}
+
+#[test]
+fn run_step_unknown_step_errors_in_human_and_json() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+
+    let human = project
+        .cmd()
+        .args(["run", "--step", "ghost_step", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(2));
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human_stderr.contains("Unknown step: ghost_step"),
+        "stderr:\n{human_stderr}"
+    );
+    assert!(
+        human_stderr.contains("install_deps"),
+        "stderr:\n{human_stderr}"
+    );
+
+    let json_out = project
+        .cmd()
+        .args(["run", "-s", "install_deps,ghost_step", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&json_out.stdout).trim().is_empty());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stderr).expect("valid JSON error");
+    assert_eq!(parsed["error"], true);
+    assert_eq!(parsed["code"], 2);
+    assert_eq!(parsed["kind"], "config");
+    assert!(parsed["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown step: ghost_step"));
+    assert!(!project.root.join("install_deps.marker").exists());
+}
+
+#[test]
+fn run_step_empty_or_trailing_comma_errors_before_running() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+
+    for args in [
+        vec!["run", "--step", "", "--non-interactive"],
+        vec!["run", "-s", "install_deps,", "--non-interactive"],
+    ] {
+        let out = project.cmd().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--step"),
+            "expected actionable --step error for {args:?}, stderr:\n{stderr}"
+        );
+        assert!(!project.root.join("install_deps.marker").exists());
+    }
+}
+
+#[test]
+fn run_step_parallel_execution_without_workflow() {
+    let config = r#"
+app_name: ParallelSteps
+settings:
+  parallel: true
+steps:
+  install_deps:
+    command: "rustc --version > install_deps.marker"
+    rerun_window: "0"
+  migrate_db:
+    command: "rustc --version > migrate_db.marker"
+    rerun_window: "0"
+  seed_db:
+    command: "rustc --version > seed_db.marker"
+    rerun_window: "0"
+"#;
+    let project = setup_project(config);
+    let out = project
+        .cmd()
+        .args(["run", "-s", "install_deps,migrate_db", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert!(report["workflow"].is_null());
+    let names: Vec<&str> = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["install_deps", "migrate_db"]);
+    assert!(project.root.join("install_deps.marker").exists());
+    assert!(project.root.join("migrate_db.marker").exists());
+    assert!(!project.root.join("seed_db.marker").exists());
+}
+
+#[test]
+fn run_step_with_only_filters_selected_steps_without_workflow_error() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+    let out = project
+        .cmd()
+        .args([
+            "run",
+            "-s",
+            "install_deps,migrate_db",
+            "--only",
+            "migrate_db",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert!(report["workflow"].is_null());
+    let names: Vec<&str> = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["migrate_db"]);
+    assert!(!project.root.join("install_deps.marker").exists());
+    assert!(project.root.join("migrate_db.marker").exists());
+}
+
+#[test]
+fn run_step_with_unknown_only_errors_with_exit_2() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+
+    let human = project
+        .cmd()
+        .args([
+            "run",
+            "-s",
+            "install_deps",
+            "--only",
+            "typo",
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(2));
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(human_stderr.contains("typo"), "stderr:\n{human_stderr}");
+    assert!(
+        human_stderr.contains("install_deps"),
+        "stderr:\n{human_stderr}"
+    );
+    assert!(!project.root.join("install_deps.marker").exists());
+
+    let json_out = project
+        .cmd()
+        .args(["run", "-s", "install_deps", "--only", "typo", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&json_out.stdout).trim().is_empty());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stderr).expect("valid JSON error");
+    assert_eq!(parsed["error"], true);
+    assert_eq!(parsed["code"], 2);
+    assert_eq!(parsed["kind"], "config");
+    assert!(parsed["message"].as_str().unwrap().contains("typo"));
+    assert!(parsed["message"].as_str().unwrap().contains("install_deps"));
+    assert!(!project.root.join("install_deps.marker").exists());
+}
+
+#[test]
+fn run_step_loads_split_step_file_and_ignores_broken_workflow_file() {
+    let project = setup_project("app_name: SplitSteps\n");
+    let steps_dir = project.root.join(".bivvy/steps");
+    let workflows_dir = project.root.join(".bivvy/workflows");
+    fs::create_dir_all(&steps_dir).unwrap();
+    fs::create_dir_all(&workflows_dir).unwrap();
+    fs::write(
+        steps_dir.join("split_step.yml"),
+        "command: \"rustc --version > split.marker\"\nrerun_window: \"0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workflows_dir.join("broken.yml"),
+        "this: is: not: valid: yaml: at all",
+    )
+    .unwrap();
+
+    let out = project
+        .cmd()
+        .args(["run", "--step", "split_step", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(project.root.join("split.marker").exists());
+}
+
+#[test]
+fn run_step_failed_step_hint_suggests_step_flag() {
+    let config = r#"
+app_name: FailStepHint
+steps:
+  broken:
+    command: "git --no-such-flag-xyz"
+    rerun_window: "0"
+"#;
+    let project = setup_project(config);
+    let out = project
+        .cmd()
+        .args(["run", "--step", "broken", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("bivvy run --step broken"),
+        "expected step retry hint in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn run_help_documents_step_flag() {
+    let project = setup_project(NO_WORKFLOW_STEPS_CONFIG);
+    let out = project.cmd().args(["run", "--help"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("-s, --step <STEP>"),
+        "expected -s, --step <STEP> in run --help:\n{stdout}"
+    );
+    insta::assert_snapshot!("run_help", stdout);
+}

@@ -52,8 +52,8 @@ pub struct RunHeader {
     pub app_name: String,
     /// Bivvy version string.
     pub version: String,
-    /// Workflow name (e.g. `default`).
-    pub workflow: String,
+    /// Workflow name (e.g. `default`), or `None` for direct `--step` runs.
+    pub workflow: Option<String>,
     /// Total step count to run.
     pub step_count: usize,
     /// Active environment label (e.g. `development`).

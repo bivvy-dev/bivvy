@@ -168,6 +168,73 @@ pub fn resolve_workflow(config: &BivvyConfig, workflow_name: &str) -> Result<Res
     })
 }
 
+/// Build an ad-hoc [`ResolvedWorkflow`] for a direct `--step` run without
+/// consulting `config.workflows`.
+///
+/// Steps are deduplicated in first-occurrence order and validated against
+/// `config.steps`. No workflow overrides, force directives, or workflow
+/// settings are applied.
+///
+/// # Errors
+///
+/// Returns `BivvyError::ConfigValidationError` if `step_names` is empty,
+/// contains a blank name, or names any step not present in `config.steps`.
+pub fn resolve_step_list(config: &BivvyConfig, step_names: &[String]) -> Result<ResolvedWorkflow> {
+    if step_names.is_empty() || step_names.iter().any(|s| s.trim().is_empty()) {
+        return Err(BivvyError::ConfigValidationError {
+            message: "Empty step name passed to --step. Pass one or more configured step names, e.g. --step <name>.".to_string(),
+        });
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unique: Vec<&str> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+
+    for name in step_names {
+        if seen.insert(name.as_str()) {
+            unique.push(name.as_str());
+            if !config.steps.contains_key(name.as_str()) {
+                missing.push(name.as_str());
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        let mut available: Vec<&str> = config.steps.keys().map(String::as_str).collect();
+        available.sort();
+        let available_hint = if available.is_empty() {
+            "No steps are configured.".to_string()
+        } else {
+            format!("Available steps: {}.", available.join(", "))
+        };
+        let label = if missing.len() == 1 {
+            "Unknown step"
+        } else {
+            "Unknown steps"
+        };
+        return Err(BivvyError::ConfigValidationError {
+            message: format!("{label}: {}. {available_hint}", missing.join(", ")),
+        });
+    }
+
+    let steps = unique
+        .into_iter()
+        .map(|name| ResolvedWorkflowStep {
+            name: name.to_string(),
+            workflow_chain: Vec::new(),
+            step_override: None,
+            non_interactive: false,
+            after_always_default: None,
+            forced: false,
+        })
+        .collect();
+
+    Ok(ResolvedWorkflow {
+        name: String::new(),
+        steps,
+    })
+}
+
 fn expand_workflow(
     config: &BivvyConfig,
     workflow_name: &str,
@@ -1167,5 +1234,138 @@ workflows:
         assert_eq!(rp.steps(), &["lint".to_string(), "review".to_string()]);
         assert!(!rp.is_hard());
         assert_eq!(overridden_map["test"].reuse_recorded_result, Some(true));
+    }
+
+    #[test]
+    fn resolve_step_list_single_and_multiple_deduplicates() {
+        let config = parse(
+            r#"
+steps:
+  install_deps:
+    command: "rustc --version"
+  migrate_db:
+    command: "rustc --version"
+  seed_db:
+    command: "rustc --version"
+workflows:
+  default:
+    steps: [install_deps, migrate_db]
+    force_all: true
+    force: [install_deps]
+    settings:
+      non_interactive: true
+      after_always: true
+    overrides:
+      install_deps:
+        auto_run: false
+"#,
+        );
+
+        let single = resolve_step_list(&config, &["install_deps".to_string()]).unwrap();
+        assert_eq!(single.step_names(), vec!["install_deps"]);
+        assert!(single.name.is_empty());
+        assert!(single.steps[0].workflow_chain.is_empty());
+        assert!(!single.step_non_interactive("install_deps"));
+        assert_eq!(single.step_after_always_default("install_deps"), None);
+        assert!(single.step_overrides_map().is_empty());
+        assert!(single.forced_steps().is_empty());
+
+        let multi = resolve_step_list(
+            &config,
+            &[
+                "migrate_db".to_string(),
+                "install_deps".to_string(),
+                "migrate_db".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(multi.step_names(), vec!["migrate_db", "install_deps"]);
+    }
+
+    #[test]
+    fn resolve_step_list_unknown_single_step_names_step_and_available() {
+        let config = parse(
+            r#"
+steps:
+  alpha:
+    command: "rustc --version"
+  beta:
+    command: "rustc --version"
+"#,
+        );
+
+        let err = resolve_step_list(&config, &["ghost".to_string()]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unknown step: ghost. Available steps: alpha, beta."),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_step_list_unknown_multiple_steps_names_all_missing() {
+        let config = parse(
+            r#"
+steps:
+  alpha:
+    command: "rustc --version"
+"#,
+        );
+
+        let err = resolve_step_list(
+            &config,
+            &[
+                "alpha".to_string(),
+                "ghost_one".to_string(),
+                "ghost_two".to_string(),
+                "ghost_one".to_string(),
+            ],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unknown steps: ghost_one, ghost_two. Available steps: alpha."),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_step_list_unknown_step_when_no_steps_configured() {
+        let config = parse("app_name: Empty\n");
+
+        let err = resolve_step_list(&config, &["ghost".to_string()]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unknown step: ghost. No steps are configured."),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_step_list_rejects_empty_or_blank_step_name() {
+        let config = parse(
+            r#"
+steps:
+  alpha:
+    command: "rustc --version"
+"#,
+        );
+
+        for invalid in [
+            vec![],
+            vec!["".to_string()],
+            vec!["alpha".to_string(), "   ".to_string()],
+            vec!["alpha".to_string(), "".to_string()],
+        ] {
+            let err = resolve_step_list(&config, &invalid).unwrap_err();
+            assert!(
+                matches!(err, BivvyError::ConfigValidationError { .. }),
+                "expected ConfigValidationError for {invalid:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("--step"),
+                "expected actionable --step message for {invalid:?}, got: {err}"
+            );
+        }
     }
 }

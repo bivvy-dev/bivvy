@@ -11,9 +11,10 @@ use crate::cli::{exit_code_for_workflow, EXIT_CONFIG_ERROR, EXIT_STEP_BLOCKED, E
 use crate::config::load_merged_config;
 use crate::config::{
     collect_remote_source_issues, discover_all_workflow_names, evaluate_vars,
-    load_for_run_unresolved, load_project_config, resolve_extends_with_trust_and_warnings,
-    ConfigPaths, Discovery, ExtendsResolver, InterpolationContext, MaterializedScripts,
-    RemoteTrust, RemoteUrlKind, ScriptResolver, TrustSession,
+    load_for_run_unresolved, load_for_steps_unresolved, load_project_config,
+    resolve_extends_with_trust_and_warnings, resolve_step_list, ConfigPaths, Discovery,
+    ExtendsResolver, InterpolationContext, MaterializedScripts, RemoteTrust, RemoteUrlKind,
+    ScriptResolver, TrustSession,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -97,11 +98,17 @@ impl RunCommand {
             config.settings.execution.diagnostic_funnel
         };
 
-        let (force, force_all) =
-            merge_force_directives(&self.args, config.workflows.get(&self.args.workflow));
+        let step_mode = !self.args.step.is_empty();
+        let workflow_config = if step_mode {
+            None
+        } else {
+            config.workflows.get(&self.args.workflow)
+        };
+        let (force, force_all) = merge_force_directives(&self.args, workflow_config);
 
         RunOptions {
-            workflow: Some(self.args.workflow.clone()),
+            workflow: (!step_mode).then(|| self.args.workflow.clone()),
+            steps: self.args.step.clone(),
             only: self.args.only.iter().cloned().collect(),
             skip: self.args.skip.iter().cloned().collect(),
             skip_behavior,
@@ -262,6 +269,38 @@ pub(crate) fn merge_force_directives(
         force_all = force_all || workflow.force_all;
     }
     (force, force_all)
+}
+
+fn validate_only_steps_for_step_run(only: &[String], selected_steps: &[String]) -> Option<String> {
+    if only.is_empty() {
+        return None;
+    }
+
+    let selected_set: HashSet<&str> = selected_steps.iter().map(String::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for step in only {
+        if seen.insert(step.as_str()) && !selected_set.contains(step.as_str()) {
+            missing.push(step.as_str());
+        }
+    }
+
+    if missing.is_empty() {
+        return None;
+    }
+
+    let formatted_missing: Vec<String> = missing.iter().map(|s| format!("'{s}'")).collect();
+    let (subject, verb) = if missing.len() == 1 {
+        ("Step", "is")
+    } else {
+        ("Steps", "are")
+    };
+
+    Some(format!(
+        "{subject} {} {verb} not in the selected --step list. Available steps: {}.",
+        formatted_missing.join(", "),
+        selected_steps.join(", ")
+    ))
 }
 
 fn validate_only_steps(
@@ -465,6 +504,8 @@ impl Command for RunCommand {
         let run_id = SessionId::new().as_str();
         let remote_trust = self.remote_trust_for_run(ui.is_interactive());
 
+        let step_mode = !self.args.step.is_empty();
+
         let (config, extends_warnings) = if let Some(ref override_path) = self.config_override {
             let loaded = match crate::config::load_config_file(override_path) {
                 Ok(c) => c,
@@ -500,6 +541,34 @@ impl Command for RunCommand {
             } else {
                 (loaded, Vec::new())
             }
+        } else if step_mode {
+            let unresolved = match load_for_steps_unresolved(&self.project_root) {
+                Ok(config) => config,
+                Err(BivvyError::ConfigNotFound { .. }) => {
+                    self.emit_error(
+                        ui,
+                        EXIT_CONFIG_ERROR,
+                        "config",
+                        "No configuration found. Run 'bivvy init' first.",
+                    );
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(refused) =
+                self.refuse_invalid_configuration(ui, remote_source_problems(&unresolved))
+            {
+                return Ok(refused);
+            }
+            self.with_load_ui(ui, |load_ui| {
+                resolve_extends_with_trust_and_warnings(
+                    unresolved,
+                    &ExtendsResolver::default(),
+                    remote_trust.policy(),
+                    remote_trust.store_path(),
+                    load_ui,
+                )
+            })?
         } else {
             let phase1 = match load_project_config(&self.project_root) {
                 Ok(c) => c,
@@ -703,32 +772,51 @@ impl Command for RunCommand {
             .and_then(|env_config| env_config.default_workflow.clone())
             .unwrap_or_else(|| "default".to_string());
 
-        let workflow_name = if self.args.workflow == "default" {
-            default_workflow_name.clone()
-        } else {
-            self.args.workflow.clone()
-        };
-
-        let resolved_workflow = match crate::config::resolve_workflow(&config, &workflow_name) {
-            Ok(r) => r,
-            Err(BivvyError::ConfigValidationError { message }) => {
-                self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &message);
+        let (workflow_name, resolved_workflow) = if step_mode {
+            let resolved = match resolve_step_list(&config, &self.args.step) {
+                Ok(r) => r,
+                Err(BivvyError::ConfigValidationError { message }) => {
+                    self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &message);
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(err_msg) =
+                validate_only_steps_for_step_run(&self.args.only, &resolved.step_names())
+            {
+                self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &err_msg);
                 return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
             }
-            Err(e) => return Err(e),
-        };
+            (None, resolved)
+        } else {
+            let name = if self.args.workflow == "default" {
+                default_workflow_name.clone()
+            } else {
+                self.args.workflow.clone()
+            };
 
-        if let Some(err_msg) = validate_only_steps(
-            &self.args.only,
-            &workflow_name,
-            &default_workflow_name,
-            &resolved_workflow.step_names(),
-            &config,
-            &self.project_root,
-        ) {
-            self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &err_msg);
-            return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
-        }
+            let resolved = match crate::config::resolve_workflow(&config, &name) {
+                Ok(r) => r,
+                Err(BivvyError::ConfigValidationError { message }) => {
+                    self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &message);
+                    return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+                }
+                Err(e) => return Err(e),
+            };
+
+            if let Some(err_msg) = validate_only_steps(
+                &self.args.only,
+                &name,
+                &default_workflow_name,
+                &resolved.step_names(),
+                &config,
+                &self.project_root,
+            ) {
+                self.emit_error(ui, EXIT_CONFIG_ERROR, "config", &err_msg);
+                return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+            }
+            (Some(name), resolved)
+        };
 
         let app_name = config.app_name.as_deref().unwrap_or("project").to_string();
         let step_count = resolved_workflow.steps.len();
@@ -799,7 +887,8 @@ impl Command for RunCommand {
 
         let mut options = self.build_options(&config);
         options.force.extend(resolved_workflow.forced_steps());
-        options.workflow = Some(workflow_name.clone());
+        options.workflow = workflow_name.clone();
+        options.steps = self.args.step.clone();
         options.provided_requirements = provided_requirements;
         options.active_environment = Some(env_name.clone());
 
@@ -836,9 +925,13 @@ impl Command for RunCommand {
 
         let mut ctx = InterpolationContext::new().with_vars(resolved_vars);
 
-        let base_env =
-            crate::config::build_yaml_env_stack(&config, &workflow_name, &self.project_root)?
-                .resolve();
+        let base_env = match workflow_name.as_deref() {
+            Some(wf) => crate::config::build_yaml_env_stack(&config, wf, &self.project_root)?,
+            None => {
+                crate::config::build_yaml_env_stack_for_chain(&config, &[], &self.project_root)?
+            }
+        }
+        .resolve();
         let mut process_env: HashMap<String, String> = std::env::vars().collect();
 
         if let Some(ref scripts) = materialized_scripts {
@@ -868,9 +961,13 @@ impl Command for RunCommand {
         let tree_id = capture_starting_tree(&self.project_root);
         let config_hash = compute_config_hash(&config)?;
 
+        let session_args = match workflow_name.as_deref() {
+            Some(wf) => vec![wf.to_string()],
+            None => vec!["--step".to_string(), self.args.step.join(",")],
+        };
         event_bus.emit(&crate::logging::BivvyEvent::SessionStarted {
             command: "run".to_string(),
-            args: vec![workflow_name.clone()],
+            args: session_args,
             version: crate::updates::version::VERSION.to_string(),
             os: Some(std::env::consts::OS.to_string()),
             working_directory: Some(self.project_root.display().to_string()),
@@ -1021,13 +1118,19 @@ impl Command for RunCommand {
                 workflow_display.hint(
                     "One or more steps were blocked. Resolve the blocking condition and re-run.",
                 );
-            } else {
-                let hint_workflow =
-                    (workflow_name != default_workflow_name).then_some(workflow_name.as_str());
+            } else if let Some(ref wf) = workflow_name {
+                let hint_workflow = (wf != &default_workflow_name).then_some(wf.as_str());
                 workflow_display.hint(&hints::after_failed_run_for_workflow(
                     hint_workflow,
                     &failed_steps,
                 ));
+            } else {
+                let retry_steps = if failed_steps.is_empty() {
+                    &self.args.step
+                } else {
+                    &failed_steps
+                };
+                workflow_display.hint(&hints::after_failed_run_for_steps(retry_steps));
             }
         }
 
@@ -1058,7 +1161,7 @@ impl Command for RunCommand {
                     run_id: &run_id,
                     status: run_status,
                     exit_code,
-                    workflow: &workflow_name,
+                    workflow: workflow_name.as_deref(),
                     environment: &env_name,
                     started_at,
                     finished_at,
@@ -2467,5 +2570,36 @@ workflows:
             "must not suggest shadowed -w default: {shadowed_err}"
         );
         assert!(shadowed_err.contains("Found in other workflows: 'alpha' (default)."));
+    }
+
+    #[test]
+    fn validate_only_steps_for_step_run_reports_unknown_steps() {
+        let selected = vec!["install_deps".to_string(), "migrate_db".to_string()];
+
+        assert!(validate_only_steps_for_step_run(&[], &selected).is_none());
+        assert!(
+            validate_only_steps_for_step_run(&["install_deps".to_string()], &selected).is_none()
+        );
+
+        let single = validate_only_steps_for_step_run(&["typo".to_string()], &selected).unwrap();
+        assert_eq!(
+            single,
+            "Step 'typo' is not in the selected --step list. Available steps: install_deps, migrate_db."
+        );
+
+        let multi = validate_only_steps_for_step_run(
+            &[
+                "install_deps".to_string(),
+                "ghost_a".to_string(),
+                "ghost_b".to_string(),
+                "ghost_a".to_string(),
+            ],
+            &selected,
+        )
+        .unwrap();
+        assert_eq!(
+            multi,
+            "Steps 'ghost_a', 'ghost_b' are not in the selected --step list. Available steps: install_deps, migrate_db."
+        );
     }
 }

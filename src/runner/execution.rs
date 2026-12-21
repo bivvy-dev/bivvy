@@ -120,7 +120,7 @@ pub(super) struct StepIdentity<'a> {
 /// Environment and interpolation context for step execution.
 pub(super) struct StepRunEnv<'a> {
     pub project_root: &'a Path,
-    pub workflow_name: &'a str,
+    pub workflow_name: Option<&'a str>,
     pub log_path: Option<&'a Path>,
     pub context: &'a InterpolationContext,
     pub base_env: &'a HashMap<String, String>,
@@ -234,7 +234,7 @@ pub(super) fn execute_step_with_recovery(
                 dry_run,
                 capture_output: output_callback.is_none(),
                 secret_patterns: flags.secret_patterns.clone(),
-                run_lock_workflow: Some(env.workflow_name.to_string()),
+                run_lock_workflow: super::workflow::run_lock_workflow_name(env.workflow_name),
                 run_lock_log_path: env.log_path.map(Path::to_path_buf),
                 run_lock_override: flags.run_lock_override,
                 timeout_override: flags.timeout_override,
@@ -287,7 +287,7 @@ pub(super) fn execute_step_with_recovery(
                 dry_run,
                 capture_output: output_callback.is_none(),
                 secret_patterns: flags.secret_patterns.clone(),
-                run_lock_workflow: Some(env.workflow_name.to_string()),
+                run_lock_workflow: super::workflow::run_lock_workflow_name(env.workflow_name),
                 run_lock_log_path: env.log_path.map(Path::to_path_buf),
                 run_lock_override: flags.run_lock_override,
                 timeout_override: flags.timeout_override,

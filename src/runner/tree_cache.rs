@@ -102,7 +102,7 @@ pub struct TreeRunSession<'a> {
     state_settings: &'a StateSettings,
     worktree: WorktreeGitContext,
     project_root: &'a Path,
-    workflow_name: &'a str,
+    workflow_name: Option<&'a str>,
     active_environment: Option<&'a str>,
 }
 
@@ -112,7 +112,7 @@ impl<'a> TreeRunSession<'a> {
     pub fn try_new(
         state_settings: &'a StateSettings,
         project_root: &'a Path,
-        workflow_name: &'a str,
+        workflow_name: Option<&'a str>,
         active_environment: Option<&'a str>,
     ) -> Option<Self> {
         if !state_settings.is_tree_mode() {
@@ -570,7 +570,7 @@ mod tests {
             mode: StateMode::Tree,
             ..Default::default()
         };
-        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
         let mut store = TreeResultStore::load(temp.path().join("results.json"));
 
         let mut step_cfg = StepConfig::default();
@@ -733,7 +733,7 @@ mod tests {
             mode: StateMode::Tree,
             ..Default::default()
         };
-        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
         let mut store = Some(TreeResultStore::load(temp.path().join("results.json")));
         let step = ResolvedStep::from_config("test", &tree_mode_step("true".to_string()), None);
         let overrides = HashMap::new();
@@ -861,7 +861,7 @@ mod tests {
             mode: StateMode::Tree,
             ..Default::default()
         };
-        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
         let mut store = TreeResultStore::load(temp.path().join("results.json"));
 
         let mut step_cfg = StepConfig::default();
@@ -906,7 +906,7 @@ mod tests {
             mode: StateMode::Tree,
             ..Default::default()
         };
-        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
         let mut store = TreeResultStore::load(temp.path().join("results.json"));
 
         let mut step_cfg = StepConfig::default();

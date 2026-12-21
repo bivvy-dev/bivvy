@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
-use crate::config::resolve_workflow;
 use crate::config::schema::StepOverride;
 use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, StepOutcomeKind};
@@ -39,8 +38,8 @@ use super::tree_cache::{
     RequiredStepsEvalContext, TreeRunSession,
 };
 use super::workflow::{
-    record_and_persist_step_result, RunChannels, RunContext, RunInputs, WorkflowResult,
-    WorkflowRunner,
+    record_and_persist_step_result, run_event_workflow_name, RunChannels, RunContext, RunInputs,
+    WorkflowResult, WorkflowRunner,
 };
 
 impl<'a> WorkflowRunner<'a> {
@@ -79,16 +78,19 @@ impl<'a> WorkflowRunner<'a> {
         } = channels;
 
         let start = Instant::now();
-        let workflow_name = options.workflow.as_deref().unwrap_or("default");
+        let (workflow_name, resolved_workflow) = self.resolve_target(options)?;
+        let restrict_deps = workflow_name.is_none();
         let mut context = interpolation.clone();
 
-        let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
         let mut effective_overrides = resolved_workflow.step_overrides_map();
         for (k, v) in step_overrides {
             effective_overrides.insert(k.clone(), v.clone());
         }
-        let graph = self
-            .build_graph_from_resolved_with_overrides(&resolved_workflow, &effective_overrides)?;
+        let graph = self.build_graph_from_resolved_with_overrides(
+            &resolved_workflow,
+            &effective_overrides,
+            restrict_deps,
+        )?;
         let workflow_steps = resolved_workflow.step_names();
         let topo_order = graph.topological_order_stable(&workflow_steps)?;
         let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
@@ -108,7 +110,7 @@ impl<'a> WorkflowRunner<'a> {
         let mut reports_by_name: HashMap<String, StepRunReport> = HashMap::new();
 
         event_bus.emit(&BivvyEvent::WorkflowStarted {
-            name: workflow_name.to_string(),
+            name: run_event_workflow_name(workflow_name),
             step_count: total,
         });
 
@@ -723,7 +725,7 @@ impl<'a> WorkflowRunner<'a> {
             .collect();
 
         event_bus.emit(&BivvyEvent::WorkflowCompleted {
-            name: workflow_name.to_string(),
+            name: run_event_workflow_name(workflow_name),
             success: all_success,
             aborted: workflow_aborted,
             cancelled: workflow_cancelled,
@@ -733,7 +735,7 @@ impl<'a> WorkflowRunner<'a> {
         });
 
         Ok(WorkflowResult {
-            workflow: workflow_name.to_string(),
+            workflow: run_event_workflow_name(workflow_name),
             steps: results,
             skipped: all_skipped,
             duration,

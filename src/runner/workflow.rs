@@ -10,7 +10,8 @@ use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
 use crate::config::interpolation::InterpolationContext;
 use crate::config::{
-    build_yaml_env_stack_for_chain, resolve_workflow, BivvyConfig, ResolvedWorkflow,
+    build_yaml_env_stack_for_chain, resolve_step_list, resolve_workflow, BivvyConfig,
+    ResolvedWorkflow,
 };
 use crate::error::{BivvyError, Result};
 use crate::logging::EventBus;
@@ -143,6 +144,8 @@ impl WorkflowResult {
 pub struct RunOptions {
     /// Workflow name (defaults to "default").
     pub workflow: Option<String>,
+    /// Explicit step names to run directly without a workflow (`--step` / `-s`).
+    pub steps: Vec<String>,
     /// Only run these steps.
     pub only: HashSet<String>,
     /// Skip these steps.
@@ -256,10 +259,9 @@ impl<'a> WorkflowRunner<'a> {
             process_env,
         } = *ctx;
         let start = Instant::now();
-        let workflow_name = options.workflow.as_deref().unwrap_or("default");
-
-        let resolved_workflow = resolve_workflow(self.config, workflow_name)?;
-        let graph = self.build_graph_from_resolved(&resolved_workflow)?;
+        let (workflow_name, resolved_workflow) = self.resolve_target(options)?;
+        let restrict_deps = workflow_name.is_none();
+        let graph = self.build_graph_from_resolved_with_mode(&resolved_workflow, restrict_deps)?;
         let workflow_steps = resolved_workflow.step_names();
         let plan = build_execution_plan(&graph, &workflow_steps, options, &self.steps)?;
         let step_base_envs = self.resolve_step_base_envs(&resolved_workflow, project_root)?;
@@ -394,8 +396,10 @@ impl<'a> WorkflowRunner<'a> {
             if let Some(precondition) = step.execution.effective_precondition() {
                 let mut evaluator =
                     CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
-                        .with_step(step_name)
-                        .with_workflow(workflow_name);
+                        .with_step(step_name);
+                if let Some(wf) = workflow_name {
+                    evaluator = evaluator.with_workflow(wf);
+                }
                 let precond_result = evaluator.evaluate(&precondition);
                 if !precond_result.passed_check() {
                     let fail_result = StepResult::failure(
@@ -441,8 +445,10 @@ impl<'a> WorkflowRunner<'a> {
                 if let Some(check) = step.execution.effective_check() {
                     let mut evaluator =
                         CheckEvaluator::new(project_root, context, &mut self.snapshot_store)
-                            .with_step(step_name)
-                            .with_workflow(workflow_name);
+                            .with_step(step_name);
+                    if let Some(wf) = workflow_name {
+                        evaluator = evaluator.with_workflow(wf);
+                    }
                     let check_result = evaluator.evaluate(&check);
                     if check_result.passed_check() {
                         let skip_result = StepResult::skipped(step_name, check_result);
@@ -509,7 +515,7 @@ impl<'a> WorkflowRunner<'a> {
                 dry_run: options.dry_run,
                 capture_output: true,
                 secret_patterns: self.config.settings.env_vars.secret_env.clone(),
-                run_lock_workflow: Some(workflow_name.to_string()),
+                run_lock_workflow: run_lock_workflow_name(workflow_name),
                 run_lock_log_path: options.log_path.clone(),
                 run_lock_override: exec_overrides.run_lock,
                 timeout_override: exec_overrides.timeout,
@@ -598,7 +604,7 @@ impl<'a> WorkflowRunner<'a> {
         all_skipped.extend(plan.env_skipped);
 
         Ok(WorkflowResult {
-            workflow: workflow_name.to_string(),
+            workflow: run_event_workflow_name(workflow_name),
             steps: results,
             skipped: all_skipped,
             duration: start.elapsed(),
@@ -609,6 +615,20 @@ impl<'a> WorkflowRunner<'a> {
             step_reports: Vec::new(),
             has_blocked_steps,
         })
+    }
+
+    pub(super) fn resolve_target<'b>(
+        &self,
+        options: &'b RunOptions,
+    ) -> Result<(Option<&'b str>, ResolvedWorkflow)> {
+        if !options.steps.is_empty() {
+            let resolved = resolve_step_list(self.config, &options.steps)?;
+            Ok((None, resolved))
+        } else {
+            let workflow_name = options.workflow.as_deref().unwrap_or("default");
+            let resolved = resolve_workflow(self.config, workflow_name)?;
+            Ok((Some(workflow_name), resolved))
+        }
     }
 
     /// Build the dependency graph for the given workflow (including any
@@ -622,14 +642,27 @@ impl<'a> WorkflowRunner<'a> {
         &self,
         resolved: &ResolvedWorkflow,
     ) -> Result<DependencyGraph> {
+        self.build_graph_from_resolved_with_mode(resolved, false)
+    }
+
+    pub(super) fn build_graph_from_resolved_with_mode(
+        &self,
+        resolved: &ResolvedWorkflow,
+        restrict_deps_to_selected: bool,
+    ) -> Result<DependencyGraph> {
         let overrides = resolved.step_overrides_map();
-        self.build_graph_from_resolved_with_overrides(resolved, &overrides)
+        self.build_graph_from_resolved_with_overrides(
+            resolved,
+            &overrides,
+            restrict_deps_to_selected,
+        )
     }
 
     pub(super) fn build_graph_from_resolved_with_overrides(
         &self,
         resolved: &ResolvedWorkflow,
         step_overrides: &HashMap<String, crate::config::schema::StepOverride>,
+        restrict_deps_to_selected: bool,
     ) -> Result<DependencyGraph> {
         let workflow_step_set: HashSet<&str> =
             resolved.steps.iter().map(|s| s.name.as_str()).collect();
@@ -640,18 +673,30 @@ impl<'a> WorkflowRunner<'a> {
                 self.steps
                     .get(&entry.name)
                     .ok_or_else(|| BivvyError::ConfigValidationError {
-                        message: format!(
-                            "Workflow '{}' references unknown step '{}'",
-                            entry
-                                .workflow_chain
-                                .last()
-                                .map(String::as_str)
-                                .unwrap_or(&resolved.name),
-                            entry.name
-                        ),
+                        message: if restrict_deps_to_selected {
+                            format!("Unknown step: {}", entry.name)
+                        } else {
+                            format!(
+                                "Workflow '{}' references unknown step '{}'",
+                                entry
+                                    .workflow_chain
+                                    .last()
+                                    .map(String::as_str)
+                                    .unwrap_or(&resolved.name),
+                                entry.name
+                            )
+                        },
                     })?;
 
-            let mut deps = step.depends_on.clone();
+            let mut deps: Vec<String> = if restrict_deps_to_selected {
+                step.depends_on
+                    .iter()
+                    .filter(|dep| workflow_step_set.contains(dep.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                step.depends_on.clone()
+            };
             let rp = decision::effective_requires_passed(step, &entry.name, step_overrides);
             for req in rp.steps {
                 if workflow_step_set.contains(req.as_str())
@@ -712,6 +757,14 @@ impl<'a> WorkflowRunner<'a> {
 
         Ok(step_envs)
     }
+}
+
+pub(super) fn run_event_workflow_name(workflow_name: Option<&str>) -> String {
+    workflow_name.unwrap_or("(none)").to_string()
+}
+
+pub(super) fn run_lock_workflow_name(workflow_name: Option<&str>) -> Option<String> {
+    Some(workflow_name.unwrap_or("(step)").to_string())
 }
 
 /// Record a step's result in the state store.

@@ -196,7 +196,7 @@ mod tests {
         wd.show_run_header(&RunHeader {
             app_name: "app".to_string(),
             version: "1.0.0".to_string(),
-            workflow: "default".to_string(),
+            workflow: Some("default".to_string()),
             step_count: 1,
             env_name: "development".to_string(),
         });

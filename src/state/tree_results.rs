@@ -547,8 +547,8 @@ pub struct KeyComputeInputs<'a> {
     pub step_base_env: &'a HashMap<String, String>,
     /// Parent process environment (used only for variables listed in `key.env`).
     pub process_env: &'a HashMap<String, String>,
-    /// Active workflow name.
-    pub workflow_name: &'a str,
+    /// Active workflow name, or `None` for direct `--step` runs.
+    pub workflow_name: Option<&'a str>,
     /// Active Bivvy environment name, if resolved.
     pub active_environment: Option<&'a str>,
     /// Optional platform override (defaults to [`current_platform`]).
@@ -581,7 +581,7 @@ pub fn compute_step_result_key(inputs: &KeyComputeInputs<'_>) -> Option<StepResu
     };
 
     let workflow = if key_cfg.workflow {
-        Some(inputs.workflow_name.to_string())
+        inputs.workflow_name.map(str::to_string)
     } else {
         None
     };
@@ -1023,7 +1023,7 @@ mod tests {
             interpolation: &interp,
             step_base_env: &base_env,
             process_env: &proc_env,
-            workflow_name: "ci",
+            workflow_name: Some("ci"),
             active_environment: Some("development"),
             platform_override: Some("macos-aarch64"),
         })
@@ -1037,7 +1037,7 @@ mod tests {
             interpolation: &interp,
             step_base_env: &base_env,
             process_env: &proc_env,
-            workflow_name: "ci",
+            workflow_name: Some("ci"),
             active_environment: Some("development"),
             platform_override: Some("linux-x86_64"),
         })
@@ -1052,7 +1052,7 @@ mod tests {
             interpolation: &interp,
             step_base_env: &base_env,
             process_env: &proc_env,
-            workflow_name: "ci",
+            workflow_name: Some("ci"),
             active_environment: Some("development"),
             platform_override: Some("macos-aarch64"),
         })
@@ -1068,7 +1068,7 @@ mod tests {
             interpolation: &interp,
             step_base_env: &base_env,
             process_env: &proc_env,
-            workflow_name: "ci",
+            workflow_name: Some("ci"),
             active_environment: Some("development"),
             platform_override: Some("macos-aarch64"),
         })
@@ -1091,7 +1091,7 @@ mod tests {
             interpolation: &interp,
             step_base_env: &base_env,
             process_env: &proc_env,
-            workflow_name: "ci",
+            workflow_name: Some("ci"),
             active_environment: Some("development"),
             platform_override: None,
         })

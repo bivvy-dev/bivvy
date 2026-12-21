@@ -23,8 +23,8 @@ use super::tree_cache::{
     PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
 use super::workflow::{
-    persist_step_state, record_and_persist_satisfied, record_step_state, RunContext, RunProgress,
-    WorkflowResult, WorkflowRunner,
+    persist_step_state, record_and_persist_satisfied, record_step_state, run_event_workflow_name,
+    run_lock_workflow_name, RunContext, RunProgress, WorkflowResult, WorkflowRunner,
 };
 
 /// Return whether executing `step` requires process-wide exclusive lock/signal state.
@@ -45,7 +45,7 @@ pub(super) fn step_requires_exclusive_guard(
 /// Bundled arguments for [`WorkflowRunner::run_with_progress_parallel`].
 pub(super) struct ParallelProgressRun<'a> {
     pub ctx: &'a RunContext<'a>,
-    pub workflow_name: &'a str,
+    pub workflow_name: Option<&'a str>,
     pub resolved_workflow: &'a ResolvedWorkflow,
     pub plan: ExecutionPlan,
     pub step_base_envs: &'a HashMap<String, HashMap<String, String>>,
@@ -276,8 +276,10 @@ impl<'a> WorkflowRunner<'a> {
                     if let Some(precondition) = step.execution.effective_precondition() {
                         let mut evaluator =
                             CheckEvaluator::new(project_root, context, snapshot_store)
-                                .with_step(step_name)
-                                .with_workflow(workflow_name);
+                                .with_step(step_name);
+                        if let Some(wf) = workflow_name {
+                            evaluator = evaluator.with_workflow(wf);
+                        }
                         let precond_result = evaluator.evaluate(&precondition);
                         if !precond_result.passed_check() {
                             let fail_result = StepResult::failure(
@@ -332,8 +334,10 @@ impl<'a> WorkflowRunner<'a> {
                         if let Some(check) = step.execution.effective_check() {
                             let mut evaluator =
                                 CheckEvaluator::new(project_root, context, snapshot_store)
-                                    .with_step(step_name)
-                                    .with_workflow(workflow_name);
+                                    .with_step(step_name);
+                            if let Some(wf) = workflow_name {
+                                evaluator = evaluator.with_workflow(wf);
+                            }
                             let check_result = evaluator.evaluate(&check);
                             if check_result.passed_check() {
                                 let skip_result = StepResult::skipped(step_name, check_result);
@@ -395,7 +399,7 @@ impl<'a> WorkflowRunner<'a> {
                         dry_run: options.dry_run,
                         capture_output: true,
                         secret_patterns: secret_patterns.clone(),
-                        run_lock_workflow: Some(workflow_name.to_string()),
+                        run_lock_workflow: run_lock_workflow_name(workflow_name),
                         run_lock_log_path: options.log_path.clone(),
                         run_lock_override: exec_overrides.run_lock,
                         timeout_override: exec_overrides.timeout,
@@ -545,7 +549,7 @@ impl<'a> WorkflowRunner<'a> {
         all_skipped.extend(plan.env_skipped);
 
         Ok(WorkflowResult {
-            workflow: workflow_name.to_string(),
+            workflow: run_event_workflow_name(workflow_name),
             steps: results,
             skipped: all_skipped,
             duration: start.elapsed(),

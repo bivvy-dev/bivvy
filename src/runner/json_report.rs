@@ -184,8 +184,8 @@ pub struct RunJsonReport {
     pub status: RunJsonStatus,
     /// Process exit code for this run.
     pub exit_code: i32,
-    /// Executed workflow name.
-    pub workflow: String,
+    /// Executed workflow name, or `null` when running steps directly via `--step`.
+    pub workflow: Option<String>,
     /// Active environment name.
     pub environment: String,
     /// ISO 8601 UTC run start timestamp with millisecond precision.
@@ -224,8 +224,8 @@ pub struct RunReportMetadata<'a> {
     pub status: RunJsonStatus,
     /// Process exit code for the run.
     pub exit_code: i32,
-    /// Workflow name.
-    pub workflow: &'a str,
+    /// Workflow name, or `None` for direct `--step` runs.
+    pub workflow: Option<&'a str>,
     /// Active environment name.
     pub environment: &'a str,
     /// Run start timestamp.
@@ -273,7 +273,7 @@ impl RunJsonReport {
             run_id: meta.run_id.to_string(),
             status: meta.status,
             exit_code: meta.exit_code,
-            workflow: meta.workflow.to_string(),
+            workflow: meta.workflow.map(str::to_string),
             environment: meta.environment.to_string(),
             started_at: format_utc_millis(meta.started_at),
             finished_at: format_utc_millis(meta.finished_at),
@@ -627,7 +627,7 @@ mod tests {
                 run_id: "sess_1700000000000_0123456789abcdef",
                 status: RunJsonStatus::Failed,
                 exit_code: 1,
-                workflow: "gate",
+                workflow: Some("gate"),
                 environment: "development",
                 started_at: start,
                 finished_at: finish,
@@ -667,7 +667,7 @@ mod tests {
                 run_id: "sess_1700000000000_fedcba9876543210",
                 status: RunJsonStatus::Completed,
                 exit_code: 0,
-                workflow: "default",
+                workflow: None,
                 environment: "development",
                 started_at: start,
                 finished_at: finish,
@@ -680,6 +680,7 @@ mod tests {
             Vec::new(),
         );
         let null_value = serde_json::to_value(&null_report).unwrap();
+        assert!(null_value["workflow"].is_null());
         assert!(null_value["tree_id"].is_null());
         assert!(null_value["log_path"].is_null());
         assert!(null_value["resume_token"].is_null());

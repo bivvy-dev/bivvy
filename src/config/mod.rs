@@ -82,8 +82,8 @@ pub use state::{
 
 pub use workflow_resolver::{
     any_workflow_has_includes, build_workflow_tree, collect_reachable_step_names,
-    find_workflow_cycles, resolve_workflow, ResolvedWorkflow, ResolvedWorkflowStep,
-    WorkflowTreeItem, WorkflowTreeNode,
+    find_workflow_cycles, resolve_step_list, resolve_workflow, ResolvedWorkflow,
+    ResolvedWorkflowStep, WorkflowTreeItem, WorkflowTreeNode,
 };
 
 pub use discovery::{discover_all_workflow_names, Discovery, WorkflowHeader};
@@ -98,8 +98,8 @@ pub use vars::evaluate_vars;
 pub use loader::{
     ensure_global_config, find_project_root, load_config, load_config_file, load_config_value,
     load_for_run, load_for_run_unresolved, load_for_run_with_trust,
-    load_for_run_with_trust_and_warnings, load_included_workflow_files, load_merged_config,
-    load_merged_config_unresolved, load_merged_config_with_trust,
+    load_for_run_with_trust_and_warnings, load_for_steps_unresolved, load_included_workflow_files,
+    load_merged_config, load_merged_config_unresolved, load_merged_config_with_trust,
     load_merged_config_with_trust_and_warnings, load_project_config, load_single_step_file,
     load_single_workflow_file, parse_config, parse_workflow_file_value,
     resolve_extends_with_trust_and_warnings, ConfigPaths,

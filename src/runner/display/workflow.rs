@@ -120,15 +120,23 @@ impl WorkflowDisplay for TerminalWorkflowDisplay {
             return;
         }
         let step_label = if hdr.step_count == 1 { "step" } else { "steps" };
+        let workflow_segment = hdr
+            .workflow
+            .as_deref()
+            .map(|wf| {
+                format!(
+                    "{} {} ",
+                    self.theme.dim.apply_to("·"),
+                    self.theme.dim.apply_to(format!("{wf} workflow")),
+                )
+            })
+            .unwrap_or_default();
         self.surface.println(&format!(
-            "\n{} {} {} {} {} {} {}\n",
+            "\n{} {} {} {}{} {}\n",
             self.theme.header.apply_to("⛺"),
             self.theme.highlight.apply_to(&hdr.app_name),
             self.theme.dim.apply_to(format!("v{}", hdr.version)),
-            self.theme.dim.apply_to("·"),
-            self.theme
-                .dim
-                .apply_to(format!("{} workflow", hdr.workflow)),
+            workflow_segment,
             self.theme
                 .dim
                 .apply_to(format!("· {} {}", hdr.step_count, step_label)),
@@ -299,9 +307,14 @@ impl WorkflowDisplay for NonInteractiveWorkflowDisplay {
             return;
         }
         let step_label = if hdr.step_count == 1 { "step" } else { "steps" };
+        let workflow_segment = hdr
+            .workflow
+            .as_deref()
+            .map(|wf| format!("· {wf} workflow "))
+            .unwrap_or_default();
         println!(
-            "\n⛺ {} v{} · {} workflow · {} {} · env: {}\n",
-            hdr.app_name, hdr.version, hdr.workflow, hdr.step_count, step_label, hdr.env_name,
+            "\n⛺ {} v{} {}· {} {} · env: {}\n",
+            hdr.app_name, hdr.version, workflow_segment, hdr.step_count, step_label, hdr.env_name,
         );
     }
 
@@ -671,7 +684,7 @@ mod tests {
         RunHeader {
             app_name: "Test".to_string(),
             version: "1.0.0".to_string(),
-            workflow: "default".to_string(),
+            workflow: Some("default".to_string()),
             step_count: 3,
             env_name: "development".to_string(),
         }

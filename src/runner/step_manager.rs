@@ -42,7 +42,7 @@ pub(super) struct StepExecutionOptions<'a> {
     pub interactive: bool,
     pub diagnostic_funnel: bool,
     pub project_root: &'a Path,
-    pub workflow_name: &'a str,
+    pub workflow_name: Option<&'a str>,
     pub log_path: Option<&'a Path>,
     /// YAML-defined env (settings + workflow), pre-merged in priority order.
     /// Step-level env layers and `process_env` are applied on top.
@@ -277,8 +277,10 @@ impl<'a> StepManager<'a> {
                 if check.has_named_checks() {
                     let mut evaluator =
                         CheckEvaluator::new(opts.project_root, context, snapshot_store)
-                            .with_step(self.step_name)
-                            .with_workflow(opts.workflow_name);
+                            .with_step(self.step_name);
+                    if let Some(wf) = opts.workflow_name {
+                        evaluator = evaluator.with_workflow(wf);
+                    }
                     let step_named = satisfaction::collect_named_check_results(
                         self.step_name,
                         &check,
@@ -316,7 +318,7 @@ impl<'a> StepManager<'a> {
                     blocked_steps,
                     user_skipped_steps,
                     satisfied_steps,
-                    workflow_name: Some(opts.workflow_name),
+                    workflow_name: opts.workflow_name,
                     unresolved_gaps: &empty_gaps,
                     tree_outcome: opts.tree_outcome,
                     required_steps_gate: opts.required_steps_gate,
@@ -423,7 +425,7 @@ impl<'a> StepManager<'a> {
                 blocked_steps,
                 user_skipped_steps,
                 satisfied_steps,
-                workflow_name: Some(opts.workflow_name),
+                workflow_name: opts.workflow_name,
                 unresolved_gaps: &unresolved_gaps,
                 tree_outcome: opts.tree_outcome,
                 required_steps_gate: opts.required_steps_gate,

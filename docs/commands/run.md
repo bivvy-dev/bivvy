@@ -17,15 +17,30 @@ bivvy
 bivvy run
 ```
 
+Run a named workflow:
+
 ```bash
 bivvy run -w ci
+```
+
+Run a single step directly without a workflow:
+
+```bash
+bivvy run --step install_deps
+```
+
+Run multiple steps directly without a workflow:
+
+```bash
+bivvy run -s install_deps,migrate_db
 ```
 
 ## Options
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--workflow` | `-w` | Workflow to run (default: "default") |
+| `--workflow` | `-w` | Workflow to run (default: "default"). Cannot be used with `--step` |
+| `--step` | `-s` | Run specific steps without a workflow (comma-separated). Cannot be used with `--workflow` |
 | `--only` | | Run only specified steps (comma-separated) |
 | `--skip` | | Skip specified steps (comma-separated) |
 | `--skip-behavior` | | How to handle skipped dependencies |
@@ -53,7 +68,21 @@ When using `--skip`, you can control how dependents are handled:
 
 ## Examples
 
-Run only database setup:
+Run a single step without using any workflow:
+
+```bash
+bivvy run --step install_deps
+```
+
+Run multiple steps without using any workflow:
+
+```bash
+bivvy run -s install_deps,migrate_db
+```
+
+`--step` replaces `-w`/`--workflow` for that run, so the two flags cannot be combined. Unlike `--only`, which filters the steps of a workflow, `--step` runs steps straight from your project config without loading a workflow. If any step name passed to `--step` is not configured, Bivvy exits with code `2` and names the unknown step along with available steps.
+
+Run only database setup from the selected workflow:
 
 ```bash
 bivvy run --only=database
@@ -138,6 +167,8 @@ The pinned bar is suppressed when:
 
 `bivvy run` performs a two-phase load. Phase 1 reads only `.bivvy/config.yml` to resolve the workflow name (honoring the active environment's `default_workflow`). Phase 2 then walks the full resolution chain (`extends:` → `~/.bivvy/config.yml` → `.bivvy/config.yml` → `.bivvy/steps/*.yml` → the named `.bivvy/workflows/<name>.yml` → `.bivvy/config.local.yml`) with only the requested workflow file in the chain. Sibling workflow files are not parsed, so a malformed neighbor cannot break a run of an unrelated workflow. See [Portable Workflow Files](../configuration/workflows.md#portable-workflow-files) for the full resolution order.
 
+When you pass `--step` / `-s`, Bivvy skips workflow loading completely. It reads your project config, `.bivvy/steps/*.yml`, and `.bivvy/config.local.yml` without parsing `.bivvy/workflows/*.yml`, so no workflow is required and workflow-level settings or overrides are not applied.
+
 Before it downloads anything, `bivvy run` checks script keys and URLs, `extends:` URLs, and `auth:` settings. If one is invalid, the run stops with `Invalid configuration: <problem>` and exit code `2`. Bivvy checks again after it loads remote configs, so a bad setting in a downloaded config stops the run before any script or template source is downloaded. See [Lint Rules](../reference/lint-rules.md#invalid-script).
 
 If a URL leads to an address Bivvy refuses, such as a cloud metadata address, the run stops with exit code `2` before anything is sent there. See [Addresses Bivvy refuses](../configuration/index.md#addresses-bivvy-refuses).
@@ -175,7 +206,7 @@ Other top-level fields:
 | Field | Meaning |
 |-------|---------|
 | `run_id` | ID of this run |
-| `workflow`, `environment` | What ran |
+| `workflow`, `environment` | What ran (`workflow` is `null` when running steps directly with `--step`) |
 | `started_at`, `finished_at`, `duration_ms` | When the run started and finished, and how long it took in milliseconds |
 | `config_hash` | Fingerprint of the configuration used |
 | `total_steps`, `executed_steps`, `skipped_steps`, `failed_steps`, `blocked_steps` | Step counts |

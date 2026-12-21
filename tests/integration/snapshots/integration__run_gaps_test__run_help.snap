@@ -1,0 +1,34 @@
+---
+source: tests/integration/run_gaps_test.rs
+expression: stdout
+---
+Run setup workflow (default if no command specified)
+
+Usage: bivvy run [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>                Path to config file (overrides default .bivvy/config.yml)
+  -w, --workflow <WORKFLOW>            Workflow to run [default: default]
+  -p, --project <PROJECT>              Path to project root (overrides current directory)
+  -s, --step <STEP>                    Run specific steps without a workflow (comma-separated)
+      --only <ONLY>                    Run only specified steps (comma-separated)
+  -v, --verbose                        Show verbose output
+  -q, --quiet                          Minimal output
+      --skip <SKIP>                    Skip specified steps (comma-separated)
+      --no-color                       Disable colored output
+      --skip-behavior <SKIP_BEHAVIOR>  How to handle skipped step dependencies [default: skip_with_dependents]
+      --debug                          Enable debug logging
+  -f, --force <FORCE>                  Force re-run of specified steps (comma-separated)
+      --force-all                      Force re-run of every step in the workflow, bypassing all checks and step-level configuration
+      --trust                          Trust remote config, script, and template source URLs without prompting
+      --resume                         Resume an interrupted run
+      --save-preferences               Save prompt answers for future runs
+      --dry-run                        Preview commands without executing
+      --fresh                          Discard all persisted satisfaction records and evaluate everything fresh
+      --non-interactive                Use defaults, no prompts
+      --json                           Output run result as JSON
+  -e, --env <ENV>                      Target environment (e.g., development, ci, staging)
+      --diagnostic-funnel              Use the diagnostic funnel for error recovery (overrides config)
+      --no-diagnostic-funnel           Disable the diagnostic funnel, use legacy pattern matching
+  -h, --help                           Print help
+  -V, --version                        Print version

@@ -50,14 +50,14 @@ use super::tree_cache::{
     PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
 };
 use super::workflow::{
-    record_and_persist_step_result, RunChannels, RunContext, RunInputs, WorkflowResult,
-    WorkflowRunner,
+    record_and_persist_step_result, run_event_workflow_name, run_lock_workflow_name, RunChannels,
+    RunContext, RunInputs, WorkflowResult, WorkflowRunner,
 };
 
 /// Bundled immutable arguments for [`WorkflowRunner::run_with_ui_parallel`].
 pub(super) struct ParallelUiRun<'a> {
     pub ctx: &'a RunContext<'a>,
-    pub workflow_name: &'a str,
+    pub workflow_name: Option<&'a str>,
     pub resolved_workflow: &'a ResolvedWorkflow,
     pub plan: ExecutionPlan,
     pub ordered_names: Vec<String>,
@@ -148,7 +148,7 @@ impl Drop for UiWorkerPanicGuard<'_> {
 }
 
 struct SharedEnv<'a> {
-    workflow_name: &'a str,
+    workflow_name: Option<&'a str>,
     project_root: &'a Path,
     base_env: &'a HashMap<String, String>,
     process_env: &'a HashMap<String, String>,
@@ -692,7 +692,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             dry_run: env.dry_run,
             capture_output,
             secret_patterns: env.secret_patterns.to_vec(),
-            run_lock_workflow: Some(env.workflow_name.to_string()),
+            run_lock_workflow: run_lock_workflow_name(env.workflow_name),
             run_lock_log_path: env.log_path.map(Path::to_path_buf),
             run_lock_override: exec_overrides.run_lock,
             timeout_override: exec_overrides.timeout,
@@ -1566,7 +1566,7 @@ impl<'a> WorkflowRunner<'a> {
         let duration = start.elapsed();
 
         event_bus.emit(&BivvyEvent::WorkflowCompleted {
-            name: workflow_name.to_string(),
+            name: run_event_workflow_name(workflow_name),
             success: run_state.all_success,
             aborted: run_state.workflow_aborted,
             cancelled: run_state.workflow_cancelled,
@@ -1581,7 +1581,7 @@ impl<'a> WorkflowRunner<'a> {
             .collect();
 
         Ok(WorkflowResult {
-            workflow: workflow_name.to_string(),
+            workflow: run_event_workflow_name(workflow_name),
             steps: results,
             skipped: all_skipped,
             duration,
