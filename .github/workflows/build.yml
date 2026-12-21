@@ -7,13 +7,6 @@ on:
         description: "Comma-separated list of artifact names"
         value: ${{ jobs.summary.outputs.artifact-names }}
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
 
 permissions:
   contents: read
