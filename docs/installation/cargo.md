@@ -28,6 +28,14 @@ cargo install --path .
 
 ## Updating
 
+Update Bivvy with the built-in update command (which runs `cargo install bivvy --force`):
+
+```bash
+bivvy update
+```
+
+Or run Cargo directly:
+
 ```bash
 cargo install bivvy --force
 ```

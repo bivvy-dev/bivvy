@@ -162,7 +162,9 @@ fn main() -> ExitCode {
         }
     };
 
-    if should_spawn_background_update(is_interactive, is_ci()) {
+    if !matches!(cli.command, Some(Commands::Update(_)))
+        && should_spawn_background_update(is_interactive, is_ci())
+    {
         if let Err(e) = spawn_background_update() {
             tracing::debug!("Failed to spawn background update: {}", e);
         }

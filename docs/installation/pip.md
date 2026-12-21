@@ -34,7 +34,8 @@ pip install bivvy
 
 The pip package downloads the native Bivvy binary on first run and
 provides a Python wrapper that executes it. The binary is cached in
-the package directory for subsequent runs.
+the package directory alongside a version marker, and is re-downloaded
+automatically when you upgrade the package to a newer version.
 
 > **Version pinning.** The pip wrapper currently pins the binary version
 > it downloads to a specific release embedded in the package, which may
@@ -55,6 +56,14 @@ pip install bivvy
 ```
 
 ## Updating
+
+Update Bivvy with the built-in update command (which runs `pip install --upgrade bivvy`):
+
+```bash
+bivvy update
+```
+
+Or run pip directly:
 
 ```bash
 pip install --upgrade bivvy

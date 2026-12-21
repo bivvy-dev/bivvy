@@ -74,6 +74,22 @@ to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.):
 export PATH="$PATH:$HOME/.local/bin"
 ```
 
+## Updating
+
+Update Bivvy in place with the built-in update command:
+
+```bash
+bivvy update
+```
+
+`bivvy update` detects curl installs in `~/.local/bin` (or `BIVVY_INSTALL_DIR`) and re-runs the installer into the same directory.
+
+You can also update manually by re-running the installer:
+
+```bash
+curl -fsSL https://bivvy.dev/install | sh
+```
+
 ## Uninstalling
 
 ```bash

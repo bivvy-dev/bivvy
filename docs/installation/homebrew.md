@@ -25,12 +25,17 @@ This installs Bivvy directly from a formula URL. There is currently
 
 ## Updating
 
+Update Bivvy using the built-in update command:
+
+```bash
+bivvy update
+```
+
 Because Bivvy is installed from a raw formula URL (not a tap), Homebrew
 does **not** track it for updates. `brew upgrade` and `brew upgrade bivvy`
 will not pick up new releases.
 
-To upgrade, re-run the install command. It will fetch and install the
-latest formula:
+`bivvy update` runs the formula URL reinstall for you. To run it manually:
 
 ```bash
 brew install --force https://raw.githubusercontent.com/bivvy-dev/bivvy/main/dist/homebrew/bivvy.rb

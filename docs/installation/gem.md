@@ -38,6 +38,14 @@ exec's the native binary.
 
 ## Updating
 
+Update Bivvy with the built-in update command (which runs `gem update bivvy`):
+
+```bash
+bivvy update
+```
+
+Or run RubyGems directly:
+
 ```bash
 gem update bivvy
 ```

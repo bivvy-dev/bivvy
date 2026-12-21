@@ -20,3 +20,4 @@ mod status_gaps_test;
 mod step_gate_test;
 mod timeout_test;
 mod tree_results_test;
+mod update_test;

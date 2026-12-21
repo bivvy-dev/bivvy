@@ -6,7 +6,8 @@
 use crate::error::Result;
 use crate::ui::{OutputWriter, UserInterface};
 use crate::updates::{
-    auto_update::is_auto_update_enabled, check_for_updates_fresh, detect_install_method, VERSION,
+    auto_update::is_auto_update_enabled, check_for_updates_fresh, detect_install_method,
+    suppress_notification, version::is_update_check_disabled_by_env, InstallMethod, VERSION,
 };
 
 use super::dispatcher::{Command, CommandResult};
@@ -39,9 +40,38 @@ impl UpdateCommand {
     }
 }
 
+fn format_auto_update_status(
+    method: &InstallMethod,
+    enabled_in_config: bool,
+    disabled_by_env: bool,
+) -> String {
+    match (
+        method.supports_auto_update(),
+        enabled_in_config,
+        disabled_by_env,
+    ) {
+        (true, _, true) => "Auto-update: disabled (BIVVY_NO_UPDATE_CHECK is set)".to_string(),
+        (true, true, false) => "Auto-update: enabled".to_string(),
+        (true, false, false) => "Auto-update: disabled".to_string(),
+        (false, _, true) => format!(
+            "Auto-update: disabled (BIVVY_NO_UPDATE_CHECK is set; not available for {} installs)",
+            method.name()
+        ),
+        (false, true, false) => format!(
+            "Auto-update: not available for {} installs (enabled in config)",
+            method.name()
+        ),
+        (false, false, false) => format!(
+            "Auto-update: disabled (not available for {} installs)",
+            method.name()
+        ),
+    }
+}
+
 impl Command for UpdateCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Handle auto-update toggle flags
+        suppress_notification();
+
         if self.args.enable_auto_update {
             return set_auto_update(ui, true);
         }
@@ -49,15 +79,15 @@ impl Command for UpdateCommand {
             return set_auto_update(ui, false);
         }
 
+        let method = detect_install_method();
+
         ui.message(&format!("Current version: {}", VERSION));
-
-        // Show auto-update status
-        if is_auto_update_enabled() {
-            ui.message("Auto-update: enabled");
-        } else {
-            ui.message("Auto-update: disabled");
-        }
-
+        ui.message(&format!("Install method: {}", method.name()));
+        ui.message(&format_auto_update_status(
+            &method,
+            is_auto_update_enabled(),
+            is_update_check_disabled_by_env(),
+        ));
         ui.message("Checking for updates...");
 
         let info = match check_for_updates_fresh() {
@@ -85,42 +115,52 @@ impl Command for UpdateCommand {
             return Ok(CommandResult::success());
         }
 
-        let method = detect_install_method();
-
         if !method.supports_auto_update() {
             ui.message(&format!(
-                "Auto-update is not supported for {} installs.",
+                "Automatic updates are not supported for {} installs.",
                 method.name()
             ));
+            ui.message("To update manually, run:");
+            ui.message(&format!("  {}", method.manual_update_command()));
             if let Some(url) = &info.release_url {
-                ui.message(&format!("Download the latest version from: {}", url));
+                ui.message(&format!("Release: {}", url));
             }
             return Ok(CommandResult::success());
         }
 
         let update_cmd = method
-            .update_command()
-            .expect("BUG: supports_auto_update() guarantees update_command() returns Some");
+            .update_command_for_version(Some(&info.latest))
+            .expect(
+                "BUG: supports_auto_update() guarantees update_command_for_version() returns Some",
+            );
         ui.message(&format!("Updating via: {}", update_cmd));
 
-        let parts: Vec<&str> = update_cmd.split_whitespace().collect();
-        let status = std::process::Command::new(parts[0])
-            .args(&parts[1..])
-            .status()?;
+        let status = match update_cmd.to_command().status() {
+            Ok(status) => status,
+            Err(err) => {
+                ui.error(&format!(
+                    "Failed to run {}: {}. Run manually: {}",
+                    update_cmd.program(),
+                    err,
+                    update_cmd
+                ));
+                return Ok(CommandResult::failure(1));
+            }
+        };
 
         if status.success() {
             ui.message("Update complete!");
             Ok(CommandResult::success())
         } else {
-            ui.error("Update failed.");
+            match status.code() {
+                Some(code) => ui.error(&format!("Update failed (exit code {}).", code)),
+                None => ui.error("Update failed."),
+            }
             Ok(CommandResult::failure(1))
         }
     }
 }
 
-/// Write the auto_update setting to the system config at `~/.bivvy/config.yml`.
-///
-/// Only requires `OutputWriter` — displays confirmation messages but does not prompt.
 fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandResult> {
     let home = crate::sys::home_dir().ok_or_else(|| {
         crate::error::BivvyError::Other(anyhow::anyhow!("Could not determine home directory"))
@@ -129,7 +169,6 @@ fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandRe
     let config_dir = home.join(".bivvy");
     let config_path = config_dir.join("config.yml");
 
-    // Read existing config or start fresh
     let mut value: serde_yaml::Value = if config_path.exists() {
         let content = std::fs::read_to_string(&config_path).map_err(|e| {
             crate::error::BivvyError::Other(anyhow::anyhow!(
@@ -144,7 +183,6 @@ fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandRe
         serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
     };
 
-    // Ensure settings mapping exists
     let mapping = value.as_mapping_mut().ok_or_else(|| {
         crate::error::BivvyError::Other(anyhow::anyhow!("System config is not a YAML mapping"))
     })?;
@@ -169,7 +207,6 @@ fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandRe
         serde_yaml::Value::Bool(enabled),
     );
 
-    // Write back
     std::fs::create_dir_all(&config_dir)?;
     let yaml = serde_yaml::to_string(&value).map_err(|e| {
         crate::error::BivvyError::Other(anyhow::anyhow!("Failed to serialize config: {}", e))
@@ -189,6 +226,7 @@ fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn update_command_creation() {
@@ -225,5 +263,45 @@ mod tests {
         });
         assert!(cmd.args.disable_auto_update);
         assert!(!cmd.args.enable_auto_update);
+    }
+
+    #[test]
+    fn format_auto_update_status_reflects_install_method_capability() {
+        let curl = InstallMethod::Curl {
+            install_dir: PathBuf::from("/home/dev/.local/bin"),
+        };
+        assert_eq!(
+            format_auto_update_status(&curl, true, false),
+            "Auto-update: enabled"
+        );
+        assert_eq!(
+            format_auto_update_status(&curl, false, false),
+            "Auto-update: disabled"
+        );
+        assert_eq!(
+            format_auto_update_status(&curl, true, true),
+            "Auto-update: disabled (BIVVY_NO_UPDATE_CHECK is set)"
+        );
+
+        let manual = InstallMethod::Manual {
+            path: PathBuf::from("/tmp/bivvy"),
+        };
+        assert_eq!(
+            format_auto_update_status(&manual, true, false),
+            "Auto-update: not available for manual installs (enabled in config)"
+        );
+        assert_eq!(
+            format_auto_update_status(&manual, false, false),
+            "Auto-update: disabled (not available for manual installs)"
+        );
+        assert_eq!(
+            format_auto_update_status(&manual, true, true),
+            "Auto-update: disabled (BIVVY_NO_UPDATE_CHECK is set; not available for manual installs)"
+        );
+
+        assert_eq!(
+            format_auto_update_status(&InstallMethod::Unknown, true, false),
+            "Auto-update: not available for unknown installs (enabled in config)"
+        );
     }
 }
