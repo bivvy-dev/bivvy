@@ -8,9 +8,13 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use super::git_pin::{
+    base_git_command, has_configured_http_proxy, PinnedCommandPlan, SshBaseCommand,
+};
 use super::git_version::GitVersion;
 use crate::config::connect_guard::{
-    check_git_source_address, ConnectRefusal, HostLookup, PinnedGitAddress, UrlSource,
+    check_git_source_address, ConnectRefusal, HostLookup, PinnedGitAddress, PinnedGitTransport,
+    UrlSource,
 };
 
 /// Parse the SHA from `git ls-remote` stdout.
@@ -18,7 +22,7 @@ use crate::config::connect_guard::{
 /// Extracted into a free function so the byte-level parsing is testable
 /// without spawning git. Returns `Ok(None)` when the output is empty
 /// (caller treats as "candidate didn't match"). Returns `Err` when the
-/// bytes are not valid UTF-8 — surfacing the failure instead of silently
+/// bytes are not valid UTF-8 - surfacing the failure instead of silently
 /// substituting `U+FFFD` and parsing garbage as a SHA.
 pub(crate) fn parse_ls_remote_sha(stdout: &[u8]) -> Result<Option<String>> {
     let text = std::str::from_utf8(stdout).context("git ls-remote output was not valid UTF-8")?;
@@ -83,18 +87,6 @@ pub(crate) fn reject_backslashes(url: &str) -> std::result::Result<(), GitUrlWit
     Ok(())
 }
 
-fn git_command(pinned_address: Option<&PinnedGitAddress>) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
-    command.args(["-c", "http.followRedirects=false"]);
-    let resolve_entries = pinned_address.map(PinnedGitAddress::curl_resolve_entries);
-    for entry in resolve_entries.into_iter().flatten() {
-        command
-            .arg("-c")
-            .arg(format!("http.curloptResolve={entry}"));
-    }
-    command
-}
-
 fn detect_installed_git_version() -> Option<GitVersion> {
     let output = match std::process::Command::new("git").arg("--version").output() {
         Ok(output) => output,
@@ -121,6 +113,12 @@ pub struct GitFetcher {
     clone_dir: PathBuf,
     host_lookup: HostLookup,
     installed_git_version: OnceLock<Option<GitVersion>>,
+    #[cfg(test)]
+    http_proxy_override: Option<bool>,
+    #[cfg(test)]
+    ssh_base_override: Option<SshBaseCommand>,
+    #[cfg(test)]
+    git_config_global_override: Option<PathBuf>,
 }
 
 /// Information about a git fetch.
@@ -139,6 +137,12 @@ impl GitFetcher {
             clone_dir: clone_dir.into(),
             host_lookup: HostLookup::default(),
             installed_git_version: OnceLock::new(),
+            #[cfg(test)]
+            http_proxy_override: None,
+            #[cfg(test)]
+            ssh_base_override: None,
+            #[cfg(test)]
+            git_config_global_override: None,
         }
     }
 
@@ -149,23 +153,109 @@ impl GitFetcher {
         self
     }
 
+    /// Act as if the git version could not be read in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_unknown_git_version_for_tests(mut self) -> Self {
+        self.installed_git_version = OnceLock::from(None);
+        self
+    }
+
+    /// Control whether an HTTP proxy appears configured in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_http_proxy_configured_for_tests(mut self, configured: bool) -> Self {
+        self.http_proxy_override = Some(configured);
+        self
+    }
+
+    /// Use `program` instead of `ssh` in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_ssh_program_for_tests(mut self, program: impl Into<String>) -> Self {
+        self.ssh_base_override = Some(SshBaseCommand::Program(program.into()));
+        self
+    }
+
+    /// Use `command` as a shell SSH command (such as `GIT_SSH_COMMAND`) in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_ssh_shell_command_for_tests(mut self, command: impl Into<String>) -> Self {
+        self.ssh_base_override = Some(SshBaseCommand::ShellCommand(command.into()));
+        self
+    }
+
+    /// Isolate git commands from system and user git config files in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_isolated_git_config_for_tests(mut self, dir: &Path) -> Self {
+        let empty_config = dir.join("empty-gitconfig");
+        let _ = std::fs::write(&empty_config, "");
+        self.git_config_global_override = Some(empty_config);
+        self
+    }
+
+    fn apply_test_git_config(&self, _cmd: &mut std::process::Command) {
+        #[cfg(test)]
+        if let Some(config_path) = &self.git_config_global_override {
+            _cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", config_path);
+        }
+    }
+
     fn installed_git_version(&self) -> Option<GitVersion> {
         *self
             .installed_git_version
             .get_or_init(detect_installed_git_version)
     }
 
-    fn git_can_pin_addresses(&self) -> bool {
+    fn git_supports_curlopt_resolve(&self) -> bool {
         match self.installed_git_version() {
             Some(version) if version.supports_curlopt_resolve() => true,
             Some(version) => {
                 tracing::debug!(
-                    "git {version} is older than 2.37, so git sources are checked before cloning but git is not pinned to the checked address"
+                    "git {version} is older than 2.37; pinning https git sources through a local CONNECT proxy"
                 );
                 false
             }
             None => false,
         }
+    }
+
+    fn http_proxy_configured(&self, url: &str) -> bool {
+        #[cfg(test)]
+        if let Some(configured) = self.http_proxy_override {
+            return configured;
+        }
+        has_configured_http_proxy(url)
+    }
+
+    fn ssh_base_command(&self) -> SshBaseCommand {
+        #[cfg(test)]
+        if let Some(base) = &self.ssh_base_override {
+            return base.clone();
+        }
+        SshBaseCommand::resolve()
+    }
+
+    fn prepare_command_plan(
+        &self,
+        url: &str,
+        pinned_address: Option<&PinnedGitAddress>,
+    ) -> Result<PinnedCommandPlan> {
+        let is_https =
+            pinned_address.is_some_and(|pin| pin.transport() == PinnedGitTransport::Https);
+        let is_ssh = pinned_address.is_some_and(|pin| pin.transport() == PinnedGitTransport::Ssh);
+        let supports_curlopt_resolve = is_https && self.git_supports_curlopt_resolve();
+        let http_proxy_configured =
+            is_https && !supports_curlopt_resolve && self.http_proxy_configured(url);
+        let ssh_base = if is_ssh {
+            self.ssh_base_command()
+        } else {
+            SshBaseCommand::Program("ssh".to_string())
+        };
+        PinnedCommandPlan::prepare(
+            url,
+            pinned_address,
+            supports_curlopt_resolve,
+            http_proxy_configured,
+            ssh_base,
+        )
     }
 
     /// Judge `host` as resolving to `resolves_to` in unit tests, without a DNS lookup.
@@ -198,15 +288,14 @@ impl GitFetcher {
 
     /// Check the host of `url`, written in `source`, against the address rules before cloning it.
     ///
-    /// Returns the checked address to pin git to when the source is an https
-    /// URL named by a downloaded config and the installed git is 2.37 or later.
+    /// Returns the checked addresses to pin git to when the source is named by
+    /// a downloaded config and uses a host name.
     pub(crate) fn check_source_address(
         &self,
         url: &str,
         source: &UrlSource,
     ) -> std::result::Result<Option<PinnedGitAddress>, ConnectRefusal> {
-        let pinned = check_git_source_address(url, source, &self.host_lookup)?;
-        Ok(pinned.filter(|_| self.git_can_pin_addresses()))
+        check_git_source_address(url, source, &self.host_lookup)
     }
 
     /// Get the clone directory.
@@ -245,12 +334,12 @@ impl GitFetcher {
         let repo_path = self.repo_path(url);
 
         if repo_path.exists() {
-            self.update_repo(&repo_path, git_ref, pinned_address)?;
+            self.update_repo(url, &repo_path, git_ref, pinned_address)?;
         } else {
             self.clone_repo(url, &repo_path, git_ref, pinned_address)?;
         }
 
-        let commit_sha = self.get_head_sha(&repo_path, pinned_address)?;
+        let commit_sha = self.get_head_sha(&repo_path)?;
 
         Ok(GitFetchResult {
             local_path: repo_path,
@@ -300,7 +389,7 @@ impl GitFetcher {
         };
 
         for candidate in &candidates {
-            let output = git_command(None)
+            let output = base_git_command()
                 .args(["ls-remote", url, candidate])
                 .output()?;
 
@@ -330,16 +419,16 @@ impl GitFetcher {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut cmd = git_command(pinned_address);
-        cmd.args(["clone", "--depth", "1"]);
-
-        if let Some(r) = git_ref {
-            cmd.args(["--branch", r]);
-        }
-
-        cmd.args([url, &path.to_string_lossy()]);
-
-        let output = cmd.output()?;
+        let plan = self.prepare_command_plan(url, pinned_address)?;
+        let path_text = path.to_string_lossy().into_owned();
+        let output = plan.run_git(|cmd| {
+            self.apply_test_git_config(cmd);
+            cmd.args(["clone", "--depth", "1"]);
+            if let Some(r) = git_ref {
+                cmd.args(["--branch", r]);
+            }
+            cmd.args([url, &path_text]);
+        })?;
         if !output.status.success() {
             bail!(
                 "Git clone failed: {}",
@@ -352,14 +441,16 @@ impl GitFetcher {
 
     fn update_repo(
         &self,
+        url: &str,
         path: &PathBuf,
         git_ref: Option<&str>,
         pinned_address: Option<&PinnedGitAddress>,
     ) -> Result<()> {
-        let output = git_command(pinned_address)
-            .args(["fetch", "origin"])
-            .current_dir(path)
-            .output()?;
+        let plan = self.prepare_command_plan(url, pinned_address)?;
+        let output = plan.run_git(|cmd| {
+            self.apply_test_git_config(cmd);
+            cmd.args(["fetch", "origin"]).current_dir(path);
+        })?;
 
         if !output.status.success() {
             bail!(
@@ -374,7 +465,7 @@ impl GitFetcher {
             "origin/HEAD".to_string()
         };
 
-        let output = git_command(pinned_address)
+        let output = base_git_command()
             .args(["reset", "--hard", &refspec])
             .current_dir(path)
             .output()?;
@@ -389,12 +480,8 @@ impl GitFetcher {
         Ok(())
     }
 
-    fn get_head_sha(
-        &self,
-        path: &PathBuf,
-        pinned_address: Option<&PinnedGitAddress>,
-    ) -> Result<String> {
-        let output = git_command(pinned_address)
+    fn get_head_sha(&self, path: &PathBuf) -> Result<String> {
+        let output = base_git_command()
             .args(["rev-parse", "HEAD"])
             .current_dir(path)
             .output()?;
@@ -493,6 +580,9 @@ pub(crate) fn create_bare_repo_with_templates(parent: &Path, files: &[(&str, &st
 
 #[cfg(test)]
 mod tests {
+    use super::super::git_pin::test_helpers::{
+        git_ssh_command_env, make_executable, shell_path, ssh_base_with_config,
+    };
     use super::*;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -1057,6 +1147,7 @@ mod tests {
 
     fn pinned_templates_address() -> PinnedGitAddress {
         PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             443,
             vec![std::net::IpAddr::from([203, 0, 113, 10])],
@@ -1085,9 +1176,31 @@ mod tests {
             .with_installed_git_version_for_tests(version)
     }
 
+    fn prepared_command(
+        url: &str,
+        pinned: Option<&PinnedGitAddress>,
+        supports_curlopt_resolve: bool,
+        http_proxy_configured: bool,
+    ) -> std::process::Command {
+        let plan = PinnedCommandPlan::prepare(
+            url,
+            pinned,
+            supports_curlopt_resolve,
+            http_proxy_configured,
+            SshBaseCommand::Program("ssh".to_string()),
+        )
+        .unwrap();
+        plan.build_command(0)
+    }
+
     #[test]
     fn git_commands_for_a_pinned_source_resolve_its_host_to_the_checked_address() {
-        let command = git_command(Some(&pinned_templates_address()));
+        let command = prepared_command(
+            "https://templates.example/org/templates.git",
+            Some(&pinned_templates_address()),
+            true,
+            false,
+        );
 
         assert_eq!(
             command_arguments(&command),
@@ -1102,7 +1215,12 @@ mod tests {
 
     #[test]
     fn git_commands_without_a_pin_leave_host_resolution_to_git() {
-        let command = git_command(None);
+        let command = prepared_command(
+            "https://templates.example/org/templates.git",
+            None,
+            true,
+            false,
+        );
 
         assert_eq!(
             command_arguments(&command),
@@ -1124,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn https_sources_are_checked_but_not_pinned_on_git_older_than_2_37() {
+    fn https_sources_named_by_downloaded_config_are_also_pinned_on_git_older_than_2_37() {
         let temp = TempDir::new().unwrap();
         let fetcher = fetcher_on_git(&temp, GitVersion::new(2, 36, 6));
 
@@ -1133,7 +1251,7 @@ mod tests {
             &named_by_downloaded_config(),
         );
 
-        assert_eq!(checked, Ok(None));
+        assert_eq!(checked, Ok(Some(pinned_templates_address())));
     }
 
     #[test]
@@ -1200,18 +1318,45 @@ mod tests {
     }
 
     #[test]
-    fn ssh_sources_named_by_downloaded_config_are_not_pinned() {
+    fn ssh_and_git_protocol_sources_named_by_downloaded_config_are_pinned() {
         let temp = TempDir::new().unwrap();
         let fetcher = fetcher_on_git(&temp, GitVersion::new(2, 50, 1));
+        let address = vec![std::net::IpAddr::from([203, 0, 113, 10])];
 
-        for url in [
-            "ssh://git@templates.example/org/templates.git",
-            "git@templates.example:org/templates.git",
-            "git://templates.example/org/templates.git",
+        for (url, transport, port) in [
+            (
+                "ssh://git@templates.example/org/templates.git",
+                PinnedGitTransport::Ssh,
+                22,
+            ),
+            (
+                "ssh://git@templates.example:2222/org/templates.git",
+                PinnedGitTransport::Ssh,
+                2222,
+            ),
+            (
+                "git@templates.example:org/templates.git",
+                PinnedGitTransport::Ssh,
+                22,
+            ),
+            (
+                "git://templates.example/org/templates.git",
+                PinnedGitTransport::Git,
+                9418,
+            ),
         ] {
             let checked = fetcher.check_source_address(url, &named_by_downloaded_config());
 
-            assert_eq!(checked, Ok(None), "{url}");
+            assert_eq!(
+                checked,
+                Ok(Some(PinnedGitAddress::new(
+                    transport,
+                    "templates.example",
+                    port,
+                    address.clone()
+                ))),
+                "{url}"
+            );
         }
     }
 
@@ -1235,6 +1380,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let fetcher = GitFetcher::new(temp.path().join("clones"));
         let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             server.port(),
             vec![std::net::IpAddr::from([127, 0, 0, 1])],
@@ -1289,6 +1435,7 @@ mod tests {
     #[test]
     fn git_commands_for_a_source_pinned_to_several_addresses_list_every_address_last() {
         let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             443,
             vec![
@@ -1297,7 +1444,12 @@ mod tests {
             ],
         );
 
-        let command = git_command(Some(&pinned));
+        let command = prepared_command(
+            "https://templates.example/org/templates.git",
+            Some(&pinned),
+            true,
+            false,
+        );
 
         assert_eq!(
             command_arguments(&command),
@@ -1341,8 +1493,17 @@ mod tests {
 
     #[test]
     fn git_commands_leave_tls_verification_on() {
-        for pinned in [None, Some(pinned_templates_address())] {
-            let command = git_command(pinned.as_ref());
+        for (pinned, supports_curlopt) in [
+            (None, true),
+            (Some(pinned_templates_address()), true),
+            (Some(pinned_templates_address()), false),
+        ] {
+            let command = prepared_command(
+                "https://templates.example/org/templates.git",
+                pinned.as_ref(),
+                supports_curlopt,
+                false,
+            );
 
             assert!(
                 command
@@ -1357,6 +1518,675 @@ mod tests {
                 "{pinned:?}"
             );
         }
+    }
+
+    fn init_existing_clone(fetcher: &GitFetcher, url: &str) {
+        let existing_clone = fetcher.repo_path(url);
+        std::fs::create_dir_all(&existing_clone).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["remote", "add", "origin", url],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&existing_clone)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    fn accept_with_timeout(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for connection to checked address"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("unexpected accept error: {error}"),
+            }
+        }
+    }
+
+    fn capture_single_tcp_request() -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::Read;
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut stream = accept_with_timeout(&listener, std::time::Duration::from_secs(5));
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 2048];
+            let count = stream.read(&mut buf).unwrap_or(0);
+            buf[..count].to_vec()
+        });
+        (port, handle)
+    }
+
+    fn write_isolated_ssh_wrapper(dir: &Path) -> PathBuf {
+        let empty_config = dir.join("empty-ssh-config");
+        std::fs::write(&empty_config, "").unwrap();
+        let script_path = dir.join("isolated-ssh.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nexec ssh -F '{}' \"$@\"\n",
+                shell_path(&empty_config)
+            ),
+        )
+        .unwrap();
+        make_executable(&script_path);
+        script_path
+    }
+
+    #[test]
+    fn pinned_ssh_url_clone_connects_to_checked_address_without_dns() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let isolated_ssh = write_isolated_ssh_wrapper(temp.path());
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_ssh_program_for_tests(isolated_ssh.to_string_lossy().replace('\\', "/"));
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            port,
+            vec![
+                "::1".parse().unwrap(),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ],
+        );
+        let url = format!("ssh://git@templates.example:{port}/org/templates.git");
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        let banner = handle.join().unwrap();
+        assert!(
+            banner.starts_with(b"SSH-2.0-"),
+            "expected SSH client banner on checked address, got: {:?}",
+            String::from_utf8_lossy(&banner)
+        );
+    }
+
+    #[test]
+    fn pinned_ssh_url_update_connects_to_checked_address_without_dns() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let isolated_ssh = write_isolated_ssh_wrapper(temp.path());
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_ssh_program_for_tests(isolated_ssh.to_string_lossy().replace('\\', "/"));
+        let url = format!("ssh://git@templates.example:{port}/org/templates.git");
+        init_existing_clone(&fetcher, &url);
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            port,
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        );
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        let banner = handle.join().unwrap();
+        assert!(
+            banner.starts_with(b"SSH-2.0-"),
+            "expected SSH client banner on checked address, got: {:?}",
+            String::from_utf8_lossy(&banner)
+        );
+    }
+
+    #[test]
+    fn pinned_ssh_command_preserves_host_key_verification_for_original_hostname() {
+        let temp = TempDir::new().unwrap();
+        let ssh_base = ssh_base_with_config(
+            temp.path(),
+            "Host templates.example\n  CanonicalizeHostname yes\n",
+        );
+
+        for (port, url, expected_alias) in [
+            (
+                22u16,
+                "ssh://git@templates.example/org/templates.git",
+                "templates.example",
+            ),
+            (
+                2222u16,
+                "ssh://git@templates.example:2222/org/templates.git",
+                "[templates.example]:2222",
+            ),
+        ] {
+            let pinned = PinnedGitAddress::new(
+                PinnedGitTransport::Ssh,
+                "templates.example",
+                port,
+                vec![std::net::IpAddr::from([203, 0, 113, 10])],
+            );
+            let plan =
+                PinnedCommandPlan::prepare(url, Some(&pinned), true, false, ssh_base.clone())
+                    .unwrap();
+            let ssh_cmd = git_ssh_command_env(&plan.build_command(0));
+
+            assert!(!ssh_cmd
+                .to_ascii_lowercase()
+                .contains("stricthostkeychecking"));
+            assert!(!ssh_cmd.to_ascii_lowercase().contains("userknownhostsfile"));
+
+            let port_arg = if port == 22 {
+                String::new()
+            } else {
+                format!(" -p {port}")
+            };
+            let shell_invocation = format!("{ssh_cmd} -G{port_arg} git@templates.example");
+            let output = std::process::Command::new("sh")
+                .args(["-c", &shell_invocation])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "evaluating GIT_SSH_COMMAND with ssh -G failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.lines().any(|line| line == "hostname 203.0.113.10"),
+                "expected checked IP hostname, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == format!("hostkeyalias {expected_alias}")),
+                "expected original host key alias {expected_alias}, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == "canonicalizehostname false"),
+                "expected CanonicalizeHostname disabled, got:\n{stdout}"
+            );
+            assert!(
+                !stdout.lines().any(|line| line == "stricthostkeychecking no"
+                    || line == "stricthostkeychecking off"),
+                "host key verification must stay enabled, got:\n{stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_ssh_host_key_alias_matches_custom_port_in_ssh_config() {
+        let temp = TempDir::new().unwrap();
+        let ssh_base = ssh_base_with_config(temp.path(), "Host templates.example\n  Port 2222\n");
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![std::net::IpAddr::from([203, 0, 113, 10])],
+        );
+
+        let plan = PinnedCommandPlan::prepare(
+            "git@templates.example:org/templates.git",
+            Some(&pinned),
+            true,
+            false,
+            ssh_base,
+        )
+        .unwrap();
+        let ssh_cmd = git_ssh_command_env(&plan.build_command(0));
+
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("{ssh_cmd} -G git@templates.example")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ssh -G failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| line == "port 2222"),
+            "expected ssh_config port 2222, got:\n{stdout}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == "hostname 203.0.113.10"),
+            "expected checked IP hostname, got:\n{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "hostkeyalias [templates.example]:2222"),
+            "expected bracketed HostKeyAlias matching ssh_config port 2222, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn pinned_ssh_keeps_user_configured_host_key_alias() {
+        let temp = TempDir::new().unwrap();
+        let ssh_base = ssh_base_with_config(
+            temp.path(),
+            "Host templates.example\n  HostKeyAlias team-templates\n",
+        );
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![std::net::IpAddr::from([203, 0, 113, 10])],
+        );
+
+        let plan = PinnedCommandPlan::prepare(
+            "git@templates.example:org/templates.git",
+            Some(&pinned),
+            true,
+            false,
+            ssh_base,
+        )
+        .unwrap();
+        let ssh_cmd = git_ssh_command_env(&plan.build_command(0));
+
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("{ssh_cmd} -G git@templates.example")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.lines().any(|line| line == "hostname 203.0.113.10"));
+        assert!(stdout
+            .lines()
+            .any(|line| line == "hostkeyalias team-templates"));
+    }
+
+    #[test]
+    fn pinned_ssh_respects_user_ssh_config_hostname_override() {
+        let temp = TempDir::new().unwrap();
+        let ssh_base = ssh_base_with_config(
+            temp.path(),
+            "Host templates.example\n  Hostname ssh.templates.example\n  Port 443\n",
+        );
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![std::net::IpAddr::from([203, 0, 113, 10])],
+        );
+
+        for url in [
+            "git@templates.example:org/templates.git",
+            "ssh://git@[templates.example]/org/templates.git",
+        ] {
+            let plan =
+                PinnedCommandPlan::prepare(url, Some(&pinned), true, false, ssh_base.clone())
+                    .unwrap();
+            let command = plan.build_command(0);
+
+            assert_eq!(
+                command_arguments(&command),
+                ["-c", "http.followRedirects=false"],
+                "{url}"
+            );
+            assert!(
+                command.get_envs().all(|(k, _)| k != "GIT_SSH_COMMAND"),
+                "{url}"
+            );
+        }
+    }
+
+    fn write_ssh_recorder_script(dir: &Path, log_path: &Path) -> PathBuf {
+        let script_path = dir.join("fake-ssh.sh");
+        let escaped_log = shell_path(log_path);
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -G \"*)\n    printf 'port 22\\n'\n    exit 0\n    ;;\nesac\nprintf '%s\\n' \"$*\" >> '{escaped_log}'\ncase \"$*\" in\n  *Hostname=203.0.113.10*)\n    printf 'ssh: connect to host 203.0.113.10 port 22: Connection refused\\n' >&2\n    exit 255\n    ;;\n  *)\n    printf 'Host key verification failed.\\n' >&2\n    exit 255\n    ;;\nesac\n"
+        );
+        std::fs::write(&script_path, script).unwrap();
+        make_executable(&script_path);
+        script_path
+    }
+
+    #[test]
+    fn pinned_scp_ssh_clone_and_update_use_checked_address_and_original_host_key_alias() {
+        let temp = TempDir::new().unwrap();
+        let log_path = temp.path().join("ssh-calls.log");
+        let fake_ssh = write_ssh_recorder_script(temp.path(), &log_path);
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_ssh_program_for_tests(fake_ssh.to_string_lossy().replace('\\', "/"));
+        let url = "git@templates.example:org/templates.git";
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![
+                std::net::IpAddr::from([203, 0, 113, 10]),
+                std::net::IpAddr::from([203, 0, 113, 11]),
+                std::net::IpAddr::from([203, 0, 113, 12]),
+            ],
+        );
+
+        let clone_result = fetcher.fetch_checked_source(url, None, Some(&pinned));
+        assert!(clone_result
+            .unwrap_err()
+            .to_string()
+            .contains("Host key verification failed."));
+
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected retry on connect failure and stop on host key failure, got: {calls:?}"
+        );
+        assert!(calls[0].contains("-o Hostname=203.0.113.10"));
+        assert!(calls[0].contains("-o HostKeyAlias=templates.example"));
+        assert!(calls[0].contains("-o CanonicalizeHostname=no"));
+        assert!(calls[0].contains("git@templates.example"));
+        assert!(calls[1].contains("-o Hostname=203.0.113.11"));
+        assert!(calls[1].contains("-o HostKeyAlias=templates.example"));
+        assert!(calls[1].contains("git@templates.example"));
+
+        std::fs::write(&log_path, "").unwrap();
+        init_existing_clone(&fetcher, url);
+        let update_pin = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![std::net::IpAddr::from([203, 0, 113, 11])],
+        );
+
+        let update_result = fetcher.fetch_checked_source(url, None, Some(&update_pin));
+        assert!(update_result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        let update_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(update_log.contains("-o Hostname=203.0.113.11"));
+        assert!(update_log.contains("-o HostKeyAlias=templates.example"));
+        assert!(update_log.contains("git@templates.example"));
+    }
+
+    #[test]
+    fn pinned_ssh_preserves_custom_user_ssh_command_flags() {
+        let temp = TempDir::new().unwrap();
+        let log_path = temp.path().join("ssh-custom-calls.log");
+        let fake_ssh = write_ssh_recorder_script(temp.path(), &log_path);
+        let custom_ssh = format!("'{}' -i /tmp/custom-identity", shell_path(&fake_ssh));
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_ssh_shell_command_for_tests(custom_ssh);
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            22,
+            vec![std::net::IpAddr::from([203, 0, 113, 11])],
+        );
+
+        let result = fetcher.fetch_checked_source(
+            "git@templates.example:org/templates.git",
+            None,
+            Some(&pinned),
+        );
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Host key verification failed."));
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("-i /tmp/custom-identity"));
+        assert!(logged.contains("-o Hostname=203.0.113.11"));
+        assert!(logged.contains("-o HostKeyAlias=templates.example"));
+        assert!(logged.contains("-o CanonicalizeHostname=no"));
+    }
+
+    #[test]
+    fn pinned_git_protocol_clone_connects_to_checked_address_and_keeps_host_header() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path());
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Git,
+            "templates.example",
+            port,
+            vec![
+                "::1".parse().unwrap(),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ],
+        );
+        let url = format!("git://Templates.Example:{port}/org/templates.git");
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        let request = handle.join().unwrap();
+        let expected_needle =
+            format!("git-upload-pack /org/templates.git\0host=templates.example:{port}\0");
+        assert!(
+            request
+                .windows(expected_needle.len())
+                .any(|window| window == expected_needle.as_bytes()),
+            "expected rewritten git:// request with original host, got: {:?}",
+            String::from_utf8_lossy(&request)
+        );
+    }
+
+    #[test]
+    fn pinned_git_protocol_update_connects_to_checked_address_without_dns() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path());
+        let url = format!("git://templates.example:{port}/org/templates.git");
+        init_existing_clone(&fetcher, &url);
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Git,
+            "templates.example",
+            port,
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        );
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        let request = handle.join().unwrap();
+        let expected_needle =
+            format!("git-upload-pack /org/templates.git\0host=templates.example:{port}\0");
+        assert!(
+            request
+                .windows(expected_needle.len())
+                .any(|window| window == expected_needle.as_bytes()),
+            "expected rewritten git:// fetch request with original host, got: {:?}",
+            String::from_utf8_lossy(&request)
+        );
+    }
+
+    fn start_local_git_protocol_server(
+        bare_repo: PathBuf,
+    ) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::Read;
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::process::Stdio;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut stream = accept_with_timeout(&listener, std::time::Duration::from_secs(5));
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let total_len =
+                usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut payload = vec![0u8; total_len - 4];
+            stream.read_exact(&mut payload).unwrap();
+            let received = String::from_utf8_lossy(&payload).into_owned();
+
+            let mut child = std::process::Command::new("git")
+                .args(["upload-pack", "--strict"])
+                .arg(&bare_repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            let mut child_stdin = child.stdin.take().unwrap();
+            let mut child_stdout = child.stdout.take().unwrap();
+            let mut stream_reader = stream.try_clone().unwrap();
+            let to_child = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stream_reader, &mut child_stdin);
+            });
+            let _ = std::io::copy(&mut child_stdout, &mut stream);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = to_child.join();
+            let _ = child.wait();
+            received
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn pinned_git_protocol_full_clone_succeeds_through_proxy_and_keeps_original_remote_url() {
+        let _lock = GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = TempDir::new().unwrap();
+        let bare_path = create_bare_repo(temp.path());
+        let (port, server_handle) = start_local_git_protocol_server(bare_path);
+
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("git://templates.example:{port}/org/templates.git");
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Git,
+            "templates.example",
+            port,
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        );
+
+        let result = fetcher
+            .fetch_checked_source(&url, Some("main"), Some(&pinned))
+            .unwrap();
+
+        assert!(result.local_path.join("templates/node.yml").exists());
+        assert_eq!(result.commit_sha.len(), 40);
+
+        let received = server_handle.join().unwrap();
+        assert!(
+            received.contains(&format!("host=templates.example:{port}\0")),
+            "expected original host in git:// handshake, got: {received:?}"
+        );
+
+        let stored_url = std::process::Command::new("git")
+            .args(["remote", "get-url", "origin"])
+            .current_dir(&result.local_path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&stored_url.stdout).trim(), url);
+    }
+
+    #[test]
+    fn pinned_https_clone_on_git_older_than_2_37_connects_only_to_checked_address_with_sni() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_installed_git_version_for_tests(GitVersion::new(2, 36, 6))
+            .with_http_proxy_configured_for_tests(false);
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Https,
+            "templates.example",
+            port,
+            vec![
+                "::1".parse().unwrap(),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ],
+        );
+        let url = format!("https://templates.example:{port}/org/templates.git");
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        let client_hello = handle.join().unwrap();
+        assert!(
+            client_hello.first() == Some(&0x16),
+            "expected TLS ClientHello on checked address, got: {client_hello:?}"
+        );
+        assert!(
+            client_hello
+                .windows(b"templates.example".len())
+                .any(|window| window == b"templates.example"),
+            "expected TLS SNI to preserve original hostname"
+        );
+    }
+
+    #[test]
+    fn pinned_https_update_with_unknown_git_version_connects_only_to_checked_address() {
+        let (port, handle) = capture_single_tcp_request();
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_isolated_git_config_for_tests(temp.path())
+            .with_unknown_git_version_for_tests()
+            .with_http_proxy_configured_for_tests(false);
+        let url = format!("https://templates.example:{port}/org/templates.git");
+        init_existing_clone(&fetcher, &url);
+        let pinned = PinnedGitAddress::new(
+            PinnedGitTransport::Https,
+            "templates.example",
+            port,
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        );
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        let client_hello = handle.join().unwrap();
+        assert_eq!(client_hello.first(), Some(&0x16));
+        assert!(client_hello
+            .windows(b"templates.example".len())
+            .any(|window| window == b"templates.example"));
+    }
+
+    #[test]
+    fn old_git_leaves_user_http_proxy_untouched_when_one_is_configured() {
+        let command = prepared_command(
+            "https://templates.example/org/templates.git",
+            Some(&pinned_templates_address()),
+            false,
+            true,
+        );
+
+        assert_eq!(
+            command_arguments(&command),
+            ["-c", "http.followRedirects=false"]
+        );
     }
 
     fn repository_reached_by_its_own_host_name<'a>(
@@ -1375,6 +2205,7 @@ mod tests {
 
     fn pinned_to_unreachable_then_server(server: &httpmock::MockServer) -> PinnedGitAddress {
         PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             server.port(),
             vec![

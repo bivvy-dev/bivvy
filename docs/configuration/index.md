@@ -149,13 +149,20 @@ Bivvy applies the same rules in these cases:
 - **Redirects.** A redirect to a cloud metadata address is always refused. A redirect from a public server to a different host that is local or private is refused, even for a URL in your own config. Redirects to the same host keep working.
 - **Git template sources.** Bivvy checks the address before it copies the repository, and git is not allowed to follow redirects. For a git source in your own config, Bivvy checks only the address written in the URL, not the address its host name leads to. For a git source named by a downloaded config, Bivvy also looks up the host name and checks the address it leads to. Bivvy refuses the source if the host name cannot be looked up.
 
-For an `https://` git source named by a downloaded config, git 2.37 and later connect only to the address Bivvy checked.
+For any git source named by a downloaded config (`https://`, `ssh://`, `git@host:path`, or `git://`), Bivvy locks the connection to the address it checked so git cannot be sent elsewhere if the host name's answer changes after the check:
 
-The git check has a limit. For `ssh://`, `git@host:path` and `git://` sources named by a downloaded config, and for `https://` sources on git older than 2.37, git looks up the host name again on its own when it copies the repository. A server that changes its answer between Bivvy's lookup and git's lookup could still send git to a local or private address. When a proxy is set, git's address pinning cannot stop this either. To lower this risk:
+- For `https://` sources, git connects only to the checked address while still checking the security certificate that proves the server is who it says it is against the original host name. This works on git 2.37 and later and on older git versions.
+- For `ssh://` and `git@host:path` sources, SSH connects only to the checked address while still checking the key SSH uses to recognize a server you have connected to before against the original host name. If you set a custom SSH command (`GIT_SSH_COMMAND`, `core.sshCommand`, or `GIT_SSH`), Bivvy keeps your command and adds settings to tell SSH which address to connect to, so custom SSH commands must accept the same `-o` settings as the standard `ssh` program.
+- For `git://` sources, git connects only to the checked address while still sending the original host name to the server.
 
-- Use `https://` git sources.
-- Keep git at version 2.37 or later.
-- Approve only remote configs you trust.
+Remaining limits:
+
+- When an HTTP proxy is set through an environment variable such as `HTTPS_PROXY` or `ALL_PROXY`, or through git's `http.proxy` setting (and not bypassed by `NO_PROXY`), the proxy looks up the host name on its own. Bivvy's address lock cannot stop a server that changes its answer behind a proxy.
+- If your SSH configuration maps a host name to a different `Hostname`, Bivvy leaves SSH to connect using your SSH configuration instead of overriding that `Hostname`. Custom `Port` and `HostKeyAlias` settings in your SSH configuration are kept.
+- If your SSH configuration routes a host through a proxy command that looks up the original host name instead of the address SSH connects to, that proxy looks up the host name on its own.
+- For git sources written in your own config files, Bivvy checks only the address written in the URL and does not lock the connection to a looked-up address.
+
+Approve only remote configs you trust.
 
 When `bivvy lint` downloads `template_sources:` URLs, or `extends:` URLs with `--all`, a refused address stops it with exit code `2`, the same as `bivvy run`. It checks the `extends:` URLs in your own config as written, and reports one that names a cloud metadata address as an error with exit code `1`. `bivvy lint` never downloads `scripts:` URLs. It checks each one as written and reports a URL that names a cloud metadata address as an [`invalid-script`](../reference/lint-rules.md#invalid-script) error. With `--all`, it also reports a `scripts:` URL from a downloaded config that names a local or private address.
 

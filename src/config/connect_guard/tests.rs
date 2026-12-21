@@ -797,6 +797,7 @@ fn git_hosts_named_by_downloaded_config_that_resolve_to_public_addresses_are_all
             &lookup
         ),
         Ok(Some(PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             443,
             vec![ip("203.0.113.10")]
@@ -846,6 +847,7 @@ fn https_git_hosts_named_by_downloaded_config_are_pinned_to_the_port_in_the_url(
             &lookup
         ),
         Ok(Some(PinnedGitAddress::new(
+            PinnedGitTransport::Https,
             "templates.example",
             8443,
             vec![ip("203.0.113.10")]
@@ -854,16 +856,63 @@ fn https_git_hosts_named_by_downloaded_config_are_pinned_to_the_port_in_the_url(
 }
 
 #[test]
-fn ssh_and_git_protocol_hosts_named_by_downloaded_config_are_checked_but_not_pinned() {
-    let lookup = resolving("templates.example", "203.0.113.10");
+fn ssh_and_git_protocol_hosts_named_by_downloaded_config_are_pinned_to_checked_addresses() {
+    let lookup = HostLookup::default().with_stand_in_addresses(
+        "templates.example",
+        &[ip("203.0.113.10"), ip("2001:db8::10")],
+    );
+    let addresses = vec![ip("203.0.113.10"), ip("2001:db8::10")];
 
-    for url in [
-        "ssh://git@templates.example/org/templates.git",
-        "git@templates.example:org/templates.git",
-        "git://templates.example/org/templates.git",
+    for (url, transport, port) in [
+        (
+            "ssh://git@templates.example/org/templates.git",
+            PinnedGitTransport::Ssh,
+            22,
+        ),
+        (
+            "ssh://git@templates.example:2222/org/templates.git",
+            PinnedGitTransport::Ssh,
+            2222,
+        ),
+        (
+            "git@templates.example:org/templates.git",
+            PinnedGitTransport::Ssh,
+            22,
+        ),
+        (
+            "git://templates.example/org/templates.git",
+            PinnedGitTransport::Git,
+            9418,
+        ),
+        (
+            "git://templates.example:19418/org/templates.git",
+            PinnedGitTransport::Git,
+            19418,
+        ),
     ] {
         assert_eq!(
             check_git_source_address(url, &downloaded(), &lookup),
+            Ok(Some(PinnedGitAddress::new(
+                transport,
+                "templates.example",
+                port,
+                addresses.clone()
+            ))),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn git_addresses_written_in_downloaded_config_are_not_pinned() {
+    for url in [
+        "https://203.0.113.10/org/templates.git",
+        "ssh://git@203.0.113.10/org/templates.git",
+        "git@203.0.113.10:org/templates.git",
+        "git://203.0.113.10/org/templates.git",
+    ] {
+        assert_eq!(
+            check_git_source_address(url, &downloaded(), &HostLookup::default()),
             Ok(None),
             "{url}"
         );
@@ -871,20 +920,13 @@ fn ssh_and_git_protocol_hosts_named_by_downloaded_config_are_checked_but_not_pin
 }
 
 #[test]
-fn https_git_addresses_written_in_downloaded_config_are_not_pinned() {
-    assert_eq!(
-        check_git_source_address(
-            "https://203.0.113.10/org/templates.git",
-            &downloaded(),
-            &HostLookup::default()
-        ),
-        Ok(None)
-    );
-}
-
-#[test]
 fn pinned_ipv4_addresses_are_written_as_curl_resolve_entries() {
-    let pinned = PinnedGitAddress::new("templates.example", 443, vec![ip("203.0.113.10")]);
+    let pinned = PinnedGitAddress::new(
+        PinnedGitTransport::Https,
+        "templates.example",
+        443,
+        vec![ip("203.0.113.10")],
+    );
 
     assert_eq!(
         pinned.curl_resolve_entries(),
@@ -894,11 +936,119 @@ fn pinned_ipv4_addresses_are_written_as_curl_resolve_entries() {
 
 #[test]
 fn pinned_ipv6_addresses_are_bracketed_in_curl_resolve_entries() {
-    let pinned = PinnedGitAddress::new("templates.example", 443, vec![ip("2001:db8::10")]);
+    let pinned = PinnedGitAddress::new(
+        PinnedGitTransport::Https,
+        "templates.example",
+        443,
+        vec![ip("2001:db8::10")],
+    );
 
     assert_eq!(
         pinned.curl_resolve_entries(),
         ["templates.example:443:[2001:db8::10]"]
+    );
+}
+
+#[test]
+fn ssh_host_key_alias_brackets_non_default_ports() {
+    let default_port = PinnedGitAddress::new(
+        PinnedGitTransport::Ssh,
+        "templates.example",
+        22,
+        vec![ip("203.0.113.10")],
+    );
+    let custom_port = PinnedGitAddress::new(
+        PinnedGitTransport::Ssh,
+        "templates.example",
+        2222,
+        vec![ip("203.0.113.10")],
+    );
+
+    assert_eq!(default_port.ssh_host_key_alias(), "templates.example");
+    assert_eq!(custom_port.ssh_host_key_alias(), "[templates.example]:2222");
+}
+
+#[test]
+fn git_host_header_includes_non_default_ports() {
+    let default_port = PinnedGitAddress::new(
+        PinnedGitTransport::Git,
+        "templates.example",
+        9418,
+        vec![ip("203.0.113.10")],
+    );
+    let custom_port = PinnedGitAddress::new(
+        PinnedGitTransport::Git,
+        "templates.example",
+        19418,
+        vec![ip("203.0.113.10")],
+    );
+
+    assert_eq!(default_port.git_host_header(), "templates.example");
+    assert_eq!(custom_port.git_host_header(), "templates.example:19418");
+}
+
+#[test]
+fn bracketed_non_ipv6_hosts_in_git_and_ssh_urls_are_checked_and_pinned() {
+    for url in [
+        "git@[169.254.169.254]:org/templates.git",
+        "ssh://git@[169.254.169.254]/org/templates.git",
+        "git://[169.254.169.254]/org/templates.git",
+    ] {
+        for source in [UrlSource::UserConfig, downloaded()] {
+            assert!(
+                matches!(
+                    check_written_url(url, &source),
+                    Err(ConnectRefusal::CloudMetadata { address, .. })
+                        if address == ip("169.254.169.254")
+                ),
+                "{url} for {source:?}"
+            );
+            assert!(
+                matches!(
+                    check_git_source_address(url, &source, &HostLookup::default()),
+                    Err(ConnectRefusal::CloudMetadata { address, .. })
+                        if address == ip("169.254.169.254")
+                ),
+                "{url} for {source:?}"
+            );
+        }
+    }
+
+    assert!(matches!(
+        check_written_url("git@[127.0.0.1]:org/templates.git", &downloaded()),
+        Err(ConnectRefusal::LocalFromDownloadedConfig { address, .. }) if address == ip("127.0.0.1")
+    ));
+    assert!(matches!(
+        check_written_url("git@[localhost]:org/templates.git", &downloaded()),
+        Err(ConnectRefusal::LocalNameFromDownloadedConfig { host, .. }) if host == "localhost"
+    ));
+
+    let lookup = resolving("templates.example", "203.0.113.10");
+    assert_eq!(
+        check_git_source_address(
+            "git@[templates.example:2222]:org/templates.git",
+            &downloaded(),
+            &lookup
+        ),
+        Ok(Some(PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            2222,
+            vec![ip("203.0.113.10")]
+        )))
+    );
+    assert_eq!(
+        check_git_source_address(
+            "ssh://git@[templates.example]:2222/org/templates.git",
+            &downloaded(),
+            &lookup
+        ),
+        Ok(Some(PinnedGitAddress::new(
+            PinnedGitTransport::Ssh,
+            "templates.example",
+            2222,
+            vec![ip("203.0.113.10")]
+        )))
     );
 }
 

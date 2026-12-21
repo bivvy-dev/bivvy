@@ -125,24 +125,64 @@ pub enum ConnectRefusal {
     },
 }
 
-/// The addresses an https git source named by a downloaded config passed the
+/// The transport a git template source uses, which decides how git is pinned
+/// to the checked addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinnedGitTransport {
+    /// An `https://` source, pinned through `http.curloptResolve` on git 2.37+
+    /// or a local HTTP CONNECT proxy on older git.
+    Https,
+    /// An `ssh://` or `git@host:path` source, pinned through `GIT_SSH_COMMAND`.
+    Ssh,
+    /// A `git://` source, pinned through a local TCP proxy.
+    Git,
+}
+
+/// The addresses a git source named by a downloaded config passed the
 /// address check at, which git is told to connect to instead of looking the
 /// host up again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PinnedGitAddress {
+    transport: PinnedGitTransport,
     host: String,
     port: u16,
     addresses: Vec<IpAddr>,
 }
 
 impl PinnedGitAddress {
-    /// Pin `host` on `port` to `addresses`, tried in order.
-    pub(crate) fn new(host: &str, port: u16, addresses: Vec<IpAddr>) -> Self {
+    /// Pin `host` on `port` over `transport` to `addresses`, tried in order.
+    pub(crate) fn new(
+        transport: PinnedGitTransport,
+        host: &str,
+        port: u16,
+        addresses: Vec<IpAddr>,
+    ) -> Self {
         Self {
+            transport,
             host: host.to_string(),
             port,
             addresses,
         }
+    }
+
+    /// The transport this git source uses.
+    pub(crate) fn transport(&self) -> PinnedGitTransport {
+        self.transport
+    }
+
+    /// The original host name from the URL.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The target port for the connection.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The checked addresses to connect to, in order.
+    pub(crate) fn addresses(&self) -> &[IpAddr] {
+        &self.addresses
     }
 
     /// The `host:port:address[,address]...` entries that git passes to curl through `http.curloptResolve`.
@@ -161,6 +201,38 @@ impl PinnedGitAddress {
             .into_iter()
             .chain([self.curl_resolve_entry(&listed.join(","))])
             .collect()
+    }
+
+    /// The OpenSSH `HostKeyAlias` matching the original host name and `port`.
+    ///
+    /// OpenSSH stores default port 22 host keys under the bare host name and
+    /// non-default ports under `[host]:port`.
+    pub(crate) fn ssh_host_key_alias_for_port(&self, port: u16) -> String {
+        if port == 22 {
+            self.host.clone()
+        } else {
+            format!("[{}]:{}", self.host, port)
+        }
+    }
+
+    /// The OpenSSH `HostKeyAlias` matching the original host name and pinned port.
+    #[cfg(test)]
+    pub(crate) fn ssh_host_key_alias(&self) -> String {
+        self.ssh_host_key_alias_for_port(self.port)
+    }
+
+    /// The `host=` value sent in the native `git://` request header.
+    pub(crate) fn git_host_header(&self) -> String {
+        if self.port == 9418 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// The `host:port` authority expected in an HTTP `CONNECT` request.
+    pub(crate) fn http_connect_authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
     }
 
     fn curl_resolve_entry(&self, addresses: &str) -> String {
@@ -641,8 +713,9 @@ pub(crate) fn check_written_url(url: &str, source: &UrlSource) -> Result<(), Con
 ///
 /// The written host is checked like [`check_written_url`]. When a downloaded
 /// config names the source, its host name is also resolved with `lookup`, and
-/// the addresses it resolves to are checked too. For an https source, the
-/// address that passed is returned so git can be pinned to it.
+/// the addresses it resolves to are checked too. For any git transport whose
+/// host is a name, the addresses that passed are returned so git can be pinned
+/// to them.
 pub(crate) fn check_git_source_address(
     url: &str,
     source: &UrlSource,
@@ -655,31 +728,85 @@ pub(crate) fn check_git_source_address(
     match source {
         UrlSource::DownloadedConfig { config_url } if !is_written_address => {
             let resolved = guard.check_resolved_host(&host, config_url)?;
-            Ok(https_pin(url, &resolved))
+            Ok(git_pin(url, &resolved))
         }
         _ => Ok(None),
     }
 }
 
-fn https_pin(url: &str, resolved: &[ResolvedAddress]) -> Option<PinnedGitAddress> {
-    let parsed = Url::parse(url)
-        .ok()
-        .filter(|parsed| parsed.scheme() == "https")?;
-    let host = parsed.host_str()?;
-    let port = parsed.port_or_known_default()?;
+fn git_pin(url: &str, resolved: &[ResolvedAddress]) -> Option<PinnedGitAddress> {
+    let parsed = parse_git_url(url)?;
+    let (transport, default_port) = match parsed.scheme() {
+        "https" => (PinnedGitTransport::Https, 443),
+        "ssh" => (PinnedGitTransport::Ssh, 22),
+        "git" => (PinnedGitTransport::Git, 9418),
+        _ => return None,
+    };
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port().unwrap_or(default_port);
     let addresses = resolved
         .iter()
         .map(|address| address.connect_to.ip())
         .collect();
-    Some(PinnedGitAddress::new(host, port, addresses))
+    Some(PinnedGitAddress::new(transport, &host, port, addresses))
+}
+
+/// Parse a git URL, normalizing SCP-style `git@host:path` and bracketed non-IPv6 hosts.
+pub(crate) fn parse_git_url(url: &str) -> Option<Url> {
+    Url::parse(url)
+        .ok()
+        .or_else(|| normalize_bracketed_git_scheme_url(url).and_then(|u| Url::parse(&u).ok()))
+        .or_else(|| scp_style_as_ssh_url(url).and_then(|ssh| Url::parse(&ssh).ok()))
 }
 
 fn guard_for_written_url(url: &str, source: &UrlSource, lookup: HostLookup) -> ConnectGuard {
     let checked_url = match Url::parse(url) {
         Ok(_) => url.to_string(),
-        Err(_) => scp_style_as_ssh_url(url).unwrap_or_else(|| url.to_string()),
+        Err(_) => normalize_bracketed_git_scheme_url(url)
+            .or_else(|| scp_style_as_ssh_url(url))
+            .unwrap_or_else(|| url.to_string()),
     };
     ConnectGuard::new(&checked_url, source.clone(), lookup)
+}
+
+fn normalize_bracketed_git_scheme_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url
+        .strip_prefix("ssh://")
+        .map(|rest| ("ssh://", rest))
+        .or_else(|| url.strip_prefix("git://").map(|rest| ("git://", rest)))?;
+    let (authority, path_and_more) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    let (userinfo_prefix, host_port) = match authority.rfind('@') {
+        Some(at) => (&authority[..=at], &authority[at + 1..]),
+        None => ("", authority),
+    };
+    let after_open = host_port.strip_prefix('[')?;
+    let close = after_open.find(']')?;
+    let inner = &after_open[..close];
+    let trailing = &after_open[close + 1..];
+    if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+        return None;
+    }
+    let normalized_host_port = normalize_bracketed_non_ipv6_host(inner, trailing)?;
+    Some(format!(
+        "{scheme}{userinfo_prefix}{normalized_host_port}{path_and_more}"
+    ))
+}
+
+fn normalize_bracketed_non_ipv6_host(inner: &str, trailing: &str) -> Option<String> {
+    if !trailing.is_empty() && !trailing.starts_with(':') {
+        return None;
+    }
+    if trailing.is_empty() {
+        if let Some((host, port)) = inner.rsplit_once(':') {
+            if !host.contains(':') && port.parse::<u16>().is_ok() {
+                return Some(format!("{host}:{port}"));
+            }
+        }
+    }
+    Some(format!("{inner}{trailing}"))
 }
 
 fn canonical_host(host: &str) -> String {
@@ -695,13 +822,22 @@ fn canonical_host(host: &str) -> String {
 }
 
 fn scp_style_as_ssh_url(address: &str) -> Option<String> {
+    if address.contains("://") {
+        return None;
+    }
     let (user, rest) = address.split_once('@')?;
-    let host_end = match rest.strip_prefix('[') {
-        Some(bracketed) => bracketed.find(']')? + 2,
-        None => rest.find(':')?,
-    };
-    let (host, path) = rest.split_at(host_end);
-    let path = path.strip_prefix(':')?;
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inner = &after_open[..close];
+        let path = after_open[close + 1..].strip_prefix(':')?;
+        let host_port = if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{inner}]")
+        } else {
+            normalize_bracketed_non_ipv6_host(inner, "")?
+        };
+        return Some(format!("ssh://{user}@{host_port}/{path}"));
+    }
+    let (host, path) = rest.split_once(':')?;
     Some(format!("ssh://{user}@{host}/{path}"))
 }
 
