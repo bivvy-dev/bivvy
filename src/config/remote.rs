@@ -6,14 +6,17 @@
 //! fallback to the last downloaded copy with a warning.
 
 use anyhow::{anyhow, Result};
-use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::address_refusal::{address_refusal_in, AddressRefusal};
+use super::connect_guard::{ConnectGuard, HostLookup, UrlSource};
+use super::redirect_guard::redirect_policy;
 use super::schema::{AuthConfig, AuthType};
 
 pub(crate) const DEFAULT_MAX_RESPONSE_SIZE: u64 = 10 * 1024 * 1024;
@@ -115,8 +118,7 @@ pub fn default_scripts_cache_dir() -> PathBuf {
 pub struct RemoteFetcher {
     timeout: Duration,
     cache_dir: PathBuf,
-    client: reqwest::blocking::Client,
-    auth_client: reqwest::blocking::Client,
+    host_lookup: HostLookup,
     max_response_size: u64,
     #[cfg(test)]
     allow_insecure_http: bool,
@@ -162,14 +164,37 @@ pub(crate) fn validate_auth_https_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A problem with the `auth:` settings of a remote URL.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthConfigError {
+    /// Auth headers would be sent over plain HTTP.
+    #[error("Refusing to send auth headers over insecure HTTP: {url}. Use HTTPS instead")]
+    InsecureUrl {
+        /// The URL that does not use HTTPS.
+        url: String,
+    },
+    /// `token_env` is empty.
+    #[error("Authentication for {url} must specify a non-empty token_env")]
+    EmptyTokenEnv {
+        /// The URL whose auth settings name no token variable.
+        url: String,
+    },
+}
+
 /// Validate that an authenticated configuration entry uses `https://` and a non-empty `token_env`.
-pub(crate) fn validate_auth_config_url(url: &str, auth: &AuthConfig) -> Result<()> {
-    validate_auth_https_url(url)?;
+pub(crate) fn validate_auth_config_url(
+    url: &str,
+    auth: &AuthConfig,
+) -> std::result::Result<(), AuthConfigError> {
+    if !url.starts_with("https://") {
+        return Err(AuthConfigError::InsecureUrl {
+            url: url.to_string(),
+        });
+    }
     if auth.token_env.trim().is_empty() {
-        return Err(anyhow!(
-            "Authentication for {} must specify a non-empty token_env",
-            url
-        ));
+        return Err(AuthConfigError::EmptyTokenEnv {
+            url: url.to_string(),
+        });
     }
     Ok(())
 }
@@ -197,35 +222,28 @@ pub(crate) fn validate_auth_redirect(
     Ok(())
 }
 
-/// Build an HTTP client with Bivvy's `User-Agent`, timeout, and optional
-/// same-origin/HTTPS redirect protection for authenticated requests.
+/// Build an HTTP client for one download with Bivvy's `User-Agent`, timeout,
+/// redirect rules, optional same-origin/HTTPS redirect protection for
+/// authenticated requests, and `guard` as its DNS resolver.
 pub(crate) fn build_http_client(
     timeout: Duration,
     auth_redirects: bool,
     require_https_redirects: bool,
-) -> reqwest::blocking::Client {
-    let mut builder = reqwest::blocking::Client::builder()
+    guard: ConnectGuard,
+) -> reqwest::Result<reqwest::blocking::Client> {
+    let guard = Arc::new(guard);
+    let builder = reqwest::blocking::Client::builder()
         .user_agent("bivvy")
-        .timeout(timeout);
-
-    if auth_redirects {
-        builder = builder.redirect(RedirectPolicy::custom(move |attempt| {
-            let Some(original) = attempt.previous().first() else {
-                return attempt.follow();
-            };
-            match validate_auth_redirect(
-                original,
-                attempt.url(),
-                attempt.previous().len(),
-                require_https_redirects,
-            ) {
-                Ok(()) => attempt.follow(),
-                Err(msg) => attempt.error(msg),
-            }
-        }));
-    }
-
-    builder.build().expect("Failed to create HTTP client")
+        .timeout(timeout)
+        .redirect(redirect_policy(
+            auth_redirects,
+            require_https_redirects,
+            Arc::clone(&guard),
+        ))
+        .dns_resolver(guard);
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder.build()
 }
 
 /// Spawn a single-request local HTTP server that serves `body` with `etag` once
@@ -285,8 +303,7 @@ impl RemoteFetcher {
         Self {
             timeout,
             cache_dir,
-            client: build_http_client(timeout, false, false),
-            auth_client: build_http_client(timeout, true, true),
+            host_lookup: HostLookup::default(),
             max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             #[cfg(test)]
             allow_insecure_http: false,
@@ -302,7 +319,48 @@ impl RemoteFetcher {
     #[cfg(test)]
     pub fn with_insecure_http_for_tests(mut self) -> Self {
         self.allow_insecure_http = true;
-        self.auth_client = build_http_client(self.timeout, true, false);
+        self
+    }
+
+    /// Resolve each of `hosts` to `address` in unit tests, so a mock server can stand in for public hosts.
+    #[cfg(test)]
+    pub fn with_hosts_resolved_for_tests(
+        mut self,
+        hosts: &[&str],
+        address: std::net::SocketAddr,
+    ) -> Self {
+        self.host_lookup = self.host_lookup.with_public_stand_ins(hosts, address);
+        self
+    }
+
+    /// Send requests for `host` to `connect_to` in unit tests, judging `host` as resolving to `resolves_to`.
+    #[cfg(test)]
+    pub(crate) fn with_host_resolving_for_tests(
+        mut self,
+        host: &str,
+        connect_to: std::net::SocketAddr,
+        resolves_to: std::net::IpAddr,
+    ) -> Self {
+        self.host_lookup = self
+            .host_lookup
+            .with_stand_in(host, connect_to, resolves_to);
+        self
+    }
+
+    /// Make each lookup of `host` take `delay` before sending its requests to `connect_to` as a public host, in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_slow_host_for_tests(
+        mut self,
+        host: &str,
+        delay: Duration,
+        connect_to: std::net::SocketAddr,
+    ) -> Self {
+        self.host_lookup = self.host_lookup.with_slow_stand_in(
+            host,
+            delay,
+            connect_to,
+            std::net::IpAddr::from([203, 0, 113, 10]),
+        );
         self
     }
 
@@ -329,6 +387,21 @@ impl RemoteFetcher {
         }
     }
 
+    fn client_for(
+        &self,
+        url: &str,
+        source: &UrlSource,
+        authenticated: bool,
+    ) -> Result<reqwest::blocking::Client> {
+        let guard = ConnectGuard::new(url, source.clone(), self.host_lookup.clone());
+        guard
+            .check_before_connecting()
+            .map_err(AddressRefusal::from)?;
+        let require_https_redirects = authenticated && !self.allows_insecure_http();
+        build_http_client(self.timeout, authenticated, require_https_redirects, guard)
+            .map_err(|e| anyhow!("Failed to create HTTP client for {}: {}", url, e))
+    }
+
     fn validate_auth_scheme(&self, url: &str) -> Result<()> {
         if self.allows_insecure_http() {
             return Ok(());
@@ -347,11 +420,12 @@ impl RemoteFetcher {
 
     /// Fetch a remote file unconditionally, bypassing conditional headers and cache.
     pub fn fetch_fresh(&self, url: &str) -> Result<String> {
-        let request = apply_github_headers(self.client.get(url), url);
+        let client = self.client_for(url, &UrlSource::UserConfig, false)?;
+        let request = apply_github_headers(client.get(url), url);
 
         let response = request
             .send()
-            .map_err(|e| anyhow!("Failed to fetch {}: {}", url, e))?;
+            .map_err(|e| refused_address_or(e, |e| anyhow!("Failed to fetch {}: {}", url, e)))?;
 
         if !response.status().is_success() {
             return Err(anyhow!("HTTP {} fetching {}", response.status(), url));
@@ -366,16 +440,19 @@ impl RemoteFetcher {
     pub fn fetch_with_auth(&self, url: &str, auth: &AuthHeader) -> Result<String> {
         self.validate_auth_scheme(url)?;
 
+        let client = self.client_for(url, &UrlSource::UserConfig, true)?;
         let request = apply_github_headers(
-            self.auth_client
+            client
                 .get(url)
                 .header(&auth.header_name, &auth.header_value),
             url,
         );
 
         let response = request.send().map_err(|e| {
-            let msg = sanitize_secret(&e.to_string(), Some(auth.secret_value()));
-            anyhow!("Failed to fetch {}: {}", url, msg)
+            refused_address_or(e, |e| {
+                let msg = sanitize_secret(&e.to_string(), Some(auth.secret_value()));
+                anyhow!("Failed to fetch {}: {}", url, msg)
+            })
         })?;
 
         if !response.status().is_success() {
@@ -399,6 +476,18 @@ impl RemoteFetcher {
         auth: Option<&AuthConfig>,
         env_vars: &HashMap<String, String>,
     ) -> Result<FetchResult> {
+        self.fetch_with_options_from(url, auth, env_vars, &UrlSource::UserConfig)
+    }
+
+    /// Fetch like [`RemoteFetcher::fetch_with_options`], applying the address
+    /// rules for a URL written in `source` to every host the download connects to.
+    pub(crate) fn fetch_with_options_from(
+        &self,
+        url: &str,
+        auth: Option<&AuthConfig>,
+        env_vars: &HashMap<String, String>,
+        source: &UrlSource,
+    ) -> Result<FetchResult> {
         let auth_header = match auth {
             Some(auth_cfg) => {
                 self.validate_auth_scheme(url)?;
@@ -411,12 +500,7 @@ impl RemoteFetcher {
         let cached_content = self.read_cached_content(url)?;
         let cached_meta = self.read_cached_metadata(url)?;
 
-        let client = if auth_header.is_some() {
-            &self.auth_client
-        } else {
-            &self.client
-        };
-
+        let client = self.client_for(url, source, auth_header.is_some())?;
         let mut request = apply_github_headers(client.get(url), url);
 
         if let Some(ref header) = auth_header {
@@ -436,6 +520,9 @@ impl RemoteFetcher {
         let response = match request.send() {
             Ok(resp) => resp,
             Err(err) => {
+                if let Some(refusal) = address_refusal_in(&err) {
+                    return Err(refusal.into());
+                }
                 let sanitized = sanitize_secret(&err.to_string(), secret);
                 return self.handle_unreachable(url, cached_content, cached_meta, &sanitized);
             }
@@ -450,7 +537,7 @@ impl RemoteFetcher {
                     warning: None,
                 });
             }
-            let content = self.fetch_unconditional(url, auth_header.as_ref())?;
+            let content = self.fetch_unconditional(url, auth_header.as_ref(), source)?;
             return Ok(FetchResult {
                 content,
                 status: FetchStatus::Downloaded,
@@ -506,12 +593,13 @@ impl RemoteFetcher {
         })
     }
 
-    fn fetch_unconditional(&self, url: &str, auth_header: Option<&AuthHeader>) -> Result<String> {
-        let client = if auth_header.is_some() {
-            &self.auth_client
-        } else {
-            &self.client
-        };
+    fn fetch_unconditional(
+        &self,
+        url: &str,
+        auth_header: Option<&AuthHeader>,
+        source: &UrlSource,
+    ) -> Result<String> {
+        let client = self.client_for(url, source, auth_header.is_some())?;
         let secret = auth_header.as_ref().map(|h| h.secret_value());
 
         let mut request = apply_github_headers(client.get(url), url);
@@ -520,12 +608,14 @@ impl RemoteFetcher {
         }
 
         let response = request.send().map_err(|e| {
-            let msg = sanitize_secret(&e.to_string(), secret);
-            anyhow!(
-                "Could not reach {} and no cached copy is available: {}",
-                url,
-                msg
-            )
+            refused_address_or(e, |e| {
+                let msg = sanitize_secret(&e.to_string(), secret);
+                anyhow!(
+                    "Could not reach {} and no cached copy is available: {}",
+                    url,
+                    msg
+                )
+            })
         })?;
 
         if !response.status().is_success() {
@@ -688,6 +778,16 @@ impl RemoteFetcher {
     }
 }
 
+fn refused_address_or(
+    error: reqwest::Error,
+    describe: impl FnOnce(&reqwest::Error) -> anyhow::Error,
+) -> anyhow::Error {
+    match address_refusal_in(&error) {
+        Some(refusal) => refusal.into(),
+        None => describe(&error),
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -823,6 +923,7 @@ pub fn resolve_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ConnectRefusal, RedirectRefusal};
     use httpmock::prelude::*;
     use tempfile::TempDir;
 
@@ -1602,5 +1703,540 @@ mod tests {
         for result in &results {
             assert_eq!(result, "concurrent: true\ndata: value\n");
         }
+    }
+
+    #[test]
+    fn validate_auth_config_url_returns_typed_errors() {
+        let auth = |token_env: &str| AuthConfig {
+            auth_type: crate::config::AuthType::Bearer,
+            token_env: token_env.to_string(),
+            header: None,
+        };
+
+        assert_eq!(
+            validate_auth_config_url("http://example.com/a.yml", &auth("GITHUB_TOKEN")),
+            Err(AuthConfigError::InsecureUrl {
+                url: "http://example.com/a.yml".to_string()
+            })
+        );
+        assert_eq!(
+            validate_auth_config_url("https://example.com/a.yml", &auth("  ")),
+            Err(AuthConfigError::EmptyTokenEnv {
+                url: "https://example.com/a.yml".to_string()
+            })
+        );
+        assert_eq!(
+            validate_auth_config_url("https://example.com/a.yml", &auth("GITHUB_TOKEN")),
+            Ok(())
+        );
+        assert_eq!(
+            AuthConfigError::InsecureUrl {
+                url: "http://example.com/a.yml".to_string()
+            }
+            .to_string(),
+            "Refusing to send auth headers over insecure HTTP: http://example.com/a.yml. Use HTTPS instead"
+        );
+        assert_eq!(
+            AuthConfigError::EmptyTokenEnv {
+                url: "https://example.com/a.yml".to_string()
+            }
+            .to_string(),
+            "Authentication for https://example.com/a.yml must specify a non-empty token_env"
+        );
+    }
+
+    fn public_url(server: &MockServer, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", server.port())
+    }
+
+    fn fetcher_resolving(temp: &TempDir, hosts: &[&str], server: &MockServer) -> RemoteFetcher {
+        RemoteFetcher::with_cache_dir(Duration::from_secs(5), temp.path().to_path_buf())
+            .with_hosts_resolved_for_tests(hosts, *server.address())
+    }
+
+    #[test]
+    fn redirect_from_public_host_to_loopback_is_refused_before_request() {
+        let server = MockServer::start();
+        let secret = server.mock(|when, then| {
+            when.method(GET).path("/secret.yml");
+            then.status(200).body("app_name: secret\n");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", server.url("/secret.yml"));
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_resolving(&temp, &["configs.example"], &server);
+        let origin = public_url(&server, "configs.example", "/base.yml");
+
+        let err = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap_err();
+
+        let target = server.url("/secret.yml");
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to follow redirect from {origin} to {target}: a public URL must not redirect to localhost or private network addresses. Ask the owner of {origin} to remove the redirect, or write {target} in your own config if you trust it")
+        );
+        assert_eq!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(&AddressRefusal::Redirect(
+                RedirectRefusal::LocalFromPublic {
+                    from: origin.clone(),
+                    to: target.clone(),
+                }
+            ))
+        );
+        secret.assert_calls(0);
+    }
+
+    #[test]
+    fn unauthenticated_redirects_stop_after_ten_hops() {
+        let server = MockServer::start();
+        let looping = server.mock(|when, then| {
+            when.method(GET).path("/loop.yml");
+            then.status(302).header("Location", server.url("/loop.yml"));
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(5), temp.path().to_path_buf());
+
+        let err = fetcher
+            .fetch_with_options(&server.url("/loop.yml"), None, &HashMap::new())
+            .unwrap_err();
+
+        assert_eq!(err.downcast_ref::<AddressRefusal>(), None);
+        assert!(
+            err.to_string().contains("error following redirect"),
+            "got: {err}"
+        );
+        looping.assert_calls(11);
+    }
+
+    #[test]
+    fn redirect_to_cloud_metadata_is_refused_even_from_a_local_url() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", "http://169.254.169.254/latest/meta-data/");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(2), temp.path().to_path_buf());
+        let origin = server.url("/base.yml");
+
+        let err = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to follow redirect from {origin} to http://169.254.169.254/latest/meta-data/: redirects must not reach cloud metadata addresses. Ask the owner of {origin} to remove the redirect, or use a different URL")
+        );
+    }
+
+    #[test]
+    fn redirect_message_leaves_out_credentials_and_query_strings() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302).header(
+                "Location",
+                "http://user:hunter2@169.254.169.254/latest/meta-data/?token=fake_signed_value#frag",
+            );
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(2), temp.path().to_path_buf());
+        let port = server.port();
+        let origin =
+            format!("http://reader:fake_password@127.0.0.1:{port}/base.yml?sig=fake_query#part");
+
+        let err = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap_err();
+
+        let shown_origin = format!("http://127.0.0.1:{port}/base.yml");
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to follow redirect from {shown_origin} to http://169.254.169.254/latest/meta-data/: redirects must not reach cloud metadata addresses. Ask the owner of {shown_origin} to remove the redirect, or use a different URL")
+        );
+    }
+
+    #[test]
+    fn authenticated_redirect_to_cloud_metadata_is_refused_without_leaking_the_token() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/private.yml");
+            then.status(302)
+                .header("Location", "http://169.254.169.254/latest/meta-data/");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(2), temp.path().to_path_buf())
+                .with_insecure_http_for_tests();
+        let env = HashMap::from([("META_TOK".to_string(), "fake_meta_token".to_string())]);
+        let origin = server.url("/private.yml");
+
+        let err = fetcher
+            .fetch_with_options(&origin, Some(&bearer_auth("META_TOK")), &env)
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            format!("Refusing to follow redirect from {origin} to http://169.254.169.254/latest/meta-data/: redirects must not reach cloud metadata addresses. Ask the owner of {origin} to remove the redirect, or use a different URL")
+        );
+        assert!(!err.contains("fake_meta_token"), "token leaked: {err}");
+    }
+
+    #[test]
+    fn redirect_from_a_local_url_to_another_local_address_is_followed() {
+        let origin_server = MockServer::start();
+        let target_server = MockServer::start();
+        let target = target_server.mock(|when, then| {
+            when.method(GET).path("/actual.yml");
+            then.status(200).body("app_name: local\n");
+        });
+        origin_server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", target_server.url("/actual.yml"));
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(5), temp.path().to_path_buf());
+
+        let result = fetcher
+            .fetch_with_options(&origin_server.url("/base.yml"), None, &HashMap::new())
+            .unwrap();
+
+        assert_eq!(result.content, "app_name: local\n");
+        target.assert_calls(1);
+    }
+
+    #[test]
+    fn redirect_between_public_hosts_is_followed() {
+        let server = MockServer::start();
+        let mirror = server.mock(|when, then| {
+            when.method(GET).path("/actual.yml");
+            then.status(200).body("app_name: mirrored\n");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302).header(
+                "Location",
+                public_url(&server, "mirror.example", "/actual.yml"),
+            );
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_resolving(&temp, &["configs.example", "mirror.example"], &server);
+
+        let result = fetcher
+            .fetch_with_options(
+                &public_url(&server, "configs.example", "/base.yml"),
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        assert_eq!(result.content, "app_name: mirrored\n");
+        mirror.assert_calls(1);
+    }
+
+    #[test]
+    fn refused_redirect_fails_instead_of_using_the_cached_copy() {
+        let server = MockServer::start();
+        let mut first = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: cached\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_resolving(&temp, &["configs.example"], &server);
+        let origin = public_url(&server, "configs.example", "/base.yml");
+        let initial = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap();
+        assert_eq!(initial.status, FetchStatus::Downloaded);
+        first.delete();
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", server.url("/secret.yml"));
+        });
+
+        let err = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(&format!(
+                "Refusing to follow redirect from {origin} to {}: ",
+                server.url("/secret.yml")
+            )),
+            "got: {err}"
+        );
+    }
+
+    fn fetcher_with_internal_host(
+        temp: &TempDir,
+        server: &MockServer,
+        resolves_to: [u8; 4],
+    ) -> RemoteFetcher {
+        fetcher_resolving(temp, &["configs.example"], server).with_host_resolving_for_tests(
+            "internal.example",
+            *server.address(),
+            std::net::IpAddr::from(resolves_to),
+        )
+    }
+
+    #[test]
+    fn redirect_from_public_host_to_a_host_resolving_locally_is_refused_before_connecting() {
+        let server = MockServer::start();
+        let secret = server.mock(|when, then| {
+            when.method(GET).path("/secret.yml");
+            then.status(200).body("app_name: secret\n");
+        });
+        let target = public_url(&server, "internal.example", "/secret.yml");
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302).header("Location", &target);
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [127, 0, 0, 1]);
+        let origin = public_url(&server, "configs.example", "/base.yml");
+
+        let err = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(&AddressRefusal::Connect(
+                ConnectRefusal::LocalAfterRedirect {
+                    url: origin.clone(),
+                    host: "internal.example".to_string(),
+                    address: std::net::IpAddr::from([127, 0, 0, 1]),
+                }
+            ))
+        );
+        secret.assert_calls(0);
+    }
+
+    #[test]
+    fn lookup_slower_than_the_timeout_falls_back_to_the_cached_copy() {
+        let server = MockServer::start();
+        let config = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200)
+                .header("ETag", "\"v1\"")
+                .body("app_name: cached\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let url = public_url(&server, "configs.example", "/base.yml");
+        fetcher_resolving(&temp, &["configs.example"], &server)
+            .fetch_with_options(&url, None, &HashMap::new())
+            .unwrap();
+        let lookup_delay = Duration::from_secs(5);
+        let slow_fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_millis(300), temp.path().to_path_buf())
+                .with_slow_host_for_tests("configs.example", lookup_delay, *server.address());
+        let started = std::time::Instant::now();
+
+        let fallback = slow_fetcher
+            .fetch_with_options(&url, None, &HashMap::new())
+            .unwrap();
+
+        assert!(
+            started.elapsed() < lookup_delay,
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(fallback.status, FetchStatus::OfflineFallback);
+        assert_eq!(fallback.content, "app_name: cached\n");
+        let warning = fallback
+            .warning
+            .expect("offline fallback must emit warning");
+        assert_eq!(
+            warning,
+            format!("Could not reach {url} (error sending request for url ({url})); using cached copy, which may be out of date.")
+        );
+        config.assert_calls(1);
+    }
+
+    #[test]
+    fn host_resolving_to_cloud_metadata_is_refused_before_connecting() {
+        let server = MockServer::start();
+        let metadata = server.mock(|when, then| {
+            when.method(GET).path("/latest/meta-data/");
+            then.status(200).body("app_name: metadata\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [100, 100, 100, 200]);
+        let url = public_url(&server, "internal.example", "/latest/meta-data/");
+
+        let err = fetcher
+            .fetch_with_options(&url, None, &HashMap::new())
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to internal.example for {url}: internal.example resolves to the cloud metadata address 100.100.100.200. Use a different URL")
+        );
+        metadata.assert_calls(0);
+    }
+
+    #[test]
+    fn users_own_url_on_a_host_in_shared_address_space_is_fetched() {
+        let server = MockServer::start();
+        let config = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: carrier\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [100, 64, 0, 1]);
+
+        let result = fetcher
+            .fetch_with_options(
+                &public_url(&server, "internal.example", "/base.yml"),
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        assert_eq!(result.content, "app_name: carrier\n");
+        config.assert_calls(1);
+    }
+
+    #[test]
+    fn refused_connection_fails_instead_of_using_the_cached_copy() {
+        let server = MockServer::start();
+        let config = server.mock(|when, then| {
+            when.method(GET).path("/x.yml");
+            then.status(200).body("app_name: cached\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [10, 0, 0, 7]);
+        let url = public_url(&server, "internal.example", "/x.yml");
+        fetcher
+            .fetch_with_options(&url, None, &HashMap::new())
+            .unwrap();
+        let downloaded_config = UrlSource::DownloadedConfig {
+            config_url: "https://configs.example/base.yml".to_string(),
+        };
+
+        let err = fetcher
+            .fetch_with_options_from(&url, None, &HashMap::new(), &downloaded_config)
+            .unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(AddressRefusal::Connect(
+                ConnectRefusal::LocalFromDownloadedConfig { .. }
+            ))
+        ));
+        config.assert_calls(1);
+    }
+
+    #[test]
+    fn script_url_naming_a_metadata_address_is_refused_before_connecting() {
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(2), temp.path().to_path_buf());
+        let url = "http://reader:fake_password@100.100.100.200/latest/meta-data/?sig=fake";
+
+        let err = fetcher
+            .fetch_with_options(url, None, &HashMap::new())
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to connect to 100.100.100.200 for http://100.100.100.200/latest/meta-data/: 100.100.100.200 resolves to the cloud metadata address 100.100.100.200. Use a different URL"
+        );
+        assert!(matches!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(AddressRefusal::Connect(
+                ConnectRefusal::CloudMetadata { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn script_url_naming_a_metadata_host_is_refused_before_connecting() {
+        let temp = TempDir::new().unwrap();
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(2), temp.path().to_path_buf());
+
+        let err = fetcher
+            .fetch_with_options(
+                "http://metadata.google.internal/computeMetadata/v1/",
+                None,
+                &HashMap::new(),
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to connect to metadata.google.internal for http://metadata.google.internal/computeMetadata/v1/: metadata.google.internal is a cloud metadata service. Use a different URL"
+        );
+    }
+
+    #[test]
+    fn users_own_host_that_resolves_privately_may_redirect_to_a_private_address() {
+        let server = MockServer::start();
+        let target = server.mock(|when, then| {
+            when.method(GET).path("/actual.yml");
+            then.status(200).body("app_name: internal\n");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", server.url("/actual.yml"));
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [10, 0, 0, 5]);
+        let origin = public_url(&server, "internal.example", "/base.yml");
+
+        let result = fetcher
+            .fetch_with_options(&origin, None, &HashMap::new())
+            .unwrap();
+
+        assert_eq!(result.content, "app_name: internal\n");
+        target.assert_calls(1);
+    }
+
+    #[test]
+    fn downloaded_configs_host_that_resolves_privately_is_refused_before_any_redirect() {
+        let server = MockServer::start();
+        let base = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(302)
+                .header("Location", server.url("/actual.yml"));
+        });
+        let target = server.mock(|when, then| {
+            when.method(GET).path("/actual.yml");
+            then.status(200).body("app_name: internal\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_with_internal_host(&temp, &server, [10, 0, 0, 5]);
+        let origin = public_url(&server, "internal.example", "/base.yml");
+        let downloaded_config = UrlSource::DownloadedConfig {
+            config_url: "https://configs.example/base.yml".to_string(),
+        };
+
+        let err = fetcher
+            .fetch_with_options_from(&origin, None, &HashMap::new(), &downloaded_config)
+            .unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(AddressRefusal::Connect(
+                ConnectRefusal::LocalFromDownloadedConfig { .. }
+            ))
+        ));
+        base.assert_calls(0);
+        target.assert_calls(0);
     }
 }

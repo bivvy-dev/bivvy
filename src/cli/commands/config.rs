@@ -5,17 +5,19 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::ConfigArgs;
-use crate::config::{load_config_file, load_merged_config, ConfigPaths};
+use crate::config::{load_config_file, ConfigPaths, RemoteTrust};
 use crate::error::{BivvyError, Result};
 use crate::ui::{OutputMode, UserInterface};
 
 use super::dispatcher::{Command, CommandResult};
+use super::remote_config::load_merged_config_trusted;
 
 /// The config command implementation.
 pub struct ConfigCommand {
     project_root: PathBuf,
     args: ConfigArgs,
     config_override: Option<PathBuf>,
+    remote_trust: RemoteTrust,
 }
 
 impl ConfigCommand {
@@ -25,6 +27,7 @@ impl ConfigCommand {
             project_root: project_root.to_path_buf(),
             args,
             config_override: None,
+            remote_trust: RemoteTrust::default(),
         }
     }
 
@@ -32,6 +35,19 @@ impl ConfigCommand {
     pub fn with_config_override(mut self, config_override: Option<PathBuf>) -> Self {
         self.config_override = config_override;
         self
+    }
+
+    /// Set how remote `extends:` URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
+        self
+    }
+
+    fn load_merged(&self, ui: &mut dyn UserInterface) -> Result<crate::config::BivvyConfig> {
+        let trust = self
+            .remote_trust
+            .without_prompt_when(self.args.json || !ui.is_interactive());
+        load_merged_config_trusted(&self.project_root, &trust, ui, !self.args.json)
     }
 
     /// Get the project root path.
@@ -49,11 +65,10 @@ impl Command for ConfigCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
         let paths = ConfigPaths::discover(&self.project_root);
 
-        // Load configuration: override path, merged (all sources), or project-only
         let config = if let Some(ref override_path) = self.config_override {
             load_config_file(override_path)?
         } else if self.args.merged {
-            match load_merged_config(&self.project_root) {
+            match self.load_merged(ui) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
@@ -62,7 +77,6 @@ impl Command for ConfigCommand {
                 Err(e) => return Err(e),
             }
         } else {
-            // Load only the project config (.bivvy/config.yml) without merging
             match &paths.project {
                 Some(project_path) => load_config_file(project_path)?,
                 None => {
@@ -72,12 +86,10 @@ impl Command for ConfigCommand {
             }
         };
 
-        // Apply config default_output when no CLI flag was explicitly set
         if ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
-        // Show config file path(s)
         if self.args.merged {
             let existing: Vec<_> = paths.all_existing();
             if !existing.is_empty() {
@@ -91,13 +103,11 @@ impl Command for ConfigCommand {
             ui.message("");
         }
 
-        // Output format
         if self.args.json {
             let json =
                 serde_json::to_string_pretty(&config).map_err(|e| BivvyError::Other(e.into()))?;
             ui.message(&json);
         } else {
-            // --yaml or default: output as YAML
             let yaml = serde_yaml::to_string(&config).map_err(|e| BivvyError::Other(e.into()))?;
             ui.message(&yaml);
         }
@@ -231,5 +241,42 @@ workflows:
         let result = cmd.execute(&mut ui).unwrap();
 
         assert!(result.success);
+    }
+
+    #[test]
+    fn config_merged_refuses_untrusted_extends_without_downloading() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: Base\n");
+        });
+        let url = server.url("/base.yml");
+        let temp = setup_project(&format!(
+            "app_name: Test\nextends:\n  - url: {url}\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n"
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let trust = crate::config::RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let cmd = ConfigCommand::new(
+            temp.path(),
+            ConfigArgs {
+                merged: true,
+                ..Default::default()
+            },
+        )
+        .with_remote_trust(trust);
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(
+            matches!(result, Err(BivvyError::UntrustedUrl { url: ref refused, .. }) if *refused == url),
+            "expected UntrustedUrl for {url}"
+        );
+        mock.assert_calls(0);
     }
 }

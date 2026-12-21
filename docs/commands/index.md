@@ -41,7 +41,7 @@ These flags work with all commands:
 | `--config` | `-c` | Path to config file |
 | `--project` | `-p` | Project root path |
 | `--debug` | | Enable debug logging |
-| `--trust` | | Trust remote config and script URLs without prompting |
+| `--trust` | | Approve new remote config, script, and template source URLs without prompting, and remember them |
 
 ## Output Modes
 

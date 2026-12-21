@@ -40,10 +40,6 @@ impl LintRule for UnusedTemplateSourceRule {
             return Vec::new();
         }
 
-        // Collect the prefixes of every step's `template:` field. We use
-        // the part before the first '/' (the source-name prefix) so a
-        // step with template `acme/postgres` is recognized as using a
-        // source whose name starts with `acme`.
         let used_prefixes: std::collections::HashSet<String> = config
             .steps
             .values()
@@ -85,9 +81,7 @@ impl LintRule for UnusedTemplateSourceRule {
 /// Picks the last path segment, stripping trailing `.git` if present.
 /// For URLs without a path (e.g. `https://example.com`) returns the host.
 fn derive_source_name(url: &str) -> String {
-    // Strip scheme.
     let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    // Drop everything before host (handle `git@host:path` forms too).
     let after_host = without_scheme
         .split_once(':')
         .map(|(_, rest)| rest)
@@ -108,6 +102,7 @@ fn derive_source_name(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connect_guard::UrlSource;
     use crate::config::{ExecutionConfig, StepConfig, TemplateSource};
     use std::collections::HashMap;
 
@@ -129,6 +124,7 @@ mod tests {
             timeout: 10,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }
     }
 

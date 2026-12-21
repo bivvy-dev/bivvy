@@ -22,7 +22,7 @@ use crate::steps::{ResolvedStep, StepResult};
 use crate::ui::theme::BivvyTheme;
 
 use super::decision::{
-    effective_after_always, effective_requires_passed, effective_reuse_recorded_result,
+    effective_after_always, effective_recorded_result_reuse, effective_requires_passed,
 };
 use super::json_report::{
     build_json_secret_masker, format_utc_millis, BlockReasonKind, PlannedAction, StepJsonStatus,
@@ -295,12 +295,13 @@ impl<'a> WorkflowRunner<'a> {
                 },
                 &mut self.tree_result_store,
             );
-            let step_reuse_recorded = effective_reuse_recorded_result(
+            let step_reuse_recorded = effective_recorded_result_reuse(
                 step,
                 step_name,
                 &effective_overrides,
                 self.config.settings.defaults.reuse_recorded_result,
                 self.config.settings.state.is_tree_mode(),
+                options.fresh,
             );
             let prepared_tree = tree_session.as_ref().and_then(|session| {
                 session.prepare_step(

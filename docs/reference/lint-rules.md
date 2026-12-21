@@ -364,7 +364,7 @@ steps:
 
 Detects deprecated YAML field names and `type:` values. Because old field
 names have been removed from the typed schema, serde would silently ignore
-them — this rule scans the raw YAML text so renamed fields do not become
+them. This rule scans the raw YAML text so renamed fields do not become
 silent no-ops.
 
 **Detected fields:**
@@ -377,7 +377,7 @@ silent no-ops.
 | `type: command_succeeds` | `type: execution` |
 | `watches:` | `check: { type: change, target: ... }` |
 | `prompt_if_complete:` | `prompt_on_rerun:` |
-| `log_path:` (in output settings) | Removed — JSONL logs are written to `~/.bivvy/logs/` automatically |
+| `log_path:` (in output settings) | Removed. JSONL logs are written to `~/.bivvy/logs/` automatically |
 
 **Example - Invalid:**
 ```yaml
@@ -666,10 +666,11 @@ Good: define `setup` in exactly one file, or rename one of them.
 
 ### `unused-step` (hint)
 
-What it catches: a step defined in `steps:` that is not reached by
-any workflow — directly through a `steps:` list, transitively through
-`depends_on`, or via `force:` / `overrides:` on a workflow. Skipped
-when no workflows are defined.
+What it catches: a step defined in `steps:` that no workflow uses. A
+step counts as used when a workflow lists it in `steps:`, reaches it
+through an included workflow (`- workflow: <name>`), reaches it through
+`depends_on`, or names it in `force:` or `overrides:`. Skipped when no
+workflows are defined.
 
 Bad:
 ```yaml
@@ -691,7 +692,7 @@ Good: reference `orphan` from a workflow or remove the step.
 
 What it catches: a `template_sources:` entry whose name (last URL
 path segment, sans `.git`) doesn't match the prefix of any step's
-`template:` field. The heuristic is permissive — the rule is
+`template:` field. The heuristic is permissive, and the rule is
 informational only.
 
 Bad:
@@ -732,15 +733,17 @@ Good: reference `staging` from a step's `only_environments`, set
 ### `interpolation-syntax-error` (error)
 
 What it catches: malformed `${...}` interpolation in any
-string-valued config field. Subsumes the proposed
-`var-references-undefined-var` rule. Specifically reports:
+string-valued config field. Specifically reports:
 
 - Unterminated `${...` (no closing brace)
 - Empty references `${}`
 - Dotted references in unknown namespaces (e.g. `${unknown.foo}`)
-- Keys missing in known namespaces (`vars`, `secrets`, `prompts`)
+- Keys missing in known namespaces (`vars`, `secrets`, `scripts`, `prompts`)
 - Flat references that don't resolve to any var, secret, prompt,
   built-in, or env-var-shaped name (uppercase + underscores)
+
+`${scripts_dir}` is a built-in name. A `${scripts.<key>}` reference must
+match a key under `scripts:`.
 
 Bad:
 ```yaml
@@ -812,6 +815,39 @@ deliberately.
 
 ---
 
+### timeout-format
+
+**Severity:** Error
+**Auto-fix:** No
+
+Checks that every `timeout` and `no_output_timeout` value is a valid
+time. This covers `settings.defaults`, steps, environment overrides, and
+workflow overrides.
+
+**Checks:**
+- The value is whole seconds, or a number followed by `ms`, `s`, `m`, `h`, or `d`
+- `0`, `none`, and `off` are accepted and turn the limit off
+
+**Example - Invalid:**
+```yaml
+steps:
+  test:
+    command: cargo test
+    timeout: "5mm"
+```
+
+**Example - Valid:**
+```yaml
+steps:
+  test:
+    command: cargo test
+    timeout: "5m"
+```
+
+See [Timeouts and No-Output Watchdog](../configuration/steps.md#timeouts-and-no-output-watchdog).
+
+---
+
 ### workflow-cycle
 
 **Severity:** Error
@@ -878,6 +914,9 @@ Validates `settings.run_slots` fields before a run starts.
 - `disk.min_free` parses as a valid byte size
 - `load.max` is a positive finite number
 
+`bivvy run` also refuses to start with these errors and exits with code `2`.
+See [Machine-Wide Run Slots and Resource Checks](../configuration/settings.md#machine-wide-run-slots-and-resource-checks).
+
 **Example - Invalid:**
 ```yaml
 settings:
@@ -919,6 +958,14 @@ Validates `settings.state` and step `input_files` glob patterns.
 - Entries in `settings.state.key.env` and `settings.state.key.commands` are not empty (Error)
 - Patterns in `input_files` (on steps, environment overrides, and workflow overrides) are not empty and not a bare `!` (Error)
 - Warns if `input_files`, `requires_passed`, `reuse_recorded_result: true`, or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
+
+`bivvy run` also refuses to start when any of the errors above are
+present, and exits with code `2`.
+
+The warning matters for `requires_passed`: in `folder` mode, a step with
+`requires_passed` is blocked on every run and Bivvy exits with code `6`.
+See [Tree-Keyed State and Shared Baselines](../configuration/settings.md#tree-keyed-state-and-shared-baselines)
+and [Input Files](../configuration/steps.md#input-files-input_files).
 
 **Example - Invalid:**
 ```yaml
@@ -962,6 +1009,9 @@ Validates `requires_passed` declarations across steps, environment overrides, an
 - A step does not list itself in `requires_passed` (Error)
 - No circular dependencies exist across `requires_passed` and `depends_on` (Error)
 
+`bivvy run` also refuses to start with these errors and exits with code `2`.
+See [Requiring Passed Steps Across Runs](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed).
+
 **Example - Invalid:**
 ```yaml
 steps:
@@ -981,6 +1031,144 @@ steps:
   test:
     command: "cargo test"
     requires_passed: [lint]
+```
+
+---
+
+### invalid-script
+
+**Severity:** Error
+**Auto-fix:** No
+
+Validates the keys and URLs under `scripts:`.
+
+**Checks:**
+- A script key is not empty (Error)
+- A script key uses forward slashes and has no backslashes (Error)
+- A script key does not start or end with `/` (Error)
+- A script key does not use `.` or `..` as a folder name (Error)
+- A script URL is not empty and starts with `http://` or `https://` (Error)
+- A script URL does not point at a cloud metadata address, such as `169.254.169.254`, `100.100.100.200`, or `metadata.google.internal` (Error)
+
+`bivvy run` also refuses to start when any of these errors are
+present, before it downloads anything, and exits with code `2`.
+See [`scripts:`](../configuration/index.md#scripts).
+
+**Example - Invalid:**
+```yaml
+scripts:
+  ../gate.sh:
+    url: ftp://example.com/gate.sh
+```
+
+**Example - Valid:**
+```yaml
+scripts:
+  gate/gate.sh:
+    url: https://example.com/gate.sh
+```
+
+---
+
+### invalid-extends-url
+
+**Severity:** Error
+**Auto-fix:** No
+
+Validates the URLs under `extends:`.
+
+**Checks:**
+- An `extends:` URL is not empty (Error)
+- An `extends:` URL starts with `http://` or `https://` (Error)
+- An `extends:` URL does not point at a cloud metadata address, such as `169.254.169.254`, `100.100.100.200`, or `metadata.google.internal` (Error)
+
+`bivvy run` also refuses to start when any of these errors are
+present, before it downloads anything, and exits with code `2`.
+
+URLs in your own config files can point at `localhost` and private network
+addresses. When a downloaded config names one of these addresses, Bivvy
+refuses it while loading, and `bivvy lint --all` and `bivvy run` stop with
+exit code `2`. See
+[Addresses Bivvy refuses](../configuration/index.md#addresses-bivvy-refuses).
+
+**Example - Invalid:**
+```yaml
+extends:
+  - url: http://169.254.169.254/latest/config.yml
+```
+
+**Example - Valid:**
+```yaml
+extends:
+  - url: https://example.com/team-base.yml
+```
+
+---
+
+### insecure-auth-url
+
+**Severity:** Error
+**Auto-fix:** No
+
+Makes sure tokens are never sent over plain HTTP. Git sources ignore `auth:`, so this rule skips them.
+
+**Checks:**
+- A URL under `scripts:`, `extends:`, or an HTTP `template_sources:` entry that has an `auth:` block starts with `https://` (Error)
+
+`bivvy run` also refuses to start when any of these errors are
+present, before it downloads anything, and exits with code `2`.
+See [Authentication](../templates/remote-sources.md#authentication).
+
+**Example - Invalid:**
+```yaml
+extends:
+  - url: http://example.com/team-base.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+```
+
+**Example - Valid:**
+```yaml
+extends:
+  - url: https://example.com/team-base.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+```
+
+---
+
+### invalid-auth
+
+**Severity:** Error
+**Auto-fix:** No
+
+Validates `auth:` blocks under `scripts:`, `extends:`, and HTTP `template_sources:` entries. Git sources ignore `auth:`, so this rule skips them.
+
+**Checks:**
+- `token_env` names an environment variable and is not empty or only spaces (Error)
+
+`bivvy run` also refuses to start when any of these errors are
+present, before it downloads anything, and exits with code `2`.
+See [Sign in to a private GitHub repository](../configuration/index.md#sign-in-to-a-private-github-repository).
+
+**Example - Invalid:**
+```yaml
+template_sources:
+  - url: https://example.com/templates.yml
+    auth:
+      type: bearer
+      token_env: ""
+```
+
+**Example - Valid:**
+```yaml
+template_sources:
+  - url: https://example.com/templates.yml
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
 ```
 
 ---

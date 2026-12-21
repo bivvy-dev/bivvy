@@ -49,7 +49,7 @@ bivvy add pre-commit --no-workflow
 5. Adds the step to the specified workflow's step list
 6. Preserves all existing comments and formatting
 
-`bivvy add` only edits `.bivvy/config.yml`, so it uses a project-only loader — `~/.bivvy/`, remote `extends:` URLs, split files, and `.bivvy/config.local.yml` are not consulted when validating the new step name.
+`bivvy add` only edits `.bivvy/config.yml`, so it checks the new step name against that file alone. To find the template, it loads the full merged config, including remote `extends:` and `template_sources:` URLs. Bivvy asks you to approve each new remote URL before it downloads it. When no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
 
 The generated step block matches the format from `bivvy init` — a template reference with commented-out details:
 
@@ -128,6 +128,7 @@ bivvy add rails-db
 | "No configuration found" | No `.bivvy/config.yml` exists — run `bivvy init` first |
 | "Unknown template" | The template name doesn't match any built-in, local, or remote template |
 | "Step already exists" | A step with that name already exists — use `--as` to pick a different name |
+| "Untrusted remote ... URL" | A new remote URL was not approved - pass `--trust` to approve it |
 
 ## See Also
 

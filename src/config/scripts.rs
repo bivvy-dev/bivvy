@@ -14,8 +14,10 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 
+use super::address_refusal::AddressRefusal;
+use super::connect_guard::check_written_url;
 use super::interpolation::InterpolationContext;
-use super::remote::{validate_auth_config_url, RemoteFetcher};
+use super::remote::RemoteFetcher;
 use super::schema::ScriptConfig;
 
 static MATERIALIZE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -111,37 +113,6 @@ pub fn validate_script_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a map of script definitions for key safety, URL schemes, and auth rules.
-pub fn validate_script_configs(scripts: &HashMap<String, ScriptConfig>) -> Vec<String> {
-    let mut errors = Vec::new();
-    let mut keys: Vec<&String> = scripts.keys().collect();
-    keys.sort();
-
-    for key in keys {
-        if let Err(err) = validate_script_key(key) {
-            errors.push(err.to_string());
-        }
-        let cfg = &scripts[key];
-        if cfg.url.is_empty() {
-            errors.push(format!("Script '{}' URL cannot be empty", key));
-            continue;
-        }
-        if !cfg.url.starts_with("http://") && !cfg.url.starts_with("https://") {
-            errors.push(format!(
-                "Script '{}' URL must be HTTP/HTTPS: {}",
-                key, cfg.url
-            ));
-        }
-        if let Some(ref auth) = cfg.auth {
-            if let Err(err) = validate_auth_config_url(&cfg.url, auth) {
-                errors.push(format!("Script '{}': {}", key, err));
-            }
-        }
-    }
-
-    errors
-}
-
 /// Fetches and materializes remote scripts defined in configuration.
 pub struct ScriptResolver {
     fetcher: RemoteFetcher,
@@ -187,6 +158,7 @@ impl ScriptResolver {
 
         for key in &keys {
             validate_script_key(key)?;
+            refuse_written_address(&scripts[*key])?;
         }
 
         let dir = self.materialized_dir(&keys, scripts);
@@ -199,10 +171,11 @@ impl ScriptResolver {
             let script_cfg = &scripts[key];
             trust_check(&script_cfg.url)?;
 
-            let result = self.fetcher.fetch_with_options(
+            let result = self.fetcher.fetch_with_options_from(
                 &script_cfg.url,
                 script_cfg.auth.as_ref(),
                 &self.env_vars,
+                &script_cfg.origin,
             )?;
             if let Some(warning) = result.warning {
                 warnings.push(warning);
@@ -253,6 +226,11 @@ impl Default for ScriptResolver {
     }
 }
 
+fn refuse_written_address(script: &ScriptConfig) -> Result<()> {
+    check_written_url(&script.url, &script.origin).map_err(AddressRefusal::from)?;
+    Ok(())
+}
+
 fn write_script_atomically(target: &Path, content: &[u8], executable: bool) -> Result<()> {
     let parent = target
         .parent()
@@ -293,8 +271,11 @@ fn ensure_script_permissions(_path: &Path, _executable: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connect_guard::UrlSource;
     use crate::config::schema::{AuthConfig, AuthType};
+    use crate::config::{AddressRefusal, ConnectRefusal};
     use httpmock::prelude::*;
+    use std::net::IpAddr;
     use tempfile::TempDir;
 
     fn script_cfg(url: String, auth: Option<AuthConfig>, executable: bool) -> ScriptConfig {
@@ -302,6 +283,7 @@ mod tests {
             url,
             auth,
             executable,
+            origin: UrlSource::UserConfig,
         }
     }
 
@@ -321,54 +303,6 @@ mod tests {
         assert!(validate_script_key("./local.sh").is_err());
         assert!(validate_script_key("dir\\file.sh").is_err());
         assert!(validate_script_key("trailing/").is_err());
-    }
-
-    #[test]
-    fn validate_script_configs_catches_all_invalid_cases() {
-        let mut scripts = HashMap::new();
-        scripts.insert(
-            "plain.sh".to_string(),
-            script_cfg(
-                "http://example.com/gate.sh".to_string(),
-                Some(AuthConfig {
-                    auth_type: AuthType::Bearer,
-                    token_env: "GITHUB_TOKEN".to_string(),
-                    header: None,
-                }),
-                true,
-            ),
-        );
-        scripts.insert(
-            "empty.sh".to_string(),
-            script_cfg(String::new(), None, true),
-        );
-        scripts.insert(
-            "badscheme.sh".to_string(),
-            script_cfg("ftp://example.com/a.sh".to_string(), None, true),
-        );
-        scripts.insert(
-            "emptyenv.sh".to_string(),
-            script_cfg(
-                "https://example.com/a.sh".to_string(),
-                Some(AuthConfig {
-                    auth_type: AuthType::Bearer,
-                    token_env: "   ".to_string(),
-                    header: None,
-                }),
-                true,
-            ),
-        );
-        scripts.insert(
-            "../bad.sh".to_string(),
-            script_cfg("https://example.com/a.sh".to_string(), None, true),
-        );
-
-        let errors = validate_script_configs(&scripts);
-        assert!(errors.iter().any(|e| e.contains("insecure HTTP")));
-        assert!(errors.iter().any(|e| e.contains("cannot be empty")));
-        assert!(errors.iter().any(|e| e.contains("HTTP/HTTPS")));
-        assert!(errors.iter().any(|e| e.contains("token_env")));
-        assert!(errors.iter().any(|e| e.contains("safe relative path")));
     }
 
     #[test]
@@ -755,5 +689,120 @@ mod tests {
         );
         shared_304.assert_calls(1);
         extra_304.assert_calls(1);
+    }
+
+    const DOWNLOADED_CONFIG_URL: &str = "https://configs.example/base.yml";
+
+    fn named_by_downloaded_config(mut script: ScriptConfig) -> ScriptConfig {
+        script.origin = UrlSource::DownloadedConfig {
+            config_url: DOWNLOADED_CONFIG_URL.to_string(),
+        };
+        script
+    }
+
+    fn served_gate_script(server: &MockServer) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(GET).path("/gate.sh");
+            then.status(200).body("git --version\n");
+        })
+    }
+
+    fn resolver_with_internal_host(temp: &TempDir, server: &MockServer) -> ScriptResolver {
+        let fetcher =
+            RemoteFetcher::with_cache_dir(Duration::from_secs(5), temp.path().join("cache"))
+                .with_host_resolving_for_tests(
+                    "internal.example",
+                    *server.address(),
+                    IpAddr::from([127, 0, 0, 1]),
+                );
+        ScriptResolver::with_fetcher(fetcher)
+    }
+
+    #[test]
+    fn script_on_loopback_named_by_downloaded_config_is_refused_before_trust_check() {
+        let server = MockServer::start();
+        let mock = served_gate_script(&server);
+        let temp = TempDir::new().unwrap();
+        let resolver = ScriptResolver::with_fetcher(RemoteFetcher::with_cache_dir(
+            Duration::from_secs(5),
+            temp.path().join("cache"),
+        ));
+        let url = server.url("/gate.sh");
+        let scripts = HashMap::from([(
+            "gate.sh".to_string(),
+            named_by_downloaded_config(script_cfg(url.clone(), None, true)),
+        )]);
+        let mut trust_checked = false;
+
+        let err = resolver
+            .resolve_with_trust(&scripts, &mut |_| {
+                trust_checked = true;
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(&AddressRefusal::Connect(
+                ConnectRefusal::LocalFromDownloadedConfig {
+                    url,
+                    host: "127.0.0.1".to_string(),
+                    address: IpAddr::from([127, 0, 0, 1]),
+                    config_url: DOWNLOADED_CONFIG_URL.to_string(),
+                }
+            ))
+        );
+        assert!(!trust_checked);
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn script_named_by_downloaded_config_resolving_to_loopback_is_refused_before_connecting() {
+        let server = MockServer::start();
+        let mock = served_gate_script(&server);
+        let temp = TempDir::new().unwrap();
+        let resolver = resolver_with_internal_host(&temp, &server);
+        let url = format!("http://internal.example:{}/gate.sh", server.port());
+        let scripts = HashMap::from([(
+            "gate.sh".to_string(),
+            named_by_downloaded_config(script_cfg(url.clone(), None, true)),
+        )]);
+
+        let err = resolver
+            .resolve_with_trust(&scripts, &mut |_| Ok(()))
+            .unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<AddressRefusal>(),
+            Some(&AddressRefusal::Connect(
+                ConnectRefusal::LocalFromDownloadedConfig {
+                    url,
+                    host: "internal.example".to_string(),
+                    address: IpAddr::from([127, 0, 0, 1]),
+                    config_url: DOWNLOADED_CONFIG_URL.to_string(),
+                }
+            ))
+        );
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn script_in_users_config_resolving_to_loopback_is_fetched() {
+        let server = MockServer::start();
+        let mock = served_gate_script(&server);
+        let temp = TempDir::new().unwrap();
+        let resolver = resolver_with_internal_host(&temp, &server);
+        let url = format!("http://internal.example:{}/gate.sh", server.port());
+        let scripts = HashMap::from([("gate.sh".to_string(), script_cfg(url, None, true))]);
+
+        let materialized = resolver
+            .resolve_with_trust(&scripts, &mut |_| Ok(()))
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&materialized.paths["gate.sh"]).unwrap(),
+            "git --version\n"
+        );
+        mock.assert_calls(1);
     }
 }

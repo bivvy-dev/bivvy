@@ -4,6 +4,7 @@
 //! the YAML configuration file format.
 
 use crate::checks::{Check, SatisfactionCondition};
+use crate::config::connect_guard::UrlSource;
 use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
 use crate::config::state::{RequiresPassedConfig, StateSettings};
 use schemars::JsonSchema;
@@ -152,6 +153,25 @@ fn any_value_map_schema(_: &mut schemars::generate::SchemaGenerator) -> schemars
         serde_json::Value::Bool(true),
     );
     map.into()
+}
+
+fn accept_weight_alias(schema: &mut schemars::Schema) {
+    let properties = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("schema with a slot_weight field has properties");
+    let mut weight = properties
+        .get("slot_weight")
+        .cloned()
+        .expect("schema lists slot_weight");
+    weight
+        .as_object_mut()
+        .expect("slot_weight schema is an object")
+        .insert(
+            "description".to_string(),
+            serde_json::Value::String("Another name for `slot_weight`.".to_string()),
+        );
+    properties.insert("weight".to_string(), weight);
 }
 
 /// Root configuration structure for bivvy.yml
@@ -622,6 +642,7 @@ pub struct EnvironmentVarsConfig {
 /// Fields controlling step lifecycle behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(transform = accept_weight_alias)]
 pub struct BehaviorConfig {
     /// Whether user can skip this step via `--skip` on the CLI.
     /// Does NOT trigger interactive prompts — use `confirm` for that.
@@ -1076,6 +1097,7 @@ pub struct WorkflowFile {
 /// Per-step overrides within a workflow
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = accept_weight_alias)]
 pub struct StepOverride {
     /// Skip prompts, just run
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1198,6 +1220,10 @@ pub struct TemplateSource {
 
     /// Authentication configuration
     pub auth: Option<AuthConfig>,
+
+    /// Where this entry was written, recorded while `extends:` is resolved.
+    #[serde(skip)]
+    pub(crate) origin: UrlSource,
 }
 
 impl TemplateSource {
@@ -1307,6 +1333,10 @@ pub struct ScriptConfig {
     /// Whether to mark the fetched script executable on Unix (defaults to true)
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub executable: bool,
+
+    /// Where this entry was written, recorded while `extends:` is resolved.
+    #[serde(skip)]
+    pub(crate) origin: UrlSource,
 }
 
 /// Secret configuration
@@ -1416,6 +1446,7 @@ pub struct EnvironmentDetectRule {
 /// `Some(val)` = set/override, `None` = remove the key from the base env.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = accept_weight_alias)]
 pub struct StepEnvironmentOverride {
     /// Override step title
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1545,7 +1576,6 @@ impl BivvyConfig {
                     step_name
                 ));
 
-                // Convert each watch path into a change check
                 let change_checks: Vec<Check> = step
                     .watches
                     .drain(..)
@@ -1563,7 +1593,6 @@ impl BivvyConfig {
                     })
                     .collect();
 
-                // Merge into existing checks
                 step.execution.checks.extend(change_checks);
             }
         }
@@ -1764,6 +1793,7 @@ template_sources:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         };
         assert_eq!(source.effective_kind(), TemplateSourceKind::Git);
     }
@@ -1779,6 +1809,7 @@ template_sources:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         };
         assert_eq!(source.effective_kind(), TemplateSourceKind::Git);
     }
@@ -1812,9 +1843,6 @@ settings:
     output: verbose
 "#;
         let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
-        // `logging` is a real field; `log_path` was removed and is now captured
-        // as an unknown field rather than silently dropped. The config still
-        // loads and real fields still work.
         assert!(config.settings.logging.logging);
         assert_eq!(config.settings.defaults.output, OutputMode::Verbose);
         assert_eq!(config.settings.unknown_field_keys(), vec!["log_path"]);
@@ -1828,15 +1856,12 @@ settings:
   max_parallel: 8
 "#;
         let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
-        // The typo lands in `unknown`; the correctly-spelled field still parses.
         assert_eq!(config.settings.unknown_field_keys(), vec!["paralel"]);
         assert_eq!(config.settings.execution.max_parallel, 8);
     }
 
     #[test]
     fn known_settings_fields_are_not_unknown() {
-        // At least one field from every flattened sub-struct, to prove the
-        // catch-all never steals a real key.
         let yaml = r#"
 settings:
   # LoggingSettings
@@ -1874,10 +1899,6 @@ settings:
 
     #[test]
     fn unknown_field_nested_under_settings_defaults_still_hard_errors() {
-        // `DefaultsSettings` is a non-flattened struct with serde
-        // `deny_unknown_fields`, so a typo under `settings.defaults` is a hard
-        // parse error (pre-existing behavior), unlike direct `settings:`/step
-        // keys which are captured and warned about.
         let yaml = r#"
 settings:
   defaults:
@@ -1905,8 +1926,6 @@ steps:
 
     #[test]
     fn step_aliases_are_not_unknown() {
-        // `completed_check` (alias for `check`) and `requires` (alias for
-        // `tools`) must be consumed, not flagged as unknown.
         let yaml = r#"
 steps:
   deps:
@@ -2290,11 +2309,9 @@ workflows:
 
         let yaml = serde_yaml::to_string(&config).unwrap();
 
-        // Should include explicitly set fields
         assert!(yaml.contains("app_name"));
         assert!(yaml.contains("command"));
 
-        // Should NOT include default/empty fields
         assert!(
             !yaml.contains("template_sources"),
             "empty template_sources should be omitted"
@@ -2950,7 +2967,6 @@ steps:
             command: "echo hello"
         "#;
         let config: StepConfig = serde_yaml::from_str(yaml).unwrap();
-        // Empty means "run in all environments"
         assert!(config.scoping.only_environments.is_empty());
     }
 
@@ -2999,8 +3015,6 @@ steps:
         }
     }
 
-    // --- 7A: Schema override parsing tests ---
-
     #[test]
     fn environment_override_depends_on_parses() {
         let yaml = r#"
@@ -3018,8 +3032,6 @@ steps:
         let o: StepEnvironmentOverride = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(o.title, Some("CI Title".to_string()));
     }
-
-    // --- Vars parsing tests ---
 
     #[test]
     fn parses_static_var() {
@@ -3080,8 +3092,6 @@ vars:
         let yaml = serde_yaml::to_string(&config).unwrap();
         assert!(!yaml.contains("vars"), "empty vars should be omitted");
     }
-
-    // --- Precondition parsing tests ---
 
     #[test]
     fn parses_precondition_execution() {
@@ -3164,8 +3174,6 @@ steps:
         assert_eq!(o.command, Some("".to_string()));
     }
 
-    // --- Backward compatibility tests ---
-
     #[test]
     fn completed_check_alias_parses_as_check() {
         let yaml = r#"
@@ -3234,7 +3242,6 @@ steps:
         assert_eq!(step.execution.checks.len(), 2);
         assert!(step.watches.is_empty());
 
-        // Verify the checks are change-type with the right targets
         for (i, expected_target) in ["Cargo.toml", "Cargo.lock"].iter().enumerate() {
             match &step.execution.checks[i] {
                 Check::Change { target, .. } => assert_eq!(target, expected_target),

@@ -3,15 +3,18 @@
 //! Resolution order (first match wins):
 //! 1. Project-local (.bivvy/templates/)
 //! 2. User-local (~/.bivvy/templates/)
-//! 3. Remote (by priority) - TODO in M11
+//! 3. Remote (by priority)
 //! 4. Built-in
 
+use crate::config::remote_trust::{RemoteTrust, RemoteUrlKind, TrustSession};
 use crate::config::schema::TemplateSource as TemplateSourceConfig;
 use crate::error::{BivvyError, Result};
 use crate::registry::builtin::BuiltinLoader;
+use crate::registry::fetch::git::GitUrlWithBackslash;
 use crate::registry::local::LocalLoader;
-use crate::registry::remote::RemoteLoader;
+use crate::registry::remote::{RemoteLoader, TrustCheck};
 use crate::registry::template::{Template, TemplateSource};
+use crate::ui::Prompter;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -46,6 +49,19 @@ impl<'a> TemplateRef<'a> {
     }
 }
 
+fn remote_template_failure(error: anyhow::Error) -> BivvyError {
+    let error = match error.downcast::<crate::config::AddressRefusal>() {
+        Ok(refusal) => return BivvyError::RefusedTemplateSource(refusal),
+        Err(other) => other,
+    };
+    let message = format!("Failed to load remote templates: {}", error);
+    if error.is::<GitUrlWithBackslash>() {
+        BivvyError::InvalidTemplateSourceUrl { message }
+    } else {
+        BivvyError::ConfigValidationError { message }
+    }
+}
+
 /// Template registry that resolves templates from multiple sources.
 #[derive(Debug, Clone)]
 pub struct Registry {
@@ -70,9 +86,13 @@ impl Registry {
     /// cloned (or updated) into a `git/` subdirectory of the cache root.
     /// Git source URLs are validated up front: only `https://`, `ssh://`,
     /// `git://`, and `git@` SCP-style URLs are accepted.
+    ///
+    /// `trust_check` runs for each source URL after these checks and before
+    /// it is fetched.
     pub fn with_remote_sources(
         project_root: Option<&Path>,
         sources: &[TemplateSourceConfig],
+        trust_check: &mut TrustCheck<'_>,
     ) -> Result<Self> {
         use crate::config::schema::TemplateSourceKind;
         use crate::registry::fetch::validate_git_url;
@@ -81,7 +101,7 @@ impl Registry {
             match source.effective_kind() {
                 TemplateSourceKind::Git => {
                     validate_git_url(&source.url).map_err(|e| {
-                        BivvyError::ConfigValidationError {
+                        BivvyError::InvalidTemplateSourceUrl {
                             message: format!("Invalid git template source URL: {}", e),
                         }
                     })?;
@@ -103,18 +123,39 @@ impl Registry {
         let git_fetcher = crate::registry::fetch::GitFetcher::new(cache_dir.join("git"));
         let cache = crate::cache::CacheStore::new(cache_dir);
 
-        let remote =
-            RemoteLoader::new(sources, &http_fetcher, &git_fetcher, &cache).map_err(|e| {
-                BivvyError::ConfigValidationError {
-                    message: format!("Failed to load remote templates: {}", e),
-                }
-            })?;
+        let remote = RemoteLoader::new(sources, &http_fetcher, &git_fetcher, &cache, trust_check)
+            .map_err(remote_template_failure)?;
 
         Ok(Self {
             builtin: BuiltinLoader::new()?,
             local: LocalLoader::new(project_root)?,
             remote,
         })
+    }
+
+    /// Create the registry for a project's `template_sources:`, asking
+    /// before each source URL that is not yet trusted.
+    ///
+    /// Returns a registry without remote templates when there are no
+    /// sources. A refused URL fails with [`BivvyError::UntrustedUrl`] or
+    /// [`BivvyError::UntrustedUrlDeclined`] before it is fetched.
+    pub fn for_config(
+        project_root: &Path,
+        sources: &[TemplateSourceConfig],
+        trust: &RemoteTrust,
+        prompter: &mut dyn Prompter,
+    ) -> Result<Self> {
+        if sources.is_empty() {
+            return Self::new(Some(project_root));
+        }
+
+        let mut session = TrustSession::open(trust)?;
+        let registry = Self::with_remote_sources(Some(project_root), sources, &mut |url: &str| {
+            session.verify(url, RemoteUrlKind::TemplateSource, prompter)
+        });
+        let registry = registry.map_err(|err| session.take_error().unwrap_or(err))?;
+        session.finish()?;
+        Ok(registry)
     }
 
     /// Create a registry with a pre-loaded remote loader (for testing).
@@ -149,7 +190,6 @@ impl Registry {
     pub fn resolve(&self, input: &str) -> Result<(&Template, TemplateSource)> {
         let tref = TemplateRef::parse(input);
 
-        // Check local first (includes both project and user)
         let local_result = match tref.category {
             Some(cat) => self.local.get_with_source_by_category(tref.name, cat),
             None => self.local.get_with_source(tref.name),
@@ -158,7 +198,6 @@ impl Registry {
             return Ok((template, source));
         }
 
-        // Check remote sources
         let remote_result = match tref.category {
             Some(cat) => self.remote.get_with_priority_by_category(tref.name, cat),
             None => self.remote.get_with_priority(tref.name),
@@ -167,7 +206,6 @@ impl Registry {
             return Ok((template, TemplateSource::Remote { priority }));
         }
 
-        // Check built-in
         let builtin_result = match tref.category {
             Some(cat) => self.builtin.get_by_category(tref.name, cat),
             None => self.builtin.get(tref.name),
@@ -231,14 +269,12 @@ impl Registry {
             .map(|s| s.to_string())
             .collect();
 
-        // Add remote templates
         for name in self.remote.template_names() {
             if !names.contains(&name.to_string()) {
                 names.push(name.to_string());
             }
         }
 
-        // Add local templates (may override both remote and built-in)
         for name in self.local.template_names() {
             if !names.contains(&name.to_string()) {
                 names.push(name.to_string());
@@ -251,7 +287,6 @@ impl Registry {
 
     /// Get templates in detection order for `bivvy init`.
     pub fn detection_order(&self) -> Vec<&Template> {
-        // Start with built-in detection order
         self.builtin.detection_order()
     }
 
@@ -274,14 +309,12 @@ impl Registry {
 
         let mut errors = Vec::new();
 
-        // Check all required inputs are provided
         for (name, contract) in &template.inputs {
             if let Err(e) = contract.validate(name, inputs.get(name)) {
                 errors.push(e);
             }
         }
 
-        // Check no unknown inputs are provided
         for key in inputs.keys() {
             if !template.inputs.contains_key(key) {
                 errors.push(format!(
@@ -321,6 +354,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connect_guard::UrlSource;
     use std::fs;
     use tempfile::TempDir;
 
@@ -345,7 +379,6 @@ mod tests {
         let templates_dir = temp.path().join(".bivvy").join("templates").join("steps");
         fs::create_dir_all(&templates_dir).unwrap();
 
-        // Create a local template that shadows built-in "brew"
         let custom_brew = r#"
 name: brew
 description: "Custom brew override"
@@ -387,10 +420,7 @@ step:
     fn builtin_templates_declare_correct_requires() {
         let registry = Registry::new(None).unwrap();
 
-        // Every template that declares requires, with the exact expected list.
-        // Sorted by category to match all_template_names() output.
         let expected: &[(&str, &[&str])] = &[
-            // Audit
             ("audit/docker-artifact-audit", &["docker"]),
             ("audit/dotnet-artifact-audit", &["dotnet"]),
             ("audit/elixir-artifact-audit", &["elixir"]),
@@ -402,31 +432,21 @@ step:
             ("audit/ruby-artifact-audit", &["ruby"]),
             ("audit/rust-artifact-audit", &["rust"]),
             ("audit/swift-artifact-audit", &["swift"]),
-            // Common
             ("common/pre-commit-install", &["pre-commit"]),
-            // Containers
             ("containers/docker-compose-up", &["docker"]),
             ("containers/helm-deps", &["helm"]),
-            // Dart
             ("dart/dart-pub-get", &["dart"]),
             ("dart/flutter-pub-get", &["flutter"]),
-            // Deno
             ("deno/deno-install", &["deno"]),
-            // .NET
             ("dotnet/dotnet-restore", &["dotnet"]),
-            // Elixir
             ("elixir/mix-deps-get", &["elixir"]),
             ("elixir/version-bump", &["elixir"]),
-            // Go
             ("go/version-bump", &["go"]),
-            // Gradle
             ("gradle/gradle-deps", &["java"]),
             ("gradle/spring-boot-build", &["java"]),
-            // IaC
             ("iac/ansible-install", &["ansible"]),
             ("iac/pulumi-install", &["pulumi"]),
             ("iac/terraform-init", &["terraform"]),
-            // Install templates
             ("install/asdf-elixir", &["asdf"]),
             ("install/asdf-node", &["asdf"]),
             ("install/asdf-php", &["asdf"]),
@@ -448,13 +468,10 @@ step:
             ("install/pyenv-python", &["pyenv"]),
             ("install/rbenv-ruby", &["rbenv"]),
             ("install/volta-node", &["volta"]),
-            // Java
             ("java/maven-resolve", &["mvn"]),
-            // Monorepo
             ("monorepo/lerna-bootstrap", &["node"]),
             ("monorepo/nx-build", &["node"]),
             ("monorepo/turbo-build", &["node"]),
-            // Node
             ("node/bun-install", &["node"]),
             ("node/nextjs-build", &["node"]),
             ("node/npm-install", &["node"]),
@@ -464,28 +481,22 @@ step:
             ("node/version-bump", &["node"]),
             ("node/vite-build", &["node"]),
             ("node/yarn-install", &["node"]),
-            // PHP
             ("php/composer-install", &["php"]),
             ("php/laravel-setup", &["php"]),
             ("php/version-bump", &["php"]),
-            // Python
             ("python/alembic-migrate", &["python"]),
             ("python/django-migrate", &["python"]),
             ("python/pip-install", &["python"]),
             ("python/poetry-install", &["python"]),
             ("python/uv-sync", &["python"]),
             ("python/version-bump", &["python"]),
-            // Ruby
             ("ruby/bundle-install", &["ruby"]),
             ("ruby/rails-db", &["ruby", "bundler"]),
             ("ruby/version-bump", &["ruby"]),
-            // Rust
             ("rust/cargo-build", &["rust"]),
             ("rust/diesel-migrate", &["diesel"]),
             ("rust/version-bump", &["rust"]),
-            // System
             ("system/brew-bundle", &["brew"]),
-            // Version manager
             ("version_manager/fnm-setup", &["fnm"]),
         ];
 
@@ -504,7 +515,6 @@ step:
 
     #[test]
     fn all_templates_with_requires_are_covered_by_property_test() {
-        // Guard: if a new template adds requires, the test above must be updated.
         let registry = Registry::new(None).unwrap();
 
         let templates_with_requires: Vec<String> = registry
@@ -518,10 +528,7 @@ step:
             })
             .collect();
 
-        // This list must match the count in builtin_templates_declare_correct_requires.
-        // If this fails, a new template was added with requires but the property test
-        // above wasn't updated.
-        let expected_count = 77; // Update this when adding new templates with requires
+        let expected_count = 77;
         assert_eq!(
             templates_with_requires.len(),
             expected_count,
@@ -600,7 +607,6 @@ step:
     fn registry_detection_order() {
         let registry = Registry::new(None).unwrap();
         let order = registry.detection_order();
-        // Should return templates in detection order
         assert!(!order.is_empty());
     }
 
@@ -742,8 +748,6 @@ step:
         assert_eq!(effective.get("mode").unwrap().as_str(), Some("production"));
     }
 
-    // --- Remote template integration tests ---
-
     use crate::cache::CacheStore;
     use crate::config::schema::TemplateSource as TemplateSourceConfig;
     use crate::registry::fetch::{GitFetcher, HttpFetcher};
@@ -754,6 +758,166 @@ step:
     /// that exercise only the HTTP path.
     fn unused_git_fetcher(temp: &TempDir) -> GitFetcher {
         GitFetcher::new(temp.path().join("git-clones"))
+    }
+
+    fn http_source(url: String) -> TemplateSourceConfig {
+        TemplateSourceConfig {
+            kind: None,
+            url,
+            git_ref: None,
+            path: None,
+            priority: 50,
+            timeout: 5,
+            cache: None,
+            auth: None,
+            origin: UrlSource::UserConfig,
+        }
+    }
+
+    #[test]
+    fn for_config_without_sources_skips_trust_store() {
+        let project = TempDir::new().unwrap();
+        let trust_dir = TempDir::new().unwrap();
+        let store_path = trust_dir.path().join("trusted_urls.yml");
+        fs::create_dir_all(&store_path).unwrap();
+        let trust = RemoteTrust::new(crate::config::TrustPolicy::Reject, store_path);
+        let mut ui = crate::ui::MockUI::new();
+
+        let registry = Registry::for_config(project.path(), &[], &trust, &mut ui).unwrap();
+
+        assert!(registry.has("bundle-install"));
+        assert!(ui.prompts_shown().is_empty());
+    }
+
+    #[test]
+    fn for_config_refuses_untrusted_source_with_typed_error() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("name: nope\n");
+        });
+        let project = TempDir::new().unwrap();
+        let trust_dir = TempDir::new().unwrap();
+        let trust = RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let url = server.url("/templates.yml");
+        let mut ui = crate::ui::MockUI::new();
+
+        let result =
+            Registry::for_config(project.path(), &[http_source(url.clone())], &trust, &mut ui);
+
+        match result {
+            Err(BivvyError::UntrustedUrl { kind, url: refused }) => {
+                assert_eq!(kind, "template source");
+                assert_eq!(refused, url);
+            }
+            other => panic!("expected UntrustedUrl, got {:?}", other.map(|_| ())),
+        }
+        mock.assert_calls(0);
+        assert!(!trust.store_path().exists());
+    }
+
+    #[test]
+    fn for_config_reports_declined_prompt() {
+        let project = TempDir::new().unwrap();
+        let trust_dir = TempDir::new().unwrap();
+        let trust = RemoteTrust::new(
+            crate::config::TrustPolicy::Prompt,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let url = "https://example.com/templates.yml".to_string();
+        let mut ui = crate::ui::MockUI::new();
+        ui.set_prompt_response(&format!("trust_url_{url}"), "no");
+
+        let result =
+            Registry::for_config(project.path(), &[http_source(url.clone())], &trust, &mut ui);
+
+        assert!(matches!(
+            result,
+            Err(BivvyError::UntrustedUrlDeclined { .. })
+        ));
+        assert_eq!(ui.prompts_shown(), &[format!("trust_url_{url}")]);
+    }
+
+    #[test]
+    fn for_config_reports_refused_template_source_address_with_typed_error() {
+        let project = TempDir::new().unwrap();
+        let trust_dir = TempDir::new().unwrap();
+        let trust = RemoteTrust::new(
+            crate::config::TrustPolicy::Prompt,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let url = "http://169.254.169.254/templates.yml".to_string();
+        let mut ui = crate::ui::MockUI::new();
+
+        let result = Registry::for_config(project.path(), &[http_source(url)], &trust, &mut ui);
+
+        let err = result.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(err, BivvyError::RefusedTemplateSource(_)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid configuration: Failed to load remote templates: Refusing to connect to 169.254.169.254 for http://169.254.169.254/templates.yml: 169.254.169.254 resolves to the cloud metadata address 169.254.169.254. Use a different URL"
+        );
+        assert!(ui.prompts_shown().is_empty());
+    }
+
+    #[test]
+    fn for_config_checks_git_url_before_asking() {
+        let project = TempDir::new().unwrap();
+        let trust_dir = TempDir::new().unwrap();
+        let trust = RemoteTrust::new(
+            crate::config::TrustPolicy::Prompt,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let mut source = http_source("file:///tmp/templates".to_string());
+        source.kind = Some(crate::config::schema::TemplateSourceKind::Git);
+        let mut ui = crate::ui::MockUI::new();
+
+        let result = Registry::for_config(project.path(), &[source], &trust, &mut ui);
+
+        assert!(matches!(
+            result,
+            Err(BivvyError::InvalidTemplateSourceUrl { ref message }) if message.starts_with("Invalid git template source URL")
+        ));
+        assert!(ui.prompts_shown().is_empty());
+    }
+
+    #[test]
+    fn remote_template_failure_reports_backslash_git_url_as_invalid_template_source_url() {
+        let url = "https://github.com\\@127.0.0.1/org/repo.git";
+        let backslash_error = crate::registry::fetch::git::reject_backslashes(url).unwrap_err();
+
+        let err = crate::registry::resolver::remote_template_failure(backslash_error.into());
+
+        assert!(
+            matches!(err, BivvyError::InvalidTemplateSourceUrl { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid configuration: Failed to load remote templates: Git URL must not contain backslashes: {url}\nUse forward slashes in the URL")
+        );
+    }
+
+    #[test]
+    fn remote_template_failure_reports_other_failures_as_config_validation_error() {
+        let err = crate::registry::resolver::remote_template_failure(anyhow::anyhow!(
+            "Authentication for https://example.invalid/templates.yml requires environment variable 'FAKE_TOKEN', which is not set or empty"
+        ));
+
+        assert!(
+            matches!(err, BivvyError::ConfigValidationError { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid configuration: Failed to load remote templates: Authentication for https://example.invalid/templates.yml requires environment variable 'FAKE_TOKEN', which is not set or empty"
+        );
     }
 
     #[test]
@@ -787,9 +951,10 @@ step:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }];
 
-        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache, &mut |_| Ok(())).unwrap();
         let registry = Registry::with_remote_loader(None, remote).unwrap();
 
         let (template, source) = registry.resolve("remote-tool").unwrap();
@@ -816,7 +981,6 @@ step:
 
         let temp = TempDir::new().unwrap();
 
-        // Create local template with same name
         let templates_dir = temp.path().join(".bivvy").join("templates").join("steps");
         fs::create_dir_all(&templates_dir).unwrap();
         fs::write(
@@ -844,13 +1008,13 @@ step:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }];
 
-        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache, &mut |_| Ok(())).unwrap();
         let registry = Registry::with_remote_loader(Some(temp.path()), remote).unwrap();
 
         let (template, source) = registry.resolve("brew").unwrap();
-        // Local should win over remote
         assert_eq!(source, TemplateSource::Project);
         assert_eq!(template.description, "Local brew");
     }
@@ -888,9 +1052,10 @@ step:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }];
 
-        let remote1 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        let remote1 = RemoteLoader::new(&sources, &fetcher, &git, &cache, &mut |_| Ok(())).unwrap();
         assert!(remote1.has("cached-tool"));
         mock1.assert_calls(1);
         mock1.delete();
@@ -902,7 +1067,7 @@ step:
             then.status(304);
         });
 
-        let remote2 = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        let remote2 = RemoteLoader::new(&sources, &fetcher, &git, &cache, &mut |_| Ok(())).unwrap();
         assert_eq!(
             remote2.get("cached-tool").unwrap().step.command.as_deref(),
             Some("cached-tool run")
@@ -941,9 +1106,10 @@ step:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }];
 
-        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache).unwrap();
+        let remote = RemoteLoader::new(&sources, &fetcher, &git, &cache, &mut |_| Ok(())).unwrap();
         let registry = Registry::with_remote_loader(None, remote).unwrap();
 
         let names = registry.all_template_names();
@@ -953,8 +1119,6 @@ step:
             names
         );
     }
-
-    // --- TemplateRef parsing tests ---
 
     #[test]
     fn template_ref_parse_unqualified() {
@@ -990,8 +1154,6 @@ step:
         assert_eq!(tref.name, "brew-bundle");
         assert_eq!(tref.category, None);
     }
-
-    // --- Namespaced resolution tests ---
 
     #[test]
     fn resolve_builtin_with_correct_category() {
@@ -1064,7 +1226,6 @@ step:
         let templates_dir = temp.path().join(".bivvy").join("templates").join("steps");
         fs::create_dir_all(&templates_dir).unwrap();
 
-        // Local template has category "custom", but we query "rust/version-bump"
         let custom = r#"
 name: version-bump
 description: "Custom version-bump"
@@ -1075,7 +1236,6 @@ step:
         fs::write(templates_dir.join("version-bump.yml"), custom).unwrap();
 
         let registry = Registry::new(Some(temp.path())).unwrap();
-        // Should fall through to builtin since local has wrong category
         let (template, source) = registry.resolve("rust/version-bump").unwrap();
         assert_eq!(source, TemplateSource::Builtin);
         assert_eq!(template.category, "rust");
@@ -1084,7 +1244,6 @@ step:
     #[test]
     fn unqualified_name_still_works() {
         let registry = Registry::new(None).unwrap();
-        // All existing unqualified lookups should continue to work
         let (template, _) = registry.resolve("version-bump").unwrap();
         assert_eq!(template.name, "version-bump");
     }

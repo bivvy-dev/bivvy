@@ -24,20 +24,35 @@ const AMBIENT_ENV_DETECT_VARS: &[&str] = &[
     "DOCKER_CONTAINER",
 ];
 
-pub fn bivvy_cmd(project: &Path, home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("bivvy").unwrap();
-    cmd.current_dir(project)
-        .env("HOME", home)
+const PROXY_ENV_VARS: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+pub fn isolate_bivvy_environment(cmd: &mut StdCommand, home: &Path) {
+    cmd.env("HOME", home)
         .env("NO_COLOR", "1")
         .env("BIVVY_NO_UPDATE_CHECK", "1")
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"));
-    for var in AMBIENT_ENV_DETECT_VARS {
+    for var in AMBIENT_ENV_DETECT_VARS.iter().chain(PROXY_ENV_VARS) {
         cmd.env_remove(var);
     }
-    cmd
+}
+
+pub fn bivvy_cmd(project: &Path, home: &Path) -> Command {
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("bivvy"));
+    cmd.current_dir(project);
+    isolate_bivvy_environment(&mut cmd, home);
+    Command::from_std(cmd)
 }
 
 #[cfg(unix)]
@@ -46,20 +61,29 @@ pub fn spawn_bivvy_run(project: &Path, home: &Path, args: &[&str]) -> Child {
     let mut cmd = StdCommand::new(bin);
     cmd.args(args)
         .current_dir(project)
-        .env("HOME", home)
-        .env("NO_COLOR", "1")
-        .env("BIVVY_NO_UPDATE_CHECK", "1")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("XDG_STATE_HOME", home.join(".local/state"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for var in AMBIENT_ENV_DETECT_VARS {
-        cmd.env_remove(var);
-    }
+    isolate_bivvy_environment(&mut cmd, home);
     cmd.spawn().expect("failed to spawn bivvy")
+}
+
+pub fn write_project(project: &Path, config: &str) {
+    let bivvy_dir = project.join(".bivvy");
+    fs::create_dir_all(&bivvy_dir).unwrap();
+    fs::write(bivvy_dir.join("config.yml"), config).unwrap();
+}
+
+pub fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+pub fn trusted_urls(home: &Path) -> String {
+    fs::read_to_string(home.join(".bivvy").join("trusted_urls.yml")).unwrap_or_default()
 }
 
 pub fn run_git(dir: &Path, home: &Path, args: &[&str]) -> String {

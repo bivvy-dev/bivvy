@@ -3,6 +3,7 @@
 //! This module provides fetchers for HTTP and Git-based template sources.
 
 pub mod git;
+mod git_version;
 pub mod http;
 
 pub use git::{validate_git_url, GitFetchResult, GitFetcher};

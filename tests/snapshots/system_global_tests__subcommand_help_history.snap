@@ -18,6 +18,6 @@ Options:
       --json               Output as JSON
       --no-color           Disable colored output
       --debug              Enable debug logging
-      --trust              Trust remote config and script URLs without prompting
+      --trust              Trust remote config, script, and template source URLs without prompting
   -h, --help               Print help
   -V, --version            Print version

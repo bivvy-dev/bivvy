@@ -21,7 +21,7 @@ use crate::ui::theme::BivvyTheme;
 use crate::ui::{OutputMode, UserInterface};
 
 use super::decision::{
-    effective_after_always, effective_requires_passed, effective_reuse_recorded_result,
+    effective_after_always, effective_recorded_result_reuse, effective_requires_passed,
     resolve_step_exec_overrides,
 };
 use super::diagnostic;
@@ -1297,12 +1297,13 @@ impl<'a> WorkflowRunner<'a> {
                         },
                         tree_result_store,
                     );
-                    let step_reuse_recorded = effective_reuse_recorded_result(
+                    let step_reuse_recorded = effective_recorded_result_reuse(
                         step,
                         step_name,
                         effective_overrides,
                         global_reuse_recorded,
                         state_settings.is_tree_mode(),
+                        options.fresh,
                     );
                     let prepared_tree = env.tree_session.as_ref().and_then(|session| {
                         session.prepare_step(

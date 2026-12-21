@@ -230,26 +230,60 @@ pub fn effective_requires_passed(
         .unwrap_or_else(|| step.execution.requires_passed.clone())
 }
 
-/// Resolve whether a step should return a recorded tree-keyed passing result without re-running.
+/// Whether a step may return its recorded tree-keyed result instead of running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedResultReuse {
+    /// The recorded result may be reused.
+    Allowed,
+    /// Reuse is turned off by `reuse_recorded_result: false` or the storage mode default.
+    DisabledByConfig,
+    /// Reuse is turned off for this run by `--fresh`.
+    DisabledByFresh,
+}
+
+impl RecordedResultReuse {
+    /// Explanation for running the step when reuse is turned off, or `None` when reuse is allowed.
+    pub fn disabled_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Allowed => None,
+            Self::DisabledByConfig => Some("recorded result reuse disabled; running step"),
+            Self::DisabledByFresh => {
+                Some("--fresh given; ignoring recorded results and running step")
+            }
+        }
+    }
+}
+
+/// Resolve whether a step may return a recorded tree-keyed passing result without re-running.
 ///
-/// Precedence from highest to lowest:
+/// `fresh` (the `--fresh` flag) turns reuse off regardless of any setting. Otherwise,
+/// precedence from highest to lowest:
 /// 1. Workflow per-step override (`workflows.<name>.overrides.<step>.reuse_recorded_result`)
 /// 2. Step-level setting (`steps.<name>.reuse_recorded_result`, including active environment override)
 /// 3. Global default (`settings.defaults.reuse_recorded_result`)
-/// 4. Storage mode default (`true` when `settings.state.mode` is `tree`, `false` otherwise)
-pub fn effective_reuse_recorded_result(
+/// 4. Storage mode default (allowed when `settings.state.mode` is `tree`, disabled otherwise)
+pub fn effective_recorded_result_reuse(
     step: &ResolvedStep,
     step_name: &str,
     step_overrides: &std::collections::HashMap<String, StepOverride>,
     global_default: Option<bool>,
     tree_mode: bool,
-) -> bool {
-    step_overrides
+    fresh: bool,
+) -> RecordedResultReuse {
+    if fresh {
+        return RecordedResultReuse::DisabledByFresh;
+    }
+    let reuse_enabled = step_overrides
         .get(step_name)
         .and_then(|o| o.reuse_recorded_result)
         .or(step.behavior.reuse_recorded_result)
         .or(global_default)
-        .unwrap_or(tree_mode)
+        .unwrap_or(tree_mode);
+    if reuse_enabled {
+        RecordedResultReuse::Allowed
+    } else {
+        RecordedResultReuse::DisabledByConfig
+    }
 }
 
 #[cfg(test)]
@@ -328,7 +362,6 @@ mod tests {
     fn effective_auto_run_uses_step_default() {
         let step = make_step("a", vec![]);
         let overrides = HashMap::new();
-        // Default ResolvedBehavior has auto_run: true
         assert!(effective_auto_run(&step, "a", &overrides));
     }
 
@@ -446,7 +479,6 @@ mod tests {
         skipped.insert("b".to_string());
         let mut satisfied = HashSet::new();
         satisfied.insert("a".to_string());
-        // "a" is satisfied but "b" is not — still blocked
         assert!(blocked_by_user_skip(&step, &skipped, &satisfied));
     }
 
@@ -625,28 +657,24 @@ mod tests {
         assert_eq!(base_rp.steps, vec!["lint"]);
         assert!(base_rp.hard);
 
-        assert!(!effective_reuse_recorded_result(
-            &step, "test", &overrides, None, false
-        ));
-        assert!(effective_reuse_recorded_result(
-            &step, "test", &overrides, None, true
-        ));
-        assert!(!effective_reuse_recorded_result(
-            &step,
-            "test",
-            &overrides,
-            Some(false),
-            true
-        ));
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, None, false, false),
+            RecordedResultReuse::DisabledByConfig
+        );
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, None, true, false),
+            RecordedResultReuse::Allowed
+        );
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, Some(false), true, false),
+            RecordedResultReuse::DisabledByConfig
+        );
 
         step.behavior.reuse_recorded_result = Some(true);
-        assert!(effective_reuse_recorded_result(
-            &step,
-            "test",
-            &overrides,
-            Some(false),
-            true
-        ));
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, Some(false), true, false),
+            RecordedResultReuse::Allowed
+        );
 
         overrides.insert(
             "test".to_string(),
@@ -662,12 +690,49 @@ mod tests {
         let ov_rp = effective_requires_passed(&step, "test", &overrides);
         assert_eq!(ov_rp.steps, vec!["review"]);
         assert!(!ov_rp.hard);
-        assert!(!effective_reuse_recorded_result(
-            &step,
-            "test",
-            &overrides,
-            Some(true),
-            true
-        ));
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, false),
+            RecordedResultReuse::DisabledByConfig
+        );
+    }
+
+    #[test]
+    fn fresh_disables_recorded_result_reuse_over_every_setting() {
+        let mut step = make_step("test", vec![]);
+        step.behavior.reuse_recorded_result = Some(true);
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "test".to_string(),
+            StepOverride {
+                reuse_recorded_result: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, true),
+            RecordedResultReuse::DisabledByFresh
+        );
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &HashMap::new(), None, true, true),
+            RecordedResultReuse::DisabledByFresh
+        );
+        assert_eq!(
+            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, false),
+            RecordedResultReuse::Allowed
+        );
+    }
+
+    #[test]
+    fn recorded_result_reuse_disabled_reason_explains_why_step_runs() {
+        assert_eq!(RecordedResultReuse::Allowed.disabled_reason(), None);
+        assert_eq!(
+            RecordedResultReuse::DisabledByConfig.disabled_reason(),
+            Some("recorded result reuse disabled; running step")
+        );
+        assert_eq!(
+            RecordedResultReuse::DisabledByFresh.disabled_reason(),
+            Some("--fresh given; ignoring recorded results and running step")
+        );
     }
 }

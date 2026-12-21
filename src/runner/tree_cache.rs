@@ -7,6 +7,7 @@ use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
 use crate::config::state::ResolvedRequiresPassed;
 use crate::config::StateSettings;
+use crate::runner::decision::RecordedResultReuse;
 use crate::state::git_tree::{
     any_path_matches_inputs, capture_worktree_tree, compute_inputs_hash, diff_tree_paths,
     inspect_worktree, is_clean_on_baseline_branch, WorktreeGitContext,
@@ -32,11 +33,11 @@ pub struct TreeSatisfactionOutcome {
 }
 
 impl TreeSatisfactionOutcome {
-    /// Construct an unsatisfied outcome when recorded-result reuse is explicitly disabled.
-    pub fn reuse_disabled(tree: String) -> Self {
+    /// Construct an unsatisfied outcome when recorded-result reuse is turned off.
+    pub fn not_reused(tree: String, description: &str) -> Self {
         Self {
             satisfied: false,
-            description: "recorded result reuse disabled; running step".to_string(),
+            description: description.to_string(),
             tree,
             baseline_tree: None,
             reused_via_diff: false,
@@ -426,24 +427,24 @@ impl<'a> TreeRunSession<'a> {
 
 /// Evaluate a prepared step against the shared tree result store when both are active.
 ///
-/// When `reuse_recorded_result` is `false`, returns an unsatisfied outcome so
-/// the step executes rather than reusing a recorded pass or falling back to
-/// the time-based rerun window.
+/// When `reuse` is not [`RecordedResultReuse::Allowed`], returns an unsatisfied
+/// outcome so the step executes rather than reusing a recorded pass or falling
+/// back to the time-based rerun window.
 pub fn evaluate_step_tree_outcome(
     session: Option<&TreeRunSession<'_>>,
     store: &mut Option<TreeResultStore>,
     prepared: Option<&PreparedTreeStep>,
     dry_run: bool,
-    reuse_recorded_result: bool,
+    reuse: RecordedResultReuse,
 ) -> Option<TreeSatisfactionOutcome> {
     let (Some(session), Some(store)) = (session, store.as_mut()) else {
         return None;
     };
-    if !reuse_recorded_result {
+    if let Some(reason) = reuse.disabled_reason() {
         let tree = prepared
             .map(|p| p.starting_tree.clone())
             .unwrap_or_default();
-        return Some(TreeSatisfactionOutcome::reuse_disabled(tree));
+        return Some(TreeSatisfactionOutcome::not_reused(tree, reason));
     }
     store.refresh_from_disk();
     Some(session.evaluate_prepared(store, prepared, dry_run))
@@ -685,6 +686,167 @@ mod tests {
             assert!(res_wt.success);
             assert!(res_wt.steps[0].skipped);
             assert_eq!(fs::read_to_string(&count_file).unwrap(), "x");
+        }
+    }
+
+    fn tree_mode_step(command: String) -> StepConfig {
+        let mut step_cfg = StepConfig::default();
+        step_cfg.execution.command = Some(command);
+        step_cfg.execution.input_files = vec!["src/**".to_string()];
+        step_cfg
+    }
+
+    fn run_tree_workflow(
+        config: &BivvyConfig,
+        steps: &HashMap<String, ResolvedStep>,
+        results_path: &Path,
+        repo: &Path,
+        fresh: bool,
+    ) -> crate::runner::WorkflowResult {
+        let options = RunOptions {
+            fresh,
+            ..Default::default()
+        };
+        let interp = InterpolationContext::new();
+        let env = HashMap::new();
+        let mut runner = WorkflowRunner::new(config, steps.clone())
+            .with_tree_result_store(TreeResultStore::load(results_path.to_path_buf()));
+        runner
+            .run(&RunContext {
+                options: &options,
+                interpolation: &interp,
+                project_root: repo,
+                base_env: &env,
+                process_env: &env,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn evaluate_step_tree_outcome_ignores_recorded_pass_unless_reuse_is_allowed() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        let settings = StateSettings {
+            mode: StateMode::Tree,
+            ..Default::default()
+        };
+        let session = TreeRunSession::try_new(&settings, &repo, "default", None).unwrap();
+        let mut store = Some(TreeResultStore::load(temp.path().join("results.json")));
+        let step = ResolvedStep::from_config("test", &tree_mode_step("true".to_string()), None);
+        let overrides = HashMap::new();
+        let interp = InterpolationContext::new();
+        let env = HashMap::new();
+        let prepared = session
+            .prepare_step(&step, &overrides, &interp, &env, &env)
+            .unwrap();
+        let ok_res = StepResult::success("test", Duration::from_millis(10), Some(0), None);
+        record_step_tree_outcome(Some(&session), &mut store, Some(&prepared), &ok_res, false);
+
+        let reused = evaluate_step_tree_outcome(
+            Some(&session),
+            &mut store,
+            Some(&prepared),
+            false,
+            RecordedResultReuse::Allowed,
+        )
+        .unwrap();
+        assert!(reused.satisfied);
+
+        let fresh = evaluate_step_tree_outcome(
+            Some(&session),
+            &mut store,
+            Some(&prepared),
+            false,
+            RecordedResultReuse::DisabledByFresh,
+        )
+        .unwrap();
+        assert!(!fresh.satisfied);
+        assert_eq!(
+            fresh.description,
+            "--fresh given; ignoring recorded results and running step"
+        );
+        assert_eq!(fresh.tree, prepared.starting_tree);
+        assert_eq!(fresh.baseline_tree, None);
+        assert!(!fresh.reused_via_diff);
+
+        let disabled = evaluate_step_tree_outcome(
+            Some(&session),
+            &mut store,
+            Some(&prepared),
+            false,
+            RecordedResultReuse::DisabledByConfig,
+        )
+        .unwrap();
+        assert!(!disabled.satisfied);
+        assert_eq!(
+            disabled.description,
+            "recorded result reuse disabled; running step"
+        );
+    }
+
+    #[test]
+    fn evaluate_step_tree_outcome_without_tree_session_returns_none_even_with_fresh() {
+        let temp = TempDir::new().unwrap();
+        let mut store = Some(TreeResultStore::load(temp.path().join("results.json")));
+
+        let outcome = evaluate_step_tree_outcome(
+            None,
+            &mut store,
+            None,
+            false,
+            RecordedResultReuse::DisabledByFresh,
+        );
+
+        assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn run_with_fresh_reruns_reused_tree_result_and_records_it_again() {
+        for parallel in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let repo = temp.path().join("repo");
+            let count_file = temp.path().join("runs.txt");
+            let results_path = temp.path().join("results.json");
+            fs::create_dir_all(&repo).unwrap();
+            init_sample_repo(&repo);
+
+            let mut config = BivvyConfig::default();
+            config.settings.execution.parallel = parallel;
+            config.settings.state.mode = StateMode::Tree;
+            let step_cfg = tree_mode_step(format!("printf x >> '{}'", count_file.display()));
+            config.steps.insert("rust".to_string(), step_cfg.clone());
+            config.workflows.insert(
+                "default".to_string(),
+                WorkflowConfig {
+                    steps: vec![WorkflowStepEntry::step("rust")],
+                    ..Default::default()
+                },
+            );
+            let mut steps = HashMap::new();
+            steps.insert(
+                "rust".to_string(),
+                ResolvedStep::from_config("rust", &step_cfg, None),
+            );
+
+            let first = run_tree_workflow(&config, &steps, &results_path, &repo, false);
+            assert!(first.success);
+            assert_eq!(fs::read_to_string(&count_file).unwrap(), "x");
+
+            let reused = run_tree_workflow(&config, &steps, &results_path, &repo, false);
+            assert!(reused.steps[0].skipped, "parallel={parallel}");
+            assert_eq!(fs::read_to_string(&count_file).unwrap(), "x");
+
+            let fresh = run_tree_workflow(&config, &steps, &results_path, &repo, true);
+            assert!(fresh.success);
+            assert!(!fresh.steps[0].skipped, "parallel={parallel}");
+            assert_eq!(fs::read_to_string(&count_file).unwrap(), "xx");
+
+            let after_fresh = run_tree_workflow(&config, &steps, &results_path, &repo, false);
+            assert!(after_fresh.steps[0].skipped, "parallel={parallel}");
+            assert_eq!(fs::read_to_string(&count_file).unwrap(), "xx");
         }
     }
 

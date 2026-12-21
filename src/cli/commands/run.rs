@@ -10,10 +10,10 @@ use crate::cli::{exit_code_for_workflow, EXIT_CONFIG_ERROR, EXIT_STEP_BLOCKED, E
 #[cfg(test)]
 use crate::config::load_merged_config;
 use crate::config::{
-    discover_all_workflow_names, evaluate_vars, load_for_run_with_trust_and_warnings,
-    load_project_config, resolve_extends_with_trust_and_warnings, validate_script_configs,
-    verify_remote_url_trust, ConfigPaths, Discovery, ExtendsResolver, InterpolationContext,
-    MaterializedScripts, ScriptResolver, TrustPolicy, TrustStore,
+    collect_remote_source_issues, discover_all_workflow_names, evaluate_vars,
+    load_for_run_unresolved, load_project_config, resolve_extends_with_trust_and_warnings,
+    ConfigPaths, Discovery, ExtendsResolver, InterpolationContext, MaterializedScripts,
+    RemoteTrust, RemoteUrlKind, ScriptResolver, TrustSession,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -44,7 +44,7 @@ use super::dispatcher::{Command, CommandResult};
 pub struct RunCommand {
     project_root: PathBuf,
     args: RunArgs,
-    trust_policy: TrustPolicy,
+    remote_trust: RemoteTrust,
     config_override: Option<PathBuf>,
 }
 
@@ -54,14 +54,14 @@ impl RunCommand {
         Self {
             project_root: project_root.to_path_buf(),
             args,
-            trust_policy: TrustPolicy::Prompt,
+            remote_trust: RemoteTrust::default(),
             config_override: None,
         }
     }
 
-    /// Create a new run command with a specific trust policy.
-    pub fn with_trust_policy(mut self, policy: TrustPolicy) -> Self {
-        self.trust_policy = policy;
+    /// Set how remote URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
         self
     }
 
@@ -89,8 +89,6 @@ impl RunCommand {
             _ => SkipBehavior::SkipWithDependents,
         };
 
-        // CLI flags override config: --diagnostic-funnel forces on,
-        // --no-diagnostic-funnel forces off, otherwise use config value.
         let diagnostic_funnel = if self.args.diagnostic_funnel {
             true
         } else if self.args.no_diagnostic_funnel {
@@ -138,12 +136,14 @@ impl RunCommand {
         &self,
         config: &crate::config::BivvyConfig,
         environment: Option<&str>,
+        ui: &mut dyn UserInterface,
     ) -> Result<(HashMap<String, ResolvedStep>, Vec<String>)> {
-        let registry = if config.template_sources.is_empty() {
-            Registry::new(Some(&self.project_root))?
-        } else {
-            Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)?
-        };
+        let registry = Registry::for_config(
+            &self.project_root,
+            &config.template_sources,
+            &self.remote_trust_for_run(ui.is_interactive()),
+            ui,
+        )?;
         let warnings = registry.warnings().to_vec();
 
         let defaults = &config.settings.defaults;
@@ -217,48 +217,33 @@ impl RunCommand {
     fn resolve_scripts(
         &self,
         config: &crate::config::BivvyConfig,
-        trust_policy: TrustPolicy,
-        trust_store_path: &Path,
         ui: &mut dyn UserInterface,
     ) -> Result<Option<MaterializedScripts>> {
         if config.scripts.is_empty() {
             return Ok(None);
         }
 
-        let script_errors = validate_script_configs(&config.scripts);
-        if !script_errors.is_empty() {
-            return Err(BivvyError::ConfigValidationError {
-                message: script_errors.join("; "),
-            });
-        }
-
-        let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
-        let mut store_modified = false;
-        let mut trust_error: Option<BivvyError> = None;
-
-        let resolver = ScriptResolver::default();
-        let materialized = resolver
+        let mut session = TrustSession::open(&self.remote_trust_for_run(ui.is_interactive()))?;
+        let materialized = ScriptResolver::default()
             .resolve_with_trust(&config.scripts, &mut |url: &str| {
-                verify_remote_url_trust(
-                    url,
-                    "script",
-                    &mut trust_store,
-                    &mut store_modified,
-                    trust_policy,
-                    ui,
-                    &mut trust_error,
-                )
+                session.verify(url, RemoteUrlKind::Script, ui)
             })
-            .map_err(|e| trust_error.take().unwrap_or(BivvyError::Other(e)))?;
-
-        if store_modified {
-            trust_store
-                .save(trust_store_path)
-                .map_err(BivvyError::Other)?;
-        }
+            .map_err(|e| {
+                session
+                    .take_error()
+                    .unwrap_or_else(|| BivvyError::from_remote_failure(e))
+            })?;
+        session.finish()?;
 
         Ok(Some(materialized))
     }
+}
+
+fn remote_source_problems(config: &crate::config::BivvyConfig) -> Vec<String> {
+    collect_remote_source_issues(config)
+        .into_iter()
+        .map(|issue| issue.message)
+        .collect()
 }
 
 /// Combine CLI force flags with the matching workflow's force directives.
@@ -432,18 +417,44 @@ impl RunCommand {
         }
     }
 
+    fn refuse_invalid_configuration(
+        &self,
+        ui: &mut dyn UserInterface,
+        problems: Vec<String>,
+    ) -> Option<CommandResult> {
+        if problems.is_empty() {
+            return None;
+        }
+        self.emit_error(
+            ui,
+            EXIT_CONFIG_ERROR,
+            "config",
+            &format!("Invalid configuration: {}", problems.join("; ")),
+        );
+        Some(CommandResult::failure(EXIT_CONFIG_ERROR))
+    }
+
     fn emit_warning(&self, ui: &mut dyn UserInterface, message: &str) {
         if !self.args.json {
             ui.warning(message);
         }
     }
 
-    fn effective_trust_policy(&self) -> TrustPolicy {
-        let force_non_interactive = self.args.non_interactive || self.args.json || self.args.ci;
-        if force_non_interactive && self.trust_policy == TrustPolicy::Prompt {
-            TrustPolicy::Reject
+    fn remote_trust_for_run(&self, is_interactive: bool) -> RemoteTrust {
+        self.remote_trust.without_prompt_when(
+            self.args.non_interactive || self.args.json || self.args.ci || !is_interactive,
+        )
+    }
+
+    fn with_load_ui<T>(
+        &self,
+        ui: &mut dyn UserInterface,
+        load: impl FnOnce(&mut dyn UserInterface) -> T,
+    ) -> T {
+        if self.args.json {
+            load(&mut SilentRunUI::new())
         } else {
-            self.trust_policy
+            load(ui)
         }
     }
 }
@@ -452,9 +463,8 @@ impl Command for RunCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
         let started_at = chrono::Utc::now();
         let run_id = SessionId::new().as_str();
-        let effective_trust_policy = self.effective_trust_policy();
+        let remote_trust = self.remote_trust_for_run(ui.is_interactive());
 
-        let trust_store_path = TrustStore::default_path();
         let (config, extends_warnings) = if let Some(ref override_path) = self.config_override {
             let loaded = match crate::config::load_config_file(override_path) {
                 Ok(c) => c,
@@ -472,21 +482,21 @@ impl Command for RunCommand {
                     return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
             };
+            if let Some(refused) =
+                self.refuse_invalid_configuration(ui, remote_source_problems(&loaded))
+            {
+                return Ok(refused);
+            }
             if loaded.extends.is_some() {
-                let resolver = ExtendsResolver::default();
-                let mut silent_load_ui = SilentRunUI::new();
-                let load_ui: &mut dyn UserInterface = if self.args.json {
-                    &mut silent_load_ui
-                } else {
-                    ui
-                };
-                resolve_extends_with_trust_and_warnings(
-                    loaded,
-                    &resolver,
-                    effective_trust_policy,
-                    &trust_store_path,
-                    load_ui,
-                )?
+                self.with_load_ui(ui, |load_ui| {
+                    resolve_extends_with_trust_and_warnings(
+                        loaded,
+                        &ExtendsResolver::default(),
+                        remote_trust.policy(),
+                        remote_trust.store_path(),
+                        load_ui,
+                    )
+                })?
             } else {
                 (loaded, Vec::new())
             }
@@ -554,22 +564,8 @@ impl Command for RunCommand {
                 return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
             }
 
-            let resolver = ExtendsResolver::default();
-            let mut silent_load_ui = SilentRunUI::new();
-            let load_ui: &mut dyn UserInterface = if self.args.json {
-                &mut silent_load_ui
-            } else {
-                ui
-            };
-            match load_for_run_with_trust_and_warnings(
-                &self.project_root,
-                &resolved_name,
-                &resolver,
-                effective_trust_policy,
-                &trust_store_path,
-                load_ui,
-            ) {
-                Ok(result) => result,
+            let unresolved = match load_for_run_unresolved(&self.project_root, &resolved_name) {
+                Ok(config) => config,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     self.emit_error(
                         ui,
@@ -580,22 +576,35 @@ impl Command for RunCommand {
                     return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
                 }
                 Err(e) => return Err(e),
+            };
+            if let Some(refused) =
+                self.refuse_invalid_configuration(ui, remote_source_problems(&unresolved))
+            {
+                return Ok(refused);
             }
+            self.with_load_ui(ui, |load_ui| {
+                resolve_extends_with_trust_and_warnings(
+                    unresolved,
+                    &ExtendsResolver::default(),
+                    remote_trust.policy(),
+                    remote_trust.store_path(),
+                    load_ui,
+                )
+            })?
         };
 
         for warning in &extends_warnings {
             self.emit_warning(ui, warning);
         }
 
-        let materialized_scripts = {
-            let mut silent_load_ui = SilentRunUI::new();
-            let load_ui: &mut dyn UserInterface = if self.args.json {
-                &mut silent_load_ui
-            } else {
-                ui
-            };
-            self.resolve_scripts(&config, effective_trust_policy, &trust_store_path, load_ui)?
-        };
+        if let Some(refused) =
+            self.refuse_invalid_configuration(ui, remote_source_problems(&config))
+        {
+            return Ok(refused);
+        }
+
+        let materialized_scripts =
+            self.with_load_ui(ui, |load_ui| self.resolve_scripts(&config, load_ui))?;
         if let Some(ref scripts) = materialized_scripts {
             for warning in &scripts.warnings {
                 self.emit_warning(ui, warning);
@@ -638,15 +647,10 @@ impl Command for RunCommand {
             self.emit_warning(ui, warning);
         }
 
-        let run_slot_errors = config.settings.run_slots.validation_errors();
-        if !run_slot_errors.is_empty() {
-            self.emit_error(
-                ui,
-                EXIT_CONFIG_ERROR,
-                "config",
-                &format!("Invalid configuration: {}", run_slot_errors.join("; ")),
-            );
-            return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+        if let Some(refused) =
+            self.refuse_invalid_configuration(ui, config.settings.run_slots.validation_errors())
+        {
+            return Ok(refused);
         }
 
         let mut state_errors: Vec<String> = crate::config::collect_state_validation_errors(&config)
@@ -658,14 +662,8 @@ impl Command for RunCommand {
                 .into_iter()
                 .map(|issue| issue.message),
         );
-        if !state_errors.is_empty() {
-            self.emit_error(
-                ui,
-                EXIT_CONFIG_ERROR,
-                "config",
-                &format!("Invalid configuration: {}", state_errors.join("; ")),
-            );
-            return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+        if let Some(refused) = self.refuse_invalid_configuration(ui, state_errors) {
+            return Ok(refused);
         }
 
         if !self.args.json && ui.output_mode() == OutputMode::Normal {
@@ -789,7 +787,9 @@ impl Command for RunCommand {
 
         let (mut state, baseline_migrations) = StateStore::load(&project_id)?;
 
-        let (steps, template_warnings) = self.resolve_steps(&config, Some(&env_name))?;
+        let (steps, template_warnings) = self.with_load_ui(ui, |load_ui| {
+            self.resolve_steps(&config, Some(&env_name), load_ui)
+        })?;
         for warning in &template_warnings {
             self.emit_warning(ui, warning);
         }
@@ -1082,6 +1082,7 @@ impl Command for RunCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TrustPolicy;
     use crate::ui::{MockUI, UiState};
     use std::fs;
     use tempfile::TempDir;
@@ -1095,8 +1096,9 @@ mod tests {
     }
 
     #[test]
-    fn effective_trust_policy_rejects_prompt_in_non_interactive_modes() {
+    fn remote_trust_for_run_rejects_prompt_when_no_one_can_answer() {
         let temp = TempDir::new().unwrap();
+        let trust_with = |policy| RemoteTrust::new(policy, temp.path().join("trusted_urls.yml"));
 
         for args in [
             RunArgs {
@@ -1112,39 +1114,70 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let prompt_cmd = RunCommand::new(temp.path(), args.clone());
-            assert_eq!(prompt_cmd.effective_trust_policy(), TrustPolicy::Reject);
-
-            let trust_all_cmd =
-                RunCommand::new(temp.path(), args.clone()).with_trust_policy(TrustPolicy::TrustAll);
-            assert_eq!(
-                trust_all_cmd.effective_trust_policy(),
-                TrustPolicy::TrustAll
-            );
-
-            let reject_cmd =
-                RunCommand::new(temp.path(), args).with_trust_policy(TrustPolicy::Reject);
-            assert_eq!(reject_cmd.effective_trust_policy(), TrustPolicy::Reject);
+            for (policy, expected) in [
+                (TrustPolicy::Prompt, TrustPolicy::Reject),
+                (TrustPolicy::TrustAll, TrustPolicy::TrustAll),
+                (TrustPolicy::Reject, TrustPolicy::Reject),
+            ] {
+                let cmd = RunCommand::new(temp.path(), args.clone())
+                    .with_remote_trust(trust_with(policy));
+                assert_eq!(cmd.remote_trust_for_run(true).policy(), expected);
+            }
         }
 
-        let interactive_prompt = RunCommand::new(temp.path(), RunArgs::default());
-        assert_eq!(
-            interactive_prompt.effective_trust_policy(),
-            TrustPolicy::Prompt
-        );
+        for (policy, expected) in [
+            (TrustPolicy::Prompt, TrustPolicy::Reject),
+            (TrustPolicy::TrustAll, TrustPolicy::TrustAll),
+            (TrustPolicy::Reject, TrustPolicy::Reject),
+        ] {
+            let cmd = RunCommand::new(temp.path(), RunArgs::default())
+                .with_remote_trust(trust_with(policy));
+            assert_eq!(cmd.remote_trust_for_run(false).policy(), expected);
+        }
 
-        let interactive_trust_all = RunCommand::new(temp.path(), RunArgs::default())
-            .with_trust_policy(TrustPolicy::TrustAll);
-        assert_eq!(
-            interactive_trust_all.effective_trust_policy(),
-            TrustPolicy::TrustAll
-        );
+        for policy in [
+            TrustPolicy::Prompt,
+            TrustPolicy::TrustAll,
+            TrustPolicy::Reject,
+        ] {
+            let cmd = RunCommand::new(temp.path(), RunArgs::default())
+                .with_remote_trust(trust_with(policy));
+            let trust = cmd.remote_trust_for_run(true);
+            assert_eq!(trust.policy(), policy);
+            assert_eq!(trust.store_path(), temp.path().join("trusted_urls.yml"));
+        }
+    }
 
-        let interactive_reject =
-            RunCommand::new(temp.path(), RunArgs::default()).with_trust_policy(TrustPolicy::Reject);
+    #[test]
+    fn refuse_invalid_configuration_fails_with_exit_2_and_joined_message() {
+        let temp = TempDir::new().unwrap();
+        let cmd = RunCommand::new(temp.path(), RunArgs::default());
+        let mut ui = MockUI::new();
+
+        assert!(cmd
+            .refuse_invalid_configuration(&mut ui, Vec::new())
+            .is_none());
+        let refused = cmd
+            .refuse_invalid_configuration(&mut ui, vec!["first".to_string(), "second".to_string()])
+            .unwrap();
+
+        assert!(!refused.success);
+        assert_eq!(refused.exit_code, EXIT_CONFIG_ERROR);
         assert_eq!(
-            interactive_reject.effective_trust_policy(),
-            TrustPolicy::Reject
+            ui.errors(),
+            &["Invalid configuration: first; second".to_string()]
+        );
+    }
+
+    #[test]
+    fn remote_source_problems_lists_messages() {
+        let config: crate::config::BivvyConfig =
+            serde_yaml::from_str("scripts:\n  gate.sh:\n    url: ftp://example.com/gate.sh\n")
+                .unwrap();
+
+        assert_eq!(
+            remote_source_problems(&config),
+            vec!["Script 'gate.sh' URL must be HTTP/HTTPS: ftp://example.com/gate.sh".to_string()]
         );
     }
 
@@ -1204,7 +1237,6 @@ mod tests {
     fn build_options_skip_behavior() {
         let temp = TempDir::new().unwrap();
 
-        // Default
         let args = RunArgs::default();
         let cmd = RunCommand::new(temp.path(), args);
         assert_eq!(
@@ -1213,7 +1245,6 @@ mod tests {
             SkipBehavior::SkipWithDependents
         );
 
-        // Skip only
         let args = RunArgs {
             skip_behavior: "skip_only".to_string(),
             ..Default::default()
@@ -1225,7 +1256,6 @@ mod tests {
             SkipBehavior::SkipOnly
         );
 
-        // Run anyway
         let args = RunArgs {
             skip_behavior: "run_anyway".to_string(),
             ..Default::default()
@@ -1323,8 +1353,6 @@ workflows:
 
     #[test]
     fn portable_workflow_file_runs_end_to_end() {
-        // A portable workflow file carries its own steps, so .bivvy/config.yml
-        // is empty besides app_name. `bivvy run greet` must work end-to-end.
         let temp = TempDir::new().unwrap();
         let bivvy_dir = temp.path().join(".bivvy");
         let workflows_dir = bivvy_dir.join("workflows");
@@ -1357,9 +1385,6 @@ workflow:
 
     #[test]
     fn malformed_sibling_workflow_does_not_break_named_run() {
-        // A broken workflow file in the sibling slot must NOT prevent
-        // `bivvy run good` from working — the new loader only parses the
-        // named file.
         let temp = TempDir::new().unwrap();
         let bivvy_dir = temp.path().join(".bivvy");
         let workflows_dir = bivvy_dir.join("workflows");
@@ -1413,8 +1438,6 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
 
-        // Summary "Setup complete!" is rendered through the workflow
-        // display, not the UI; verified in runner::display::workflow tests.
         cmd.execute(&mut ui).unwrap();
     }
 
@@ -1434,7 +1457,6 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
 
-        // Summary text grammar is verified in runner::display::workflow tests.
         cmd.execute(&mut ui).unwrap();
     }
 
@@ -1456,7 +1478,6 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
 
-        // Summary text grammar is verified in runner::display::workflow tests.
         cmd.execute(&mut ui).unwrap();
     }
 
@@ -1500,8 +1521,6 @@ workflows:
         );
 
         let dry_run_msg = &messages[idx];
-        // Red ANSI escape (color code 31) when colors are enabled, or
-        // plain text fallback when not. Either way, no "Config:" prefix.
         assert!(!messages.iter().any(|m| m.contains("Config:")));
         if crate::ui::should_use_colors() {
             assert!(
@@ -1531,9 +1550,6 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
 
-        // The run completes successfully. Summary content is asserted
-        // via runner::display tests; this test now only verifies the
-        // command executes against a MockUI without panic.
         cmd.execute(&mut ui).unwrap();
     }
 
@@ -1553,7 +1569,9 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
 
         let config = load_merged_config(temp.path()).unwrap();
-        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd
+            .resolve_steps(&config, None, &mut MockUI::new())
+            .unwrap();
 
         let brew_step = steps.get("brew").unwrap();
         assert!(
@@ -1583,7 +1601,7 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
 
         let config = load_merged_config(temp.path()).unwrap();
-        let result = cmd.resolve_steps(&config, None);
+        let result = cmd.resolve_steps(&config, None, &mut MockUI::new());
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -1610,7 +1628,9 @@ workflows:
         let cmd = RunCommand::new(temp.path(), args);
 
         let config = load_merged_config(temp.path()).unwrap();
-        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd
+            .resolve_steps(&config, None, &mut MockUI::new())
+            .unwrap();
 
         let hello_step = steps.get("hello").unwrap();
         assert_eq!(hello_step.execution.command, "echo hello");
@@ -1657,12 +1677,10 @@ workflows:
         let temp = setup_project(config);
         let args = RunArgs::default();
         let cmd = RunCommand::new(temp.path(), args);
-        // MockUI starts with Normal (no CLI override)
         let mut ui = MockUI::new();
 
         cmd.execute(&mut ui).unwrap();
 
-        // After execute, the output mode should have been changed to Quiet
         assert_eq!(ui.output_mode(), crate::ui::OutputMode::Quiet);
     }
 
@@ -1683,12 +1701,10 @@ workflows:
         let temp = setup_project(config);
         let args = RunArgs::default();
         let cmd = RunCommand::new(temp.path(), args);
-        // MockUI starts with Verbose (simulating --verbose CLI flag)
         let mut ui = MockUI::with_mode(crate::ui::OutputMode::Verbose);
 
         cmd.execute(&mut ui).unwrap();
 
-        // CLI flag should win, mode stays Verbose
         assert_eq!(ui.output_mode(), crate::ui::OutputMode::Verbose);
     }
 
@@ -1713,15 +1729,11 @@ workflows:
         let (resolved, warnings) = cmd.resolve_environment(&config);
         assert!(warnings.is_empty());
 
-        // Without flag or config default, environment is either auto-detected
-        // (e.g. "ci" in CI) or falls back to "development"
         match &resolved.source {
             crate::environment::resolver::EnvironmentSource::Fallback => {
                 assert_eq!(resolved.name, "development");
             }
-            crate::environment::resolver::EnvironmentSource::AutoDetected(_) => {
-                // Auto-detected from env vars (e.g. CI=true in GitHub Actions)
-            }
+            crate::environment::resolver::EnvironmentSource::AutoDetected(_) => {}
             other => panic!("Expected Fallback or AutoDetected, got {:?}", other),
         }
     }
@@ -1805,10 +1817,6 @@ workflows:
         let mut ui = MockUI::new();
 
         cmd.execute(&mut ui).unwrap();
-
-        // Run header rendering is verified in runner::display::workflow tests.
-        // Here we only verify the command executes successfully against the
-        // staging environment.
     }
 
     #[test]
@@ -1840,7 +1848,6 @@ workflows:
 
         let result = cmd.execute(&mut ui).unwrap();
 
-        // Should succeed using the "quick" workflow instead of "default"
         assert!(result.success);
     }
 
@@ -1876,7 +1883,6 @@ workflows:
 
         let result = cmd.execute(&mut ui).unwrap();
 
-        // Should succeed using "custom" workflow, not "quick"
         assert!(result.success);
     }
 
@@ -1900,10 +1906,14 @@ workflows:
 
         let config = load_merged_config(temp.path()).unwrap();
 
-        let (steps, _) = cmd.resolve_steps(&config, None).unwrap();
+        let (steps, _) = cmd
+            .resolve_steps(&config, None, &mut MockUI::new())
+            .unwrap();
         assert_eq!(steps.get("hello").unwrap().execution.command, "echo hello");
 
-        let (steps, _) = cmd.resolve_steps(&config, Some("ci")).unwrap();
+        let (steps, _) = cmd
+            .resolve_steps(&config, Some("ci"), &mut MockUI::new())
+            .unwrap();
         assert_eq!(
             steps.get("hello").unwrap().execution.command,
             "echo ci-hello"
@@ -1959,10 +1969,6 @@ workflows:
 
     #[test]
     fn execute_warns_on_unknown_config_fields_but_still_runs() {
-        // A typo under `settings:` (`paralel`) and inside a step (`comand`) is
-        // dropped by serde because the flattened schema cannot use serde's
-        // `deny_unknown_fields`. Bivvy must warn about both yet still load the
-        // config and run the step successfully.
         let config = r#"
 app_name: Test Project
 settings:
@@ -1998,7 +2004,6 @@ workflows:
             "expected a warning for the step typo, got: {:?}",
             ui.warnings()
         );
-        // The config still loaded and the step still ran.
         assert!(result.success);
         assert_eq!(result.exit_code, 0);
     }
@@ -2045,15 +2050,11 @@ workflows:
         ui.set_default_prompt_response("yes");
         ui.set_prompt_response("recovery_flaky", "retry");
 
-        // Clean up marker from any previous test run
         let _ = std::fs::remove_file("/tmp/bivvy_test_flaky");
 
         let result = cmd.execute(&mut ui).unwrap();
         assert!(result.success);
 
-        // Summary content is verified in runner::display::workflow tests.
-
-        // Clean up
         let _ = std::fs::remove_file("/tmp/bivvy_test_flaky");
     }
 
@@ -2079,9 +2080,6 @@ workflows:
         let result = cmd.execute(&mut ui).unwrap();
         assert!(!result.success);
         assert_eq!(result.exit_code, 1);
-
-        // The aborted hint goes through the workflow display, verified in
-        // runner::display::workflow tests.
     }
 
     #[test]
@@ -2152,7 +2150,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Command outputs via ui.error() directly
         assert!(ui.has_error("Unknown workflow"));
     }
 
@@ -2162,12 +2159,10 @@ workflows:
         let args = RunArgs::default();
         let cmd = RunCommand::new(temp.path(), args);
 
-        // Default config has diagnostic_funnel = true
         let config = crate::config::BivvyConfig::default();
         let options = cmd.build_options(&config);
         assert!(options.diagnostic_funnel);
 
-        // Config with diagnostic_funnel = false
         let mut config_off = crate::config::BivvyConfig::default();
         config_off.settings.execution.diagnostic_funnel = false;
         let options = cmd.build_options(&config_off);
@@ -2178,7 +2173,6 @@ workflows:
     fn build_options_diagnostic_funnel_cli_flag_overrides_config() {
         let temp = TempDir::new().unwrap();
 
-        // --diagnostic-funnel forces on even when config says false
         let args = RunArgs {
             diagnostic_funnel: true,
             ..Default::default()
@@ -2189,7 +2183,6 @@ workflows:
         let options = cmd.build_options(&config);
         assert!(options.diagnostic_funnel);
 
-        // --no-diagnostic-funnel forces off even when config says true
         let args = RunArgs {
             no_diagnostic_funnel: true,
             ..Default::default()
@@ -2273,7 +2266,6 @@ workflows:
         let config: crate::config::BivvyConfig = serde_yaml::from_str(yaml).unwrap();
         assert!(!config.settings.execution.diagnostic_funnel);
 
-        // Omitted means true (default)
         let yaml_default = r#"
 app_name: test
 steps:
@@ -2321,7 +2313,9 @@ workflows:
         let config: crate::config::BivvyConfig = serde_yaml::from_str(yaml).unwrap();
         let cmd = RunCommand::new(temp.path(), RunArgs::default());
 
-        let (dev_steps, _) = cmd.resolve_steps(&config, Some("development")).unwrap();
+        let (dev_steps, _) = cmd
+            .resolve_steps(&config, Some("development"), &mut MockUI::new())
+            .unwrap();
         assert_eq!(
             dev_steps["from-default"].behavior.slot_weight,
             Some(SlotWeight::Units(2))
@@ -2339,7 +2333,9 @@ workflows:
             Some(SlotWeight::Units(2))
         );
 
-        let (ci_steps, _) = cmd.resolve_steps(&config, Some("ci")).unwrap();
+        let (ci_steps, _) = cmd
+            .resolve_steps(&config, Some("ci"), &mut MockUI::new())
+            .unwrap();
         assert_eq!(
             ci_steps["from-default"].behavior.slot_weight,
             Some(SlotWeight::Units(2))

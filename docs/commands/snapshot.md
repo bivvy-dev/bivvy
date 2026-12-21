@@ -49,12 +49,14 @@ This is useful for:
 bivvy snapshot <slug>
 ```
 
-Hashes every change check target in the default workflow and stores the result under the given name. If no default workflow exists, all steps are included.
+Hashes every change check target in the default workflow and stores the result under the given name. Steps from included workflows are captured too. If no default workflow exists, all steps are included.
 
 | Option | Description |
 |--------|-------------|
 | `--step <name>` | Capture only for a specific step |
 | `--workflow <name>` | Capture only for steps in the given workflow |
+
+With `--workflow`, Bivvy loads the full config for that workflow, including remote `extends:` URLs. It asks you to approve each new URL before it downloads it. When no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
 
 ### list
 
@@ -130,4 +132,4 @@ Snapshots are stored per-project in `~/.bivvy/projects/{project_hash}/snapshots/
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `2` | Missing snapshot name (no slug or subcommand provided) |
+| `2` | Missing snapshot name (no slug or subcommand provided), or a remote URL was not approved |

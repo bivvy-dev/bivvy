@@ -310,12 +310,13 @@ impl<'a> WorkflowRunner<'a> {
                         }
                     }
 
-                    let step_reuse_recorded = decision::effective_reuse_recorded_result(
+                    let step_reuse_recorded = decision::effective_recorded_result_reuse(
                         step,
                         step_name,
                         &step_overrides,
                         global_reuse_recorded,
                         state_settings.is_tree_mode(),
+                        options.fresh,
                     );
                     let prepared_tree = tree_session.as_ref().and_then(|session| {
                         session.prepare_step(

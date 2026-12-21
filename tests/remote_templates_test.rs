@@ -5,9 +5,6 @@
 //! mocked HTTP registry (or a `git daemon` serving a local bare repo for
 //! the Git path), then assert on stdout, stderr, exit codes, and the
 //! resulting `.bivvy/config.yml` contents.
-//
-// `cargo_bin` is marked deprecated in favor of the macro form, but both
-// work; suppressing until assert_cmd stabilizes the new API.
 #![allow(deprecated)]
 
 use assert_cmd::cargo::cargo_bin;
@@ -44,8 +41,19 @@ fn write_local_template(temp: &TempDir, file_name: &str, body: &str) {
 /// caller writes to it; `add` and `templates` don't prompt unless an
 /// ambiguity arises, so this is enough for non-interactive runs.
 fn bivvy_cmd(temp: &TempDir) -> AssertCommand {
+    trusted_bivvy_cmd_in(temp.path())
+}
+
+/// Build a `bivvy` Command rooted at `project_root` that passes `--trust`.
+///
+/// Every test here downloads from a template source it set up itself, so
+/// `--trust` approves those URLs without a prompt. `HOME` is the project
+/// root, so the trust store `--trust` writes lives in the test's tempdir.
+fn trusted_bivvy_cmd_in(project_root: &Path) -> AssertCommand {
     let mut cmd = AssertCommand::new(cargo_bin("bivvy"));
-    cmd.current_dir(temp.path()).env("HOME", temp.path());
+    cmd.current_dir(project_root)
+        .env("HOME", project_root)
+        .arg("--trust");
     cmd
 }
 
@@ -54,10 +62,6 @@ fn read_config(temp: &TempDir) -> String {
     fs::read_to_string(temp.path().join(".bivvy/config.yml"))
         .expect("read config.yml after command")
 }
-
-// =========================================================================
-// `bivvy add` against remote sources
-// =========================================================================
 
 /// `bivvy add <name>` succeeds when `<name>` only exists in a configured
 /// remote HTTP template source. The config is rewritten with the new step
@@ -199,8 +203,6 @@ step:
         );
     });
 
-    // Lower number = higher priority. List the loser first to prove
-    // priority — not declaration order — is what wins.
     let config = format!(
         r#"app_name: Test
 template_sources:
@@ -276,7 +278,6 @@ workflows:
         .failure()
         .code(1);
 
-    // Config should NOT have been modified — the original line still wins.
     let after = read_config(&temp);
     assert!(
         after.contains("    command: echo already here"),
@@ -289,9 +290,6 @@ workflows:
 /// warning and skipped; the built-in registry still resolves.
 #[test]
 fn unreachable_remote_falls_back_to_builtins() {
-    // Pick a port that nothing is listening on. We let the OS allocate
-    // one, immediately drop the listener, and reuse the URL for a
-    // guaranteed connection-refused.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -312,8 +310,6 @@ workflows:
     );
     let temp = project_with_config(&config);
 
-    // bundle-install is a built-in template; it should still resolve even
-    // though the remote source is unreachable.
     bivvy_cmd(&temp)
         .args(["add", "bundle-install"])
         .timeout(std::time::Duration::from_secs(15))
@@ -372,10 +368,6 @@ workflows:
     );
 }
 
-// =========================================================================
-// `bivvy templates` against remote sources
-// =========================================================================
-
 /// `bivvy templates` lists templates discovered from a remote source
 /// alongside built-ins.
 #[test]
@@ -419,10 +411,6 @@ template_sources:
         "remote template description missing from listing:\n{stdout}"
     );
 }
-
-// =========================================================================
-// `bivvy run` against remote sources
-// =========================================================================
 
 /// Full lifecycle: configure a remote source, declare a step that
 /// references its template, and run the workflow. The remote template's
@@ -473,10 +461,6 @@ workflows:
     );
 }
 
-// =========================================================================
-// Git remote source — end-to-end via `git daemon`
-// =========================================================================
-
 /// Wrapper around a spawned `git daemon` child process that kills the
 /// daemon on drop, even if the test panics.
 struct GitDaemon {
@@ -485,8 +469,6 @@ struct GitDaemon {
 
 impl Drop for GitDaemon {
     fn drop(&mut self) {
-        // Best-effort kill; the daemon doesn't hold any state we care
-        // about preserving on cleanup.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -539,7 +521,6 @@ fn spawn_git_daemon(base_path: &Path, port: u16) -> Option<GitDaemon> {
     if wait_for_port(port, Duration::from_secs(5)) {
         Some(GitDaemon { child })
     } else {
-        // Daemon never came up. Still need to reap the child.
         let _ = {
             let mut c = child;
             c.kill().ok();
@@ -598,9 +579,6 @@ fn seed_bare_repo(base: &Path, name: &str, files: &[(&str, &str)]) -> std::path:
     run(&["commit", "-m", "Seed templates"], Some(&work));
     run(&["push", "origin", "HEAD:main"], Some(&work));
 
-    // git daemon's default `daemon.uploadpack` config requires this marker
-    // file to exist before it'll serve the repo when `--export-all` isn't
-    // sufficient on some platforms; create it as a belt-and-suspenders.
     fs::write(bare.join("git-daemon-export-ok"), "").ok();
 
     bare
@@ -653,8 +631,6 @@ step:
         }
     };
 
-    // Project root must be separate from the daemon's base_path so the
-    // bare repo isn't accidentally treated as a project.
     let project = TempDir::new().expect("project tempdir");
     let bivvy_dir = project.path().join(".bivvy");
     fs::create_dir_all(&bivvy_dir).unwrap();
@@ -674,9 +650,7 @@ workflows:
     );
     fs::write(bivvy_dir.join("config.yml"), config).unwrap();
 
-    let mut cmd = AssertCommand::new(cargo_bin("bivvy"));
-    cmd.current_dir(project.path())
-        .env("HOME", project.path())
+    trusted_bivvy_cmd_in(project.path())
         .args(["add", "git-served-tool"])
         .timeout(Duration::from_secs(20))
         .assert()

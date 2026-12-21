@@ -122,7 +122,7 @@ steps:
 
 ## Run Lock
 
-Set `run_lock: true` on a step to hold a worktree lock while the step runs. The lock records the process ID, workflow, step name, and starting git tree.
+Set `run_lock: true` on a step so only one locked step can run at a time in this worktree (this copy of your repository), across all runs. While it runs, Bivvy records which run, workflow, and step hold the lock.
 
 ```yaml
 steps:
@@ -132,11 +132,19 @@ steps:
     rerun_window: "0"
 ```
 
-While the step runs, other tools can check `bivvy status --active --json` to detect the active run and call `bivvy cancel` to stop the step and its child processes immediately. The lock is removed when the step finishes, fails, or is cancelled, and stale locks from crashed processes are ignored.
+If another run reaches a locked step while the lock is held, Bivvy does not start the step. It reports the step as blocked and exits with code `6`:
+
+```text
+Another run is active in this worktree (step 'test-suite' in workflow 'commit-check', pid 12345). Stop it with 'bivvy cancel' before starting another run.
+```
+
+The run that hit the lock starts no further steps. Steps it did not reach are reported as `pending`.
+
+To see whether a locked step is running, use [`bivvy status --active`](../commands/status.md#checking-for-an-active-run). To stop it and every program it started, use [`bivvy cancel`](../commands/cancel.md). Bivvy removes the lock when the step finishes, fails, or is cancelled. A lock left behind by a run that crashed is ignored.
 
 ## Run-Slot Weight
 
-When `settings.run_slots.budget` is configured, set `slot_weight` (alias `weight`) to declare how many machine-wide slots a step consumes while running.
+When `settings.run_slots.budget` is configured, set `slot_weight` to declare how many machine-wide slots a step consumes while running.
 
 ```yaml
 steps:
@@ -155,6 +163,7 @@ steps:
 - Set `slot_weight: all` (or `full`) to claim the entire configured budget.
 - Set a positive integer (such as `2` or `4`); values larger than the machine budget clamp to the budget so shared configs still run on smaller machines.
 - Set `slot_weight: 0` to let a lightweight step run without taking any slots.
+- `weight` is another name for `slot_weight`. You can use either one.
 
 See [Machine-Wide Run Slots and Resource Checks](settings.md#machine-wide-run-slots-and-resource-checks) for configuring the budget, wait limit, disk floor, and load limit.
 
@@ -174,10 +183,16 @@ steps:
       - "!src/generated/**"
 ```
 
-- If a worktree's diff against the step's shared baseline leaves all matching `input_files` unchanged, Bivvy counts the step as passed without running it.
-- Prefix a pattern with `!` to exclude matching paths.
+- If none of the files that match `input_files` changed since the step's shared baseline, Bivvy counts the step as passed without running it.
+- Write patterns relative to your project folder (the folder that holds `.bivvy/`).
+- A folder name, with or without a trailing `/`, matches every file inside it.
+- Prefix a pattern with `!` to exclude matching paths. Later patterns override earlier ones, so `!` excludes files matched by the patterns above it.
+- A list with only `!` patterns matches every file except the excluded ones.
+- Files ignored by `.gitignore` never count. A `.env` file is usually ignored, so list the variables it sets under `settings.state.key.env` instead.
 - Omit `input_files` to treat any changed file relative to the baseline as requiring a run.
 - You can also override `input_files` per environment or in workflow `overrides`.
+
+See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines work.
 
 ## Requiring Passed Steps Across Runs (`requires_passed`)
 
@@ -208,7 +223,7 @@ steps:
 
 If any required step has not passed on its current inputs, Bivvy refuses to run the gated step, names every missing step, and exits with code `6` (and `block_reason: "required_steps_not_passed"` under `--json`).
 
-By default, `requires_passed` is a hard gate: `--force`, `--force-all`, step `force: true`, and skip prompts cannot bypass it. To allow `--force` or `--force-all` to bypass a gate, use the object form with `hard: false`:
+By default, `requires_passed` is a hard gate: `--force`, `--force-all`, step `force: true`, and skip prompts cannot bypass it. To let `--force`, `--force-all`, step `force: true`, or a workflow `force` entry bypass a gate, use the object form with `hard: false`:
 
 ```yaml
 steps:
@@ -219,9 +234,14 @@ steps:
       hard: false
 ```
 
-- Editing a file only makes a step's earlier pass stop counting when that file matches the step's own `input_files`.
+- `requires_passed` only works when `settings.state.mode` is `tree` and the project is in a git repository. Otherwise Bivvy blocks the step on every run and exits with code `6`.
+- A required step's earlier pass stops counting when you change a file that matches that step's `input_files`. If the required step has no `input_files`, changing any file makes it run again.
+- A required step counts only after it has actually run and passed on the current files. If its `check` passed and Bivvy skipped it, it does not count. Run it once with `--force` to record a pass.
+- If a required step's `input_files` change while it is running, Bivvy does not save its pass.
 - In a full workflow run, Bivvy runs any in-workflow `requires_passed` prerequisites before the gated step.
 - You can override `requires_passed` per environment or in workflow `overrides`.
+
+See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how recorded results work.
 
 ## Reusing Recorded Results (`reuse_recorded_result`)
 
@@ -249,6 +269,8 @@ steps:
 - Set `reuse_recorded_result: false` to always run the step while still recording its pass or failure for downstream `requires_passed` gates.
 - Omit `reuse_recorded_result` to keep the default (`true` in `tree` mode, `false` in `folder` mode).
 
+See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how recorded results work.
+
 ## Timeouts and No-Output Watchdog
 
 Set `timeout` to stop a step if it runs longer than a fixed wall-clock limit, and set `no_output_timeout` to stop a step if it produces no stdout or stderr output for a set duration.
@@ -263,7 +285,9 @@ steps:
 
 Both fields accept whole seconds (such as `600`) or duration strings with a unit suffix (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`). Set either field to `0`, `"0"`, `"none"`, or `"off"` to disable a default inherited from `settings.defaults`.
 
-When either limit is exceeded, Bivvy stops the step and its child processes, marks the step as failed, and records the timeout or watchdog reason in run output, `bivvy status`, and `bivvy last`.
+The `timeout` limit covers the step's `before` commands, its command, and its `after` commands together. Each retry gets the full limit again.
+
+When either limit runs out, Bivvy stops the step and every process it started, and marks the step as failed. The error reads `Command timed out after 30m` or `Command stopped after 5m with no output`. You can see it in the run output, in `bivvy last`, and in the `error` field of `bivvy status --json`.
 
 ## Elevated Permissions
 
@@ -474,7 +498,7 @@ By default, `after` commands run only when the step succeeds.
 
 ### Run After Commands on Any Outcome
 
-Set `after_always: true` to run a step's `after` commands whether the step passes, fails, stops in a `before` hook, or is interrupted with Ctrl-C or `bivvy cancel`:
+Set `after_always: true` to run a step's `after` commands whether the step passes, fails, stops in a `before` hook, or is interrupted with Ctrl-C or [`bivvy cancel`](../commands/cancel.md):
 
 ```yaml
 steps:
@@ -487,17 +511,19 @@ steps:
 
 You can also set `after_always` as a global default under `settings.defaults.after_always`, as a workflow default under `workflows.<name>.settings.after_always`, or per step inside `workflows.<name>.overrides.<step>.after_always`.
 
-Each `after` command receives the step outcome in environment variables:
+Every `after` command receives the step outcome in environment variables, whether or not `after_always` is set:
 
 | Variable | Value |
 |----------|-------|
 | `BIVVY_STEP_OUTCOME` | `passed`, `failed`, or `cancelled` |
 | `BIVVY_STEP_NAME` | Name of the step |
-| `BIVVY_STEP_EXIT_CODE` | Step command exit code when available (unset if a `before` hook failed or the step was interrupted) |
+| `BIVVY_STEP_EXIT_CODE` | Step command exit code when available. Unset if a `before` command failed, the step timed out, the command could not start, or the step was interrupted. |
 
 When `after_always: true` is enabled, a failing `after` command is reported in stderr and logs without changing the step's own result or hiding the step's own error, and any remaining `after` commands still run.
 
 When a step passes with `after_always: true`, its `after` commands share the time left in the step's `timeout` and are covered by `no_output_timeout`; if a limit is hit, the command is stopped and reported as an `after` command error without changing the step result. When a step fails or is cancelled, `after` commands still run even if the step's `timeout` already expired, while `no_output_timeout` still stops hung teardown commands.
+
+In a [parallel run](settings.md#parallel-execution), a step with `after_always: true` and `after` commands does not run at the same time as another such step or a `run_lock` step.
 
 ## Requirements
 

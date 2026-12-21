@@ -36,43 +36,27 @@ fn extends_and_scripts_first_download_unchanged_304_and_changed_200_run_fetched_
     let workflow_url =
         server.url("/repos/example-org/example-config/contents/workflows/commit.yml");
 
-    let remote_workflow_v1 = format!(
-        r#"
-scripts:
-  gate.sh:
-    url: "{gate_url}"
-  gate/helper.sh:
-    url: "{helper_url}"
-    executable: false
+    let remote_workflow_v1 = r#"
 steps:
   gate-check:
     title: "Run shared gate script"
-    command: "${{scripts_dir}}/gate.sh check && ${{scripts.gate.sh}} direct && gate.sh from-path"
+    command: "${scripts_dir}/gate.sh check && ${scripts.gate.sh} direct && gate.sh from-path"
     rerun_window: "0"
 workflows:
   commit:
     steps: [gate-check]
-"#
-    );
+"#;
 
-    let remote_workflow_v2 = format!(
-        r#"
-scripts:
-  gate.sh:
-    url: "{gate_url}"
-  gate/helper.sh:
-    url: "{helper_url}"
-    executable: false
+    let remote_workflow_v2 = r#"
 steps:
   gate-check:
     title: "Run shared gate script v2"
-    command: "${{scripts_dir}}/gate.sh wf-v2"
+    command: "${scripts_dir}/gate.sh wf-v2"
     rerun_window: "0"
 workflows:
   commit:
     steps: [gate-check]
-"#
-    );
+"#;
 
     let mut wf_mock1 = server.mock(|when, then| {
         when.method(GET)
@@ -81,7 +65,7 @@ workflows:
             .header("User-Agent", "bivvy");
         then.status(200)
             .header("ETag", "\"wf-v1\"")
-            .body(&remote_workflow_v1);
+            .body(remote_workflow_v1);
     });
     let mut gate_mock1 = server.mock(|when, then| {
         when.method(GET)
@@ -107,6 +91,12 @@ workflows:
 app_name: ConsumerRepo
 extends:
   - url: "{workflow_url}"
+scripts:
+  gate.sh:
+    url: "{gate_url}"
+  gate/helper.sh:
+    url: "{helper_url}"
+    executable: false
 "#
         ),
     );
@@ -176,7 +166,7 @@ extends:
             .header("If-None-Match", "\"wf-v1\"");
         then.status(200)
             .header("ETag", "\"wf-v2\"")
-            .body(&remote_workflow_v2);
+            .body(remote_workflow_v2);
     });
     let mut gate_304_again = server.mock(|when, then| {
         when.method(GET)
@@ -288,7 +278,7 @@ workflows:
     );
 
     let out1 = bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success()
         .get_output()
@@ -308,7 +298,7 @@ workflows:
     });
 
     let out2 = bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success()
         .get_output()
@@ -336,7 +326,7 @@ step:
     });
 
     let out3 = bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success()
         .get_output()
@@ -360,7 +350,7 @@ step:
         then.status(304);
     });
     bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success();
     mock4.assert_calls(1);
@@ -519,7 +509,7 @@ workflows:
     );
 
     let out1 = bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success()
         .get_output()
@@ -537,7 +527,7 @@ workflows:
     handle.join().unwrap();
 
     let out2 = bivvy_cmd(project.path(), home.path())
-        .args(["run", "--non-interactive"])
+        .args(["run", "--non-interactive", "--trust"])
         .assert()
         .success()
         .get_output()
@@ -1146,13 +1136,13 @@ workflows:
     );
 
     bivvy_cmd(tpl_project.path(), tpl_home.path())
-        .arg("templates")
+        .args(["--trust", "templates"])
         .assert()
         .success();
     tpl_handle.join().unwrap();
 
     let offline_templates = bivvy_cmd(tpl_project.path(), tpl_home.path())
-        .arg("templates")
+        .args(["--trust", "templates"])
         .assert()
         .success()
         .get_output()
@@ -1172,7 +1162,7 @@ workflows:
     );
 
     let offline_add = bivvy_cmd(tpl_project.path(), tpl_home.path())
-        .args(["add", "cached-remote-tpl"])
+        .args(["--trust", "add", "cached-remote-tpl"])
         .assert()
         .success()
         .get_output()
@@ -1213,7 +1203,7 @@ workflows:
     );
 
     let out = bivvy_cmd(project.path(), home.path())
-        .args(["add", "missing-remote-template"])
+        .args(["--trust", "add", "missing-remote-template"])
         .assert()
         .failure()
         .get_output()

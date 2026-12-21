@@ -78,7 +78,7 @@ bivvy lint --no-rule app-name-format
 | `--workflow <NAME>` | Force lookup as a workflow file: `.bivvy/workflows/<NAME>.yml`. |
 | `--step <NAME>` | Force lookup as a step file: `.bivvy/steps/<NAME>.yml`. |
 | `--config-only` | Lint `.bivvy/config.yml` only. This is the default when no target is given. Named `--config-only` rather than `--config` to avoid collision with the global `-c, --config <PATH>` option. |
-| `--all` | Lint every file in the merged state — the legacy "lint everything" behavior, now opt-in. |
+| `--all` | Lint every file in the merged configuration. |
 | `--format <FORMAT>` | Output format: `human` (default), `json`, or `sarif`. |
 | `--fix` | Auto-fix simple issues. |
 | `--strict` | Treat warnings as errors. |
@@ -87,7 +87,7 @@ bivvy lint --no-rule app-name-format
 | `--rule <ID>` | Run only this rule. Repeatable; pass it once per rule to allow. |
 | `--no-rule <ID>` | Skip this rule. Repeatable; pass it once per rule to disable. Applied after `--rule` filtering. |
 
-`--workflow`, `--step`, `--config-only`, and `--all` are mutually exclusive — pass at most one.
+`--workflow`, `--step`, `--config-only`, and `--all` cannot be combined. Pass at most one.
 
 ## Scope and Load Profile
 
@@ -99,7 +99,15 @@ By default, `bivvy lint` validates only `.bivvy/config.yml` (project-only load, 
 | Positional `<name>` | The matching `.bivvy/workflows/<name>.yml` or `.bivvy/steps/<name>.yml`, plus the project file for context (settings, templates, custom requirements) |
 | `--workflow <name>` | `.bivvy/workflows/<name>.yml` plus the project file for context |
 | `--step <name>` | `.bivvy/steps/<name>.yml` plus the project file for context |
-| `--all` | Full merged config — every file the loader can find, including `~/.bivvy/`, `extends:`, `.bivvy/steps/*.yml`, every `.bivvy/workflows/*.yml`, and `.bivvy/config.local.yml` |
+| `--all` | Full merged config: every file Bivvy can find, including `~/.bivvy/`, `extends:`, `.bivvy/steps/*.yml`, every `.bivvy/workflows/*.yml`, and `.bivvy/config.local.yml` |
+
+`bivvy lint` asks you to approve each new `template_sources:` URL before it downloads it. With `--all`, it also asks before it downloads each new `extends:` URL. With `--format json` or `--format sarif`, or when no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
+
+If a URL it downloads leads to an address Bivvy refuses, `bivvy lint` stops with exit code `2`, the same as `bivvy run`. See [Addresses Bivvy refuses](../configuration/index.md#addresses-bivvy-refuses).
+
+If a `template_sources:` URL is not valid, such as a URL with hidden control characters or a Git URL that Bivvy cannot use, `bivvy lint` stops with exit code `2`, the same as `bivvy run`.
+
+If the config has a bad script, `extends:` URL, or `auth:` setting, `bivvy lint` reports it without downloading anything. See [Lint Rules](../reference/lint-rules.md#invalid-script).
 
 Targeted lint (`<name>`, `--workflow`, `--step`) does not parse sibling workflow files, so a malformed neighbor cannot block linting of an unrelated workflow.
 
@@ -143,7 +151,7 @@ bivvy lint --all
 |------|---------|
 | 0 | No errors (warnings OK) |
 | 1 | Errors found |
-| 2 | No configuration found |
+| 2 | No configuration found, a remote URL was not approved or was refused, or a `template_sources:` URL is not valid |
 
 With `--strict`, warnings also cause exit code 1.
 
@@ -193,7 +201,8 @@ format:
        |
     31 | my-settings:
        | ^^^^^^^^^^^ expected one of: app_name, settings, template_sources,
-       |             steps, workflows, secrets, extends, requirements, vars
+       |             steps, workflows, secrets, extends, scripts,
+       |             requirements, vars
        |
        = help: did you mean `settings`?
 ```

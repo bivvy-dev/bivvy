@@ -28,7 +28,7 @@ optional underscore separator).
 | `private_key` | `PRIVATE_KEY`, `SSH_PRIVATE_KEY` |
 | `connection_string` | `CONNECTION_STRING`, `DATABASE_URL`, `*_DATABASE_URL` |
 
-Match is on the variable **name** only — Bivvy does not inspect the
+Match is on the variable **name** only. Bivvy does not inspect the
 value or attempt entropy analysis. Each pattern matches case-
 insensitively, with an optional underscore between any prefix and
 the keyword (so both `API_KEY` and `APIKEY` match).
@@ -46,7 +46,7 @@ settings:
     - VENDOR_CREDENTIALS
 ```
 
-Custom entries are matched as **exact names** — no wildcards, globs,
+Custom entries are matched as **exact names**, with no wildcards, globs,
 or substring matching. `MY_CUSTOM_SECRET` matches only the literal
 variable named `MY_CUSTOM_SECRET`. To match a family of names, add
 each one explicitly or rely on the built-in patterns above.
@@ -74,11 +74,21 @@ redacted.
 
 Secrets are masked in:
 
-1. **Command output** — stdout and stderr from executed steps
-2. **Log files** — when JSONL event logging is enabled
-3. **Status messages** — progress and status output
-4. **Error and telemetry reports** — failure summaries and
+1. **Command output**: stdout and stderr from executed steps
+2. **Log files**: when JSONL event logging is enabled
+3. **Status messages**: progress and status output
+4. **Error and telemetry reports**: failure summaries and
    diagnostic-funnel input
+
+## Tokens for Remote Files
+
+Bivvy keeps the tokens it uses for `extends:`, `scripts:`, and `template_sources:` out of its own messages. Steps can still see the token variable, so a step that prints it would show its value. Give the variable a name that matches a built-in pattern, such as one ending in `_TOKEN`, or add it to `settings.secret_env`:
+
+```yaml
+settings:
+  secret_env:
+    - GH_PAT
+```
 
 ## Sensitive Steps
 

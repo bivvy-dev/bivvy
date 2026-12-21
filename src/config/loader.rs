@@ -4,12 +4,13 @@
 //! various locations in the correct priority order.
 
 use crate::config::discovery::Discovery;
-use crate::config::extends::ExtendsResolver;
+use crate::config::extends::{ExtendsResolver, ExtendsUrlError};
 use crate::config::merger::merge_configs;
+use crate::config::remote_trust::{RemoteTrust, RemoteUrlKind, TrustSession};
 use crate::config::schema::{BivvyConfig, StepConfig, WorkflowConfig, WorkflowFile};
 use crate::config::trust::{TrustPolicy, TrustStore};
 use crate::error::{BivvyError, Result};
-use crate::ui::{Prompt, PromptResult, PromptType, Prompter};
+use crate::ui::{NonInteractiveUI, OutputMode, Prompter};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,7 +62,7 @@ impl ConfigPaths {
     /// Discover config files for the given project root.
     pub fn discover(project_root: &Path) -> Self {
         Self {
-            extends: Vec::new(), // Populated later after parsing project config
+            extends: Vec::new(),
             user_global: Self::find_user_global(),
             project: Self::find_project_config(project_root),
             split_steps: Self::find_split_files(project_root, "steps"),
@@ -188,11 +189,8 @@ fn ensure_global_config_in(home: PathBuf) {
         return;
     }
 
-    // Write schema.json on every run so it stays current after upgrades.
     let schema_path = bivvy_dir.join("schema.json");
     if let Err(e) = fs::write(&schema_path, crate::lint::schema_json()) {
-        // Editor IntelliSense depends on this file. Failing silently
-        // degrades the user experience without any signal.
         tracing::warn!(
             "ensure_global_config: failed to write {:?}: {}",
             schema_path,
@@ -200,7 +198,6 @@ fn ensure_global_config_in(home: PathBuf) {
         );
     }
 
-    // Only create config.yml if it doesn't exist yet.
     let config_path = bivvy_dir.join("config.yml");
     if !config_path.exists() {
         let schema_display = schema_path.display();
@@ -249,17 +246,14 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     let mut current = start.to_path_buf();
 
     loop {
-        // Check for .bivvy directory
         if current.join(".bivvy").is_dir() {
             return Some(current);
         }
 
-        // Check for .git directory (fallback)
         if current.join(".git").exists() {
             return Some(current);
         }
 
-        // Move up one directory
         if !current.pop() {
             return None;
         }
@@ -691,36 +685,28 @@ fn collect_config_values(
 ) -> Result<Vec<serde_yaml::Value>> {
     let mut configs = Vec::new();
 
-    // 1. Remote extends (populated later by resolver)
     for p in &paths.extends {
         configs.push(load_config_value(p)?);
     }
 
-    // 2. User global
     if let Some(p) = &paths.user_global {
         configs.push(load_config_value(p)?);
     }
 
-    // 3. Project config
     if let Some(p) = &paths.project {
         configs.push(load_config_value(p)?);
     }
 
-    // 4. Split-file steps
     if let Some(v) = load_split_files(&paths.split_steps, "steps")? {
         configs.push(v);
     }
 
-    // Pre-read local overrides so transitive workflow discovery sees includes
-    // added or replaced by `.bivvy/config.local.yml`, while still pushing it at
-    // step 6 to preserve final merge priority.
     let project_local = paths
         .project_local
         .as_ref()
         .map(|p| load_config_value(p))
         .transpose()?;
 
-    // 5. Split-file workflows (selected per request)
     match workflows {
         WorkflowSelection::All => {
             if let Some(v) = load_split_workflow_files_all(&paths.split_workflows)? {
@@ -742,12 +728,67 @@ fn collect_config_values(
         }
     }
 
-    // 6. Local overrides
     if let Some(v) = project_local {
         configs.push(v);
     }
 
     Ok(configs)
+}
+
+/// Discover, merge and parse every config file without resolving `extends:`.
+fn merge_config_files(
+    project_root: &Path,
+    workflows: WorkflowSelection<'_>,
+) -> Result<BivvyConfig> {
+    let paths = ConfigPaths::discover(project_root);
+
+    if !paths.has_project_config() {
+        return Err(BivvyError::ConfigNotFound {
+            path: project_root.join(".bivvy").join("config.yml"),
+        });
+    }
+
+    let configs = collect_config_values(&paths, workflows)?;
+    let merged = merge_configs(&configs);
+
+    let mut config: BivvyConfig =
+        serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
+            path: project_root.join(".bivvy").join("config.yml"),
+            message: format!("Failed to parse merged config: {}", e),
+        })?;
+
+    config.migrate_deprecated_fields();
+    Ok(config)
+}
+
+fn log_warnings(warnings: Vec<String>) {
+    for warning in warnings {
+        tracing::warn!("{}", warning);
+    }
+}
+
+/// Resolve `extends:` using only URLs that are already in the trust store.
+///
+/// Never prompts. An `extends:` URL that has not been approved fails with
+/// [`BivvyError::UntrustedUrl`] before anything is downloaded.
+fn resolve_extends_with_approved_urls_only(config: BivvyConfig) -> Result<BivvyConfig> {
+    resolve_extends_with_approved_urls_in(config, &TrustStore::default_path())
+}
+
+fn resolve_extends_with_approved_urls_in(
+    config: BivvyConfig,
+    store_path: &Path,
+) -> Result<BivvyConfig> {
+    let mut refusing_prompter = NonInteractiveUI::new(OutputMode::Quiet);
+    let (resolved, warnings) = resolve_extends_with_trust_and_warnings(
+        config,
+        &ExtendsResolver::default(),
+        TrustPolicy::Reject,
+        store_path,
+        &mut refusing_prompter,
+    )?;
+    log_warnings(warnings);
+    Ok(resolved)
 }
 
 /// Load and merge all config files for a project.
@@ -760,53 +801,44 @@ fn collect_config_values(
 /// 5. Split-file workflows (`.bivvy/workflows/*.yml`)
 /// 6. Local overrides (`.bivvy/config.local.yml`)
 ///
+/// Remote `extends:` URLs are downloaded only when they are already in the
+/// trust store. Use [`load_merged_config_with_trust`] to ask the user or to
+/// trust new URLs.
+///
 /// # Errors
 ///
 /// Returns `ConfigNotFound` if no project config exists.
 /// Returns `ConfigParseError` if any config file is invalid.
+/// Returns `UntrustedUrl` if an `extends:` URL has not been approved.
 pub fn load_merged_config(project_root: &Path) -> Result<BivvyConfig> {
-    load_merged_config_with_resolver(project_root, &ExtendsResolver::default())
+    resolve_extends_with_approved_urls_only(load_merged_config_unresolved(project_root)?)
 }
 
-/// Load and merge configs with a specific extends resolver.
+/// Load and merge all config files without downloading `extends:` URLs.
 ///
-/// This is the implementation behind `load_merged_config`, exposed
-/// separately to allow injecting a custom resolver for testing.
-pub fn load_merged_config_with_resolver(
-    project_root: &Path,
-    resolver: &ExtendsResolver,
-) -> Result<BivvyConfig> {
-    let paths = ConfigPaths::discover(project_root);
-
-    if !paths.has_project_config() {
-        return Err(BivvyError::ConfigNotFound {
-            path: project_root.join(".bivvy").join("config.yml"),
-        });
-    }
-
-    let configs = collect_config_values(&paths, WorkflowSelection::All)?;
-
-    // Merge all configs
-    let merged = merge_configs(&configs);
-
-    // Parse merged value into typed config
-    let config: BivvyConfig =
-        serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
-            path: project_root.join(".bivvy").join("config.yml"),
-            message: format!("Failed to parse merged config: {}", e),
-        })?;
-
-    // Migrate deprecated fields (watches → change checks, etc.)
-    let mut config = config;
-    config.migrate_deprecated_fields();
-
-    // Resolve extends if present
-    if config.extends.is_some() {
-        let resolved = resolver.resolve(&config)?;
-        Ok(resolved)
-    } else {
-        Ok(config)
-    }
+/// The returned config still holds its `extends:` entries, so callers can
+/// check them before anything is downloaded.
+///
+/// # Example
+///
+/// ```
+/// use bivvy::config::load_merged_config_unresolved;
+/// use std::fs;
+/// use tempfile::TempDir;
+///
+/// let temp = TempDir::new().unwrap();
+/// fs::create_dir_all(temp.path().join(".bivvy")).unwrap();
+/// fs::write(
+///     temp.path().join(".bivvy/config.yml"),
+///     "app_name: demo\nextends:\n  - url: https://example.com/base.yml\n",
+/// )
+/// .unwrap();
+///
+/// let config = load_merged_config_unresolved(temp.path()).unwrap();
+/// assert_eq!(config.extends.unwrap()[0].url, "https://example.com/base.yml");
+/// ```
+pub fn load_merged_config_unresolved(project_root: &Path) -> Result<BivvyConfig> {
+    merge_config_files(project_root, WorkflowSelection::All)
 }
 
 /// Load and merge configs with trust verification for remote extends URLs.
@@ -832,9 +864,7 @@ pub fn load_merged_config_with_trust(
         trust_store_path,
         ui,
     )?;
-    for warning in warnings {
-        tracing::warn!("{}", warning);
-    }
+    log_warnings(warnings);
     Ok(config)
 }
 
@@ -846,86 +876,8 @@ pub fn load_merged_config_with_trust_and_warnings(
     trust_store_path: &Path,
     ui: &mut dyn Prompter,
 ) -> Result<(BivvyConfig, Vec<String>)> {
-    let paths = ConfigPaths::discover(project_root);
-
-    if !paths.has_project_config() {
-        return Err(BivvyError::ConfigNotFound {
-            path: project_root.join(".bivvy").join("config.yml"),
-        });
-    }
-
-    let configs = collect_config_values(&paths, WorkflowSelection::All)?;
-
-    let merged = merge_configs(&configs);
-
-    let mut config: BivvyConfig =
-        serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
-            path: project_root.join(".bivvy").join("config.yml"),
-            message: format!("Failed to parse merged config: {}", e),
-        })?;
-
-    config.migrate_deprecated_fields();
-
+    let config = load_merged_config_unresolved(project_root)?;
     resolve_extends_with_trust_and_warnings(config, resolver, trust_policy, trust_store_path, ui)
-}
-
-/// Check trust for a remote URL against `trust_store` and `trust_policy`.
-///
-/// Updates `trust_store` and sets `store_modified` when a URL is newly trusted.
-/// Stores any structured [`BivvyError`] in `trust_error` so callers can recover
-/// it after passing through an `anyhow::Result` boundary.
-pub fn verify_remote_url_trust(
-    url: &str,
-    label: &str,
-    trust_store: &mut TrustStore,
-    store_modified: &mut bool,
-    trust_policy: TrustPolicy,
-    ui: &mut dyn Prompter,
-    trust_error: &mut Option<BivvyError>,
-) -> anyhow::Result<()> {
-    if trust_store.is_trusted(url) {
-        return Ok(());
-    }
-
-    match trust_policy {
-        TrustPolicy::TrustAll => {
-            trust_store.trust(url);
-            *store_modified = true;
-            Ok(())
-        }
-        TrustPolicy::Reject => {
-            let err = BivvyError::UntrustedUrl {
-                kind: label.to_string(),
-                url: url.to_string(),
-            };
-            let msg = err.to_string();
-            *trust_error = Some(err);
-            Err(anyhow::anyhow!(msg))
-        }
-        TrustPolicy::Prompt => {
-            let prompt = Prompt {
-                key: format!("trust_url_{}", url),
-                question: format!("Trust remote {} from {}? (y/N)", label, url),
-                prompt_type: PromptType::Confirm,
-                default: Some("false".to_string()),
-            };
-
-            match ui.prompt(&prompt) {
-                Ok(PromptResult::Bool(true)) => {
-                    trust_store.trust(url);
-                    *store_modified = true;
-                    Ok(())
-                }
-                _ => {
-                    let msg = format!("Untrusted remote {} URL rejected by user: {}", label, url);
-                    *trust_error = Some(BivvyError::ConfigValidationError {
-                        message: msg.clone(),
-                    });
-                    Err(anyhow::anyhow!(msg))
-                }
-            }
-        }
-    }
 }
 
 /// Resolve remote `extends:` entries with trust verification, returning the
@@ -941,31 +893,26 @@ pub fn resolve_extends_with_trust_and_warnings(
         return Ok((config, Vec::new()));
     }
 
-    let mut trust_store = TrustStore::load(trust_store_path).map_err(BivvyError::Other)?;
-    let mut store_modified = false;
-    let mut trust_error: Option<BivvyError> = None;
+    let trust = RemoteTrust::new(trust_policy, trust_store_path.to_path_buf());
+    let mut session = TrustSession::open(&trust)?;
 
     let (resolved, warnings) = resolver
         .resolve_with_trust_and_warnings(&config, &mut |url: &str| {
-            verify_remote_url_trust(
-                url,
-                "config",
-                &mut trust_store,
-                &mut store_modified,
-                trust_policy,
-                ui,
-                &mut trust_error,
-            )
+            session.verify(url, RemoteUrlKind::Config, ui)
         })
-        .map_err(|e| trust_error.take().unwrap_or(BivvyError::Other(e)))?;
+        .map_err(|e| session.take_error().unwrap_or_else(|| extends_failure(e)))?;
 
-    if store_modified {
-        trust_store
-            .save(trust_store_path)
-            .map_err(BivvyError::Other)?;
-    }
-
+    session.finish()?;
     Ok((resolved, warnings))
+}
+
+fn extends_failure(error: anyhow::Error) -> BivvyError {
+    match error.downcast_ref::<ExtendsUrlError>() {
+        Some(url_error) => BivvyError::RefusedExtendsUrl {
+            message: url_error.to_string(),
+        },
+        None => BivvyError::from_remote_failure(error),
+    }
 }
 
 /// Load config with optional path override.
@@ -974,7 +921,6 @@ pub fn resolve_extends_with_trust_and_warnings(
 /// Otherwise, discovers and merges all config files.
 pub fn load_config(project_root: &Path, config_override: Option<&Path>) -> Result<BivvyConfig> {
     if let Some(override_path) = config_override {
-        // Direct load of specified file, no merging
         load_config_file(override_path)
     } else {
         load_merged_config(project_root)
@@ -1006,43 +952,20 @@ pub fn load_project_config(project_root: &Path) -> Result<BivvyConfig> {
 /// the named workflow file → local) and produces a final
 /// [`BivvyConfig`]. Other workflow files are not parsed, so a malformed
 /// sibling cannot break a run of an unrelated workflow.
+///
+/// Remote `extends:` URLs are downloaded only when they are already in the
+/// trust store. Use [`load_for_run_with_trust`] to ask the user or to trust
+/// new URLs.
 pub fn load_for_run(project_root: &Path, workflow_name: &str) -> Result<BivvyConfig> {
-    load_for_run_with_resolver(project_root, workflow_name, &ExtendsResolver::default())
+    resolve_extends_with_approved_urls_only(load_for_run_unresolved(project_root, workflow_name)?)
 }
 
-/// Variant of [`load_for_run`] that accepts a custom extends resolver.
+/// Variant of [`load_for_run`] that does not download `extends:` URLs.
 ///
-/// Exposed for tests that inject a mocked HTTP server.
-pub fn load_for_run_with_resolver(
-    project_root: &Path,
-    workflow_name: &str,
-    resolver: &ExtendsResolver,
-) -> Result<BivvyConfig> {
-    let paths = ConfigPaths::discover(project_root);
-
-    if !paths.has_project_config() {
-        return Err(BivvyError::ConfigNotFound {
-            path: project_root.join(".bivvy").join("config.yml"),
-        });
-    }
-
-    let configs = collect_config_values(&paths, WorkflowSelection::One(workflow_name))?;
-    let merged = merge_configs(&configs);
-
-    let mut config: BivvyConfig =
-        serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
-            path: project_root.join(".bivvy").join("config.yml"),
-            message: format!("Failed to parse merged config: {}", e),
-        })?;
-
-    config.migrate_deprecated_fields();
-
-    if config.extends.is_some() {
-        let resolved = resolver.resolve(&config)?;
-        Ok(resolved)
-    } else {
-        Ok(config)
-    }
+/// The returned config still holds its `extends:` entries, so callers can
+/// check them before anything is downloaded.
+pub fn load_for_run_unresolved(project_root: &Path, workflow_name: &str) -> Result<BivvyConfig> {
+    merge_config_files(project_root, WorkflowSelection::One(workflow_name))
 }
 
 /// Variant of [`load_for_run`] with trust verification for remote `extends:` URLs.
@@ -1066,9 +989,7 @@ pub fn load_for_run_with_trust(
         trust_store_path,
         ui,
     )?;
-    for warning in warnings {
-        tracing::warn!("{}", warning);
-    }
+    log_warnings(warnings);
     Ok(config)
 }
 
@@ -1081,25 +1002,7 @@ pub fn load_for_run_with_trust_and_warnings(
     trust_store_path: &Path,
     ui: &mut dyn Prompter,
 ) -> Result<(BivvyConfig, Vec<String>)> {
-    let paths = ConfigPaths::discover(project_root);
-
-    if !paths.has_project_config() {
-        return Err(BivvyError::ConfigNotFound {
-            path: project_root.join(".bivvy").join("config.yml"),
-        });
-    }
-
-    let configs = collect_config_values(&paths, WorkflowSelection::One(workflow_name))?;
-    let merged = merge_configs(&configs);
-
-    let mut config: BivvyConfig =
-        serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
-            path: project_root.join(".bivvy").join("config.yml"),
-            message: format!("Failed to parse merged config: {}", e),
-        })?;
-
-    config.migrate_deprecated_fields();
-
+    let config = load_for_run_unresolved(project_root, workflow_name)?;
     resolve_extends_with_trust_and_warnings(config, resolver, trust_policy, trust_store_path, ui)
 }
 
@@ -1124,7 +1027,6 @@ mod tests {
 
         ensure_global_config_in(temp.path().to_path_buf());
 
-        // config.yml created with expected content
         let written = fs::read_to_string(&config_path).unwrap();
         assert!(written.contains("# Bivvy global configuration"));
         assert!(written.contains("# settings:"));
@@ -1133,17 +1035,14 @@ mod tests {
         assert!(written.contains("#   auto_update: true"));
         assert!(written.contains("#   logging: false"));
 
-        // schema line points to the local schema.json
         assert!(written.contains(&format!(
             "# yaml-language-server: $schema={}",
             schema_path.display()
         )));
 
-        // File should be valid YAML (all comments, so it parses as empty/null)
         let parsed: serde_yaml::Value = serde_yaml::from_str(&written).unwrap();
         assert!(parsed.is_null());
 
-        // schema.json created and is valid JSON
         let schema_content = fs::read_to_string(&schema_path).unwrap();
         let schema: serde_json::Value = serde_json::from_str(&schema_content).unwrap();
         assert_eq!(schema["type"], "object");
@@ -1159,11 +1058,9 @@ mod tests {
 
         ensure_global_config_in(temp.path().to_path_buf());
 
-        // config.yml should be unchanged
         let content = fs::read_to_string(&config_path).unwrap();
         assert_eq!(content, "app_name: custom\n");
 
-        // schema.json should still be written
         let schema_path = bivvy_dir.join("schema.json");
         assert!(schema_path.exists());
     }
@@ -1178,7 +1075,6 @@ mod tests {
 
         ensure_global_config_in(temp.path().to_path_buf());
 
-        // schema.json should be overwritten with the real schema
         let content = fs::read_to_string(&schema_path).unwrap();
         assert_ne!(content, "old content");
         let schema: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -1263,7 +1159,6 @@ mod tests {
         let paths = ConfigPaths::discover(temp.path());
         let all = paths.all_existing();
 
-        // Project should come before local
         assert!(all.len() >= 2);
     }
 
@@ -1347,7 +1242,6 @@ workflows:
         let bivvy_dir = temp.path().join(".bivvy");
         fs::create_dir_all(&bivvy_dir).unwrap();
 
-        // Project config
         fs::write(
             bivvy_dir.join("config.yml"),
             r#"
@@ -1362,7 +1256,6 @@ steps:
         )
         .unwrap();
 
-        // Local overrides
         fs::write(
             bivvy_dir.join("config.local.yml"),
             r#"
@@ -1429,12 +1322,10 @@ steps:
 
         let config = load_merged_config(temp.path()).unwrap();
 
-        // deps command should be overridden
         assert_eq!(
             config.steps["deps"].execution.command,
             Some("yarn install --frozen-lockfile".to_string())
         );
-        // database should still exist
         assert!(config.steps.contains_key("database"));
     }
 
@@ -1449,13 +1340,25 @@ steps:
         assert_eq!(config.app_name, Some("Merged".to_string()));
     }
 
-    // --- Extends pipeline integration tests ---
-
     fn resolver_for_mock(_server: &MockServer) -> ExtendsResolver {
         let temp = TempDir::new().unwrap();
         let cache_dir = temp.keep().join("cache");
         let fetcher = RemoteFetcher::with_cache_dir(Duration::from_secs(10), cache_dir);
         ExtendsResolver::with_fetcher(fetcher)
+    }
+
+    fn load_merged_config_trusting_all(
+        project_root: &Path,
+        resolver: &ExtendsResolver,
+    ) -> Result<BivvyConfig> {
+        let trust_dir = TempDir::new().unwrap();
+        load_merged_config_with_trust(
+            project_root,
+            resolver,
+            TrustPolicy::TrustAll,
+            &trust_dir.path().join("trusted_urls.yml"),
+            &mut crate::ui::MockUI::new(),
+        )
     }
 
     #[test]
@@ -1494,19 +1397,15 @@ steps:
         .unwrap();
 
         let resolver = resolver_for_mock(&server);
-        let config = load_merged_config_with_resolver(temp.path(), &resolver).unwrap();
+        let config = load_merged_config_trusting_all(temp.path(), &resolver).unwrap();
 
-        // Local app_name is preserved
         assert_eq!(config.app_name, Some("MyApp".to_string()));
-        // Base step is merged in
         assert!(config.steps.contains_key("lint"));
         assert_eq!(
             config.steps["lint"].execution.command,
             Some("eslint .".to_string())
         );
-        // Local step is preserved
         assert!(config.steps.contains_key("test"));
-        // Extends is cleared
         assert!(config.extends.is_none());
     }
 
@@ -1534,7 +1433,6 @@ steps:
         let bivvy_dir = temp.path().join(".bivvy");
         fs::create_dir_all(&bivvy_dir).unwrap();
 
-        // Project config extends base and overrides install command
         fs::write(
             bivvy_dir.join("config.yml"),
             format!(
@@ -1552,9 +1450,8 @@ steps:
         .unwrap();
 
         let resolver = resolver_for_mock(&server);
-        let config = load_merged_config_with_resolver(temp.path(), &resolver).unwrap();
+        let config = load_merged_config_trusting_all(temp.path(), &resolver).unwrap();
 
-        // Local overrides base
         assert_eq!(config.app_name, Some("MyApp".to_string()));
         assert_eq!(
             config.steps["install"].execution.command,
@@ -1582,7 +1479,6 @@ steps:
         let bivvy_dir = temp.path().join(".bivvy");
         fs::create_dir_all(&bivvy_dir).unwrap();
 
-        // Project config extends base
         fs::write(
             bivvy_dir.join("config.yml"),
             format!(
@@ -1596,7 +1492,6 @@ app_name: ProjectApp
         )
         .unwrap();
 
-        // Local override file overrides app_name
         fs::write(
             bivvy_dir.join("config.local.yml"),
             "app_name: LocalOverride\n",
@@ -1604,14 +1499,9 @@ app_name: ProjectApp
         .unwrap();
 
         let resolver = resolver_for_mock(&server);
-        let config = load_merged_config_with_resolver(temp.path(), &resolver).unwrap();
+        let config = load_merged_config_trusting_all(temp.path(), &resolver).unwrap();
 
-        // The extends resolution happens on the merged config,
-        // so local override takes effect before extends
-        // But since extends is in config.yml and local overrides app_name,
-        // the merged config will have app_name=LocalOverride + extends from config.yml
         assert_eq!(config.app_name, Some("LocalOverride".to_string()));
-        // Base step should be present (extends still works)
         assert!(config.steps.contains_key("install"));
     }
 
@@ -1622,12 +1512,9 @@ app_name: ProjectApp
         fs::create_dir_all(&bivvy_dir).unwrap();
         fs::write(bivvy_dir.join("config.yml"), "app_name: NoExtends").unwrap();
 
-        // Using default resolver — won't make any HTTP calls
         let config = load_merged_config(temp.path()).unwrap();
         assert_eq!(config.app_name, Some("NoExtends".to_string()));
     }
-
-    // --- Trust verification tests ---
 
     #[test]
     fn trust_all_policy_auto_approves_urls() {
@@ -1668,7 +1555,6 @@ app_name: ProjectApp
 
         assert_eq!(config.app_name, Some("MyApp".to_string()));
 
-        // Trust should have been persisted
         let store = TrustStore::load(&trust_path).unwrap();
         assert!(store.is_trusted(&server.url("/base.yml")));
     }
@@ -1678,7 +1564,7 @@ app_name: ProjectApp
         let server = MockServer::start();
         let base_yaml = "app_name: BaseApp\n";
 
-        server.mock(|when, then| {
+        let base_mock = server.mock(|when, then| {
             when.method(GET).path("/base.yml");
             then.status(200).body(base_yaml);
         });
@@ -1709,13 +1595,100 @@ app_name: ProjectApp
             &mut ui,
         );
 
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("Untrusted") || err.contains("--trust"),
-            "Error should mention untrusted or --trust: {}",
-            err
-        );
+        match result {
+            Err(BivvyError::UntrustedUrl { kind, url }) => {
+                assert_eq!(kind, "config");
+                assert_eq!(url, server.url("/base.yml"));
+            }
+            other => panic!("expected UntrustedUrl, got {other:?}"),
+        }
+        base_mock.assert_calls(0);
+        assert!(ui.prompts_shown().is_empty());
+    }
+
+    fn project_extending(base_url: &str) -> TempDir {
+        let temp = TempDir::new().unwrap();
+        let bivvy_dir = temp.path().join(".bivvy");
+        fs::create_dir_all(&bivvy_dir).unwrap();
+        fs::write(
+            bivvy_dir.join("config.yml"),
+            format!("extends:\n  - url: {base_url}\napp_name: MyApp\n"),
+        )
+        .unwrap();
+        temp
+    }
+
+    fn resolve_with_approved_urls_through_each_loader(
+        project_root: &Path,
+        store_path: &Path,
+    ) -> [(&'static str, Result<BivvyConfig>); 2] {
+        [
+            (
+                "load_merged_config",
+                resolve_extends_with_approved_urls_in(
+                    load_merged_config_unresolved(project_root).unwrap(),
+                    store_path,
+                ),
+            ),
+            (
+                "load_for_run",
+                resolve_extends_with_approved_urls_in(
+                    load_for_run_unresolved(project_root, "default").unwrap(),
+                    store_path,
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn approved_only_loading_refuses_unapproved_extends_url_without_downloading() {
+        let server = MockServer::start();
+        let base_mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: BaseApp\n");
+        });
+        let base_url = server.url("/base.yml");
+        let temp = project_extending(&base_url);
+        let trust_dir = TempDir::new().unwrap();
+        let store_path = trust_dir.path().join("trusted_urls.yml");
+
+        let results = resolve_with_approved_urls_through_each_loader(temp.path(), &store_path);
+
+        for (loader, result) in results {
+            match result {
+                Err(BivvyError::UntrustedUrl { kind, url }) => {
+                    assert_eq!(kind, "config", "{loader}");
+                    assert_eq!(url, base_url, "{loader}");
+                }
+                other => panic!("{loader}: expected UntrustedUrl, got {other:?}"),
+            }
+        }
+        base_mock.assert_calls(0);
+        assert!(!store_path.exists());
+    }
+
+    #[test]
+    fn approved_only_loading_downloads_extends_url_from_the_given_store() {
+        let server = MockServer::start();
+        let base_mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: BaseApp\n");
+        });
+        let base_url = server.url("/base.yml");
+        let temp = project_extending(&base_url);
+        let trust_dir = TempDir::new().unwrap();
+        let store_path = trust_dir.path().join("trusted_urls.yml");
+        let mut store = TrustStore::default();
+        store.trust(&base_url);
+        store.save(&store_path).unwrap();
+
+        let results = resolve_with_approved_urls_through_each_loader(temp.path(), &store_path);
+
+        for (loader, result) in results {
+            let config = result.unwrap_or_else(|e| panic!("{loader}: {e:?}"));
+            assert_eq!(config.app_name.as_deref(), Some("MyApp"), "{loader}");
+        }
+        base_mock.assert_calls(2);
     }
 
     #[test]
@@ -1738,7 +1711,6 @@ app_name: ProjectApp
         )
         .unwrap();
 
-        // Pre-trust the URL
         let trust_dir = TempDir::new().unwrap();
         let trust_path = trust_dir.path().join("trusted_urls.yml");
         let mut store = TrustStore::default();
@@ -1748,7 +1720,6 @@ app_name: ProjectApp
         let resolver = resolver_for_mock(&server);
         let mut ui = crate::ui::MockUI::new();
 
-        // Even with Reject policy, it should succeed because URL is already trusted
         let config = load_merged_config_with_trust(
             temp.path(),
             &resolver,
@@ -1759,7 +1730,6 @@ app_name: ProjectApp
         .unwrap();
 
         assert_eq!(config.app_name, Some("MyApp".to_string()));
-        // No prompts should have been shown
         assert!(ui.prompts_shown().is_empty());
     }
 
@@ -1788,7 +1758,6 @@ app_name: ProjectApp
 
         let resolver = resolver_for_mock(&server);
         let mut ui = crate::ui::MockUI::new();
-        // Pre-configure the mock to answer "yes" to the trust prompt
         ui.set_prompt_response(&format!("trust_url_{}", url), "yes");
 
         let config = load_merged_config_with_trust(
@@ -1802,7 +1771,6 @@ app_name: ProjectApp
 
         assert_eq!(config.app_name, Some("MyApp".to_string()));
 
-        // URL should have been persisted
         let store = TrustStore::load(&trust_path).unwrap();
         assert!(store.is_trusted(&url));
     }
@@ -1832,7 +1800,6 @@ app_name: ProjectApp
 
         let resolver = resolver_for_mock(&server);
         let mut ui = crate::ui::MockUI::new();
-        // Pre-configure the mock to answer "no" to the trust prompt
         ui.set_prompt_response(&format!("trust_url_{}", url), "no");
 
         let result = load_merged_config_with_trust(
@@ -1843,17 +1810,93 @@ app_name: ProjectApp
             &mut ui,
         );
 
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("rejected"),
-            "Error should mention rejection: {}",
-            err
-        );
+        match result {
+            Err(err @ BivvyError::UntrustedUrlDeclined { .. }) => assert_eq!(
+                err.to_string(),
+                format!("Untrusted remote config URL rejected by user: {url}")
+            ),
+            other => panic!("expected UntrustedUrlDeclined, got {other:?}"),
+        }
 
-        // URL should NOT have been persisted
         let store = TrustStore::load(&trust_path).unwrap();
         assert!(!store.is_trusted(&url));
+    }
+
+    #[test]
+    fn unresolved_loaders_keep_extends_without_downloading() {
+        let server = MockServer::start();
+        let base_mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: BaseApp\n");
+        });
+
+        let temp = TempDir::new().unwrap();
+        let bivvy_dir = temp.path().join(".bivvy");
+        fs::create_dir_all(bivvy_dir.join("workflows")).unwrap();
+        let url = server.url("/base.yml");
+        fs::write(
+            bivvy_dir.join("config.yml"),
+            format!("extends:\n  - url: {url}\napp_name: MyApp\n"),
+        )
+        .unwrap();
+        fs::write(
+            bivvy_dir.join("workflows").join("gate.yml"),
+            "steps:\n  lint:\n    command: cargo clippy\nworkflow:\n  steps: [lint]\n",
+        )
+        .unwrap();
+
+        let merged = load_merged_config_unresolved(temp.path()).unwrap();
+        let for_run = load_for_run_unresolved(temp.path(), "gate").unwrap();
+
+        for config in [&merged, &for_run] {
+            let extends = config.extends.as_ref().expect("extends kept");
+            assert_eq!(extends[0].url, url);
+            assert_eq!(config.app_name.as_deref(), Some("MyApp"));
+        }
+        assert!(for_run.steps.contains_key("lint"));
+        base_mock.assert_calls(0);
+    }
+
+    #[test]
+    fn unresolved_loaders_report_missing_config() {
+        let temp = TempDir::new().unwrap();
+        assert!(matches!(
+            load_merged_config_unresolved(temp.path()),
+            Err(BivvyError::ConfigNotFound { .. })
+        ));
+        assert!(matches!(
+            load_for_run_unresolved(temp.path(), "default"),
+            Err(BivvyError::ConfigNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn metadata_extends_url_is_a_config_error() {
+        let temp = TempDir::new().unwrap();
+        let bivvy_dir = temp.path().join(".bivvy");
+        fs::create_dir_all(&bivvy_dir).unwrap();
+        let url = "http://169.254.169.254/latest/meta-data/";
+        fs::write(
+            bivvy_dir.join("config.yml"),
+            format!("extends:\n  - url: {url}\napp_name: MyApp\n"),
+        )
+        .unwrap();
+        let trust_dir = TempDir::new().unwrap();
+
+        let err = load_merged_config_with_trust(
+            temp.path(),
+            &ExtendsResolver::default(),
+            TrustPolicy::TrustAll,
+            &trust_dir.path().join("trusted_urls.yml"),
+            &mut crate::ui::MockUI::new(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid configuration: Extends URL must not reference cloud metadata addresses: {url}")
+        );
+        assert!(matches!(err, BivvyError::RefusedExtendsUrl { .. }));
     }
 
     #[test]
@@ -1869,7 +1912,6 @@ app_name: ProjectApp
         let resolver = ExtendsResolver::default();
         let mut ui = crate::ui::MockUI::new();
 
-        // Even with Reject policy, no-extends configs should work fine
         let config = load_merged_config_with_trust(
             temp.path(),
             &resolver,
@@ -1881,8 +1923,6 @@ app_name: ProjectApp
 
         assert_eq!(config.app_name, Some("NoExtends".to_string()));
     }
-
-    // --- Split-file config tests ---
 
     #[test]
     fn discover_finds_split_steps() {
@@ -1955,7 +1995,6 @@ app_name: ProjectApp
         fs::write(steps_dir.join("database.yml"), "command: rails db:setup").unwrap();
 
         let paths = ConfigPaths::discover(temp.path());
-        // No config.yml, but split files exist
         assert!(paths.project.is_none());
         assert!(paths.has_project_config());
     }
@@ -2043,7 +2082,6 @@ steps:
 "#,
         )
         .unwrap();
-        // Split file overrides the command
         fs::write(
             steps_dir.join("database.yml"),
             r#"
@@ -2079,7 +2117,6 @@ title: "From split file"
 "#,
         )
         .unwrap();
-        // config.local.yml overrides the split file
         fs::write(
             bivvy_dir.join("config.local.yml"),
             r#"
@@ -2095,7 +2132,6 @@ steps:
             config.steps["database"].execution.command,
             Some("rails db:prepare".to_string())
         );
-        // title from split file should be preserved (deep merge)
         assert_eq!(
             config.steps["database"].title,
             Some("From split file".to_string())
@@ -2210,8 +2246,6 @@ retry: 2
         assert_eq!(step.execution.retry, 2);
     }
 
-    // --- Targeted loader tests (Phase 1) ---
-
     #[test]
     fn load_project_config_reads_only_project_file() {
         let temp = TempDir::new().unwrap();
@@ -2219,7 +2253,6 @@ retry: 2
         fs::create_dir_all(&bivvy).unwrap();
         fs::write(bivvy.join("config.yml"), "app_name: ProjectOnly").unwrap();
 
-        // Local file that load_project_config should ignore
         fs::write(bivvy.join("config.local.yml"), "app_name: LocalOverride\n").unwrap();
 
         let config = load_project_config(temp.path()).unwrap();
@@ -2311,7 +2344,6 @@ command: "rails db:setup"
 
         fs::write(bivvy.join("config.yml"), "app_name: Test").unwrap();
 
-        // The workflow we want to run.
         fs::write(
             workflows_dir.join("good.yml"),
             r#"
@@ -2326,7 +2358,6 @@ workflow:
         )
         .unwrap();
 
-        // A malformed sibling — must not be parsed.
         fs::write(
             workflows_dir.join("broken.yml"),
             "this: is: not: valid: yaml: at all",
@@ -2341,9 +2372,6 @@ workflow:
 
     #[test]
     fn load_for_run_captures_unknown_field_in_workflow_file_step() {
-        // A step typo inside a workflow file must survive the merge round-trip
-        // (workflow-file steps are serialized back to a Value and re-parsed)
-        // so it is reported by `unknown_field_warnings`.
         let temp = TempDir::new().unwrap();
         let bivvy = temp.path().join(".bivvy");
         let workflows_dir = bivvy.join("workflows");
@@ -2377,9 +2405,6 @@ workflow:
 
     #[test]
     fn load_for_run_captures_unknown_settings_field_across_merge() {
-        // A `settings:` typo flows through the merge pipeline as a raw value and
-        // must still land in the catch-all after the final typed parse, so it is
-        // reported by `unknown_field_warnings`.
         let temp = TempDir::new().unwrap();
         let bivvy = temp.path().join(".bivvy");
         fs::create_dir_all(&bivvy).unwrap();
@@ -2412,8 +2437,6 @@ workflows:
 
     #[test]
     fn load_for_run_workflow_step_overrides_project_step() {
-        // Resolution chain: project (3) → workflow file (5) → local (6).
-        // Workflow files override project config; local overrides everything.
         let temp = TempDir::new().unwrap();
         let bivvy = temp.path().join(".bivvy");
         let workflows_dir = bivvy.join("workflows");
@@ -2588,7 +2611,6 @@ workflow:
 "#,
         )
         .unwrap();
-        // Unrelated broken sibling must not break load_for_run
         fs::write(workflows_dir.join("broken.yml"), "not: [valid: yaml").unwrap();
 
         let config = load_for_run(temp.path(), "commit-gate").unwrap();
@@ -2616,7 +2638,6 @@ workflows:
 "#,
         )
         .unwrap();
-        // Replaced by config.local.yml; must never be parsed.
         fs::write(workflows_dir.join("stale-broken.yml"), "not: [valid: yaml").unwrap();
         fs::write(
             workflows_dir.join("fresh.yml"),
@@ -2738,102 +2759,6 @@ workflow:
         assert_eq!(
             cfg.steps["shared"].execution.command.as_deref(),
             Some("echo from-outer")
-        );
-    }
-
-    #[test]
-    fn verify_remote_url_trust_uses_script_label_in_reject_and_prompt() {
-        struct RecordingPrompter {
-            answer: bool,
-            seen_questions: Vec<String>,
-        }
-
-        impl Prompter for RecordingPrompter {
-            fn prompt(&mut self, prompt: &Prompt) -> Result<PromptResult> {
-                self.seen_questions.push(prompt.question.clone());
-                Ok(PromptResult::Bool(self.answer))
-            }
-        }
-
-        let url = "https://example.com/scripts/gate.sh";
-        let mut store = TrustStore::default();
-        let mut modified = false;
-        let mut trust_error = None;
-        let mut reject_ui = RecordingPrompter {
-            answer: false,
-            seen_questions: Vec::new(),
-        };
-
-        let rejected = verify_remote_url_trust(
-            url,
-            "script",
-            &mut store,
-            &mut modified,
-            TrustPolicy::Reject,
-            &mut reject_ui,
-            &mut trust_error,
-        );
-        assert!(rejected.is_err());
-        assert!(!modified);
-        assert!(reject_ui.seen_questions.is_empty());
-        assert_eq!(
-            trust_error.as_ref().unwrap().to_string(),
-            format!(
-                "Untrusted remote script URL: {}. Use --trust to auto-approve or run interactively to confirm.",
-                url
-            )
-        );
-
-        let mut deny_error = None;
-        let mut deny_ui = RecordingPrompter {
-            answer: false,
-            seen_questions: Vec::new(),
-        };
-        let denied = verify_remote_url_trust(
-            url,
-            "script",
-            &mut store,
-            &mut modified,
-            TrustPolicy::Prompt,
-            &mut deny_ui,
-            &mut deny_error,
-        );
-        assert!(denied.is_err());
-        assert!(!modified);
-        assert!(!store.is_trusted(url));
-        assert_eq!(
-            deny_ui.seen_questions,
-            vec![format!("Trust remote script from {}? (y/N)", url)]
-        );
-        assert_eq!(
-            deny_error.as_ref().unwrap().to_string(),
-            format!(
-                "Invalid configuration: Untrusted remote script URL rejected by user: {}",
-                url
-            )
-        );
-
-        let mut accept_error = None;
-        let mut accept_ui = RecordingPrompter {
-            answer: true,
-            seen_questions: Vec::new(),
-        };
-        verify_remote_url_trust(
-            url,
-            "script",
-            &mut store,
-            &mut modified,
-            TrustPolicy::Prompt,
-            &mut accept_ui,
-            &mut accept_error,
-        )
-        .unwrap();
-        assert!(accept_error.is_none());
-        assert!(modified);
-        assert!(store.is_trusted(url));
-        assert_eq!(
-            accept_ui.seen_questions,
-            vec![format!("Trust remote script from {}? (y/N)", url)]
         );
     }
 }

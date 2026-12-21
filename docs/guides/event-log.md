@@ -99,22 +99,27 @@ Two real lines from a small run:
 
 ## Event categories
 
-Bivvy emits events for every meaningful moment of a run. The exact set is
-defined in `src/logging/events.rs`; the broad shape is:
+Bivvy emits events for every meaningful moment of a run. The main groups are:
 
 | Category | Example `type` values | When emitted |
 |----------|----------------------|--------------|
 | Session | `session_started`, `session_ended`, `config_loaded` | Once per run, plus when config is parsed. |
 | Workflow | `workflow_started`, `workflow_completed` | Only when a workflow is executing (not for `lint`, `status`, etc.). |
-| Step lifecycle | `step_planned`, `step_filtered_out`, `step_decided`, `step_starting`, `step_output`, `step_completed`, `step_skipped` | The full life of every step in the plan. |
+| Step lifecycle | `step_planned`, `step_filtered_out`, `step_decided`, `step_starting`, `step_waiting`, `step_output`, `step_completed`, `step_skipped` | The full life of every step in the plan. |
 | Decision signals | `check_evaluated`, `precondition_evaluated`, `satisfaction_evaluated`, `rerun_detected`, `dependency_blocked`, `requirement_gap` | The signals the [decision engine](auto-run.md) used to decide what to do with each step. |
 | User interaction | `user_prompted`, `user_responded` | Any interactive prompt and its answer. |
 | Snapshots | `baseline_established`, `baseline_updated`, `snapshot_captured` | Change-check baselines and explicit `bivvy snapshot` calls. |
 | Recovery | `recovery_started`, `recovery_action_taken` | Failure analysis and the option the user picked from the recovery menu. |
 
+A `step_waiting` event is written as soon as a step starts waiting for a
+run slot, free disk space, or lower system load. Its `reason` is `slots`,
+`disk_floor`, or `load_limit`, and its `detail` says what the step is
+waiting for. When a run is cancelled, `workflow_completed` includes
+`"cancelled": true`.
+
 You don't need to memorize the list. Reading a log file end-to-end will walk
 you through exactly what the decision engine saw, what it decided, and what
-ran — in order.
+ran, in order.
 
 ### Sensitive steps
 

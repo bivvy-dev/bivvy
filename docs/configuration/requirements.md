@@ -6,7 +6,7 @@ description: Declaring and detecting system-level prerequisites
 # Requirements
 
 Requirements declare the system-level tools a step needs before it can
-run — things like Ruby, Node.js, PostgreSQL, or Docker. Bivvy checks
+run, such as Ruby, Node.js, PostgreSQL, or Docker. Bivvy checks
 whether each requirement is satisfied before executing the step and offers
 to install missing ones.
 
@@ -129,7 +129,7 @@ ruby is not installed
 
 In `--non-interactive` mode:
 
-- **Missing** requirements block execution (the step fails)
+- **Missing** requirements block the step and every step that depends on it. Bivvy exits with code `6`.
 - **SystemOnly** requirements produce a warning but allow the step to run
 - **ServiceDown** requirements block execution
 - **Inactive** requirements block execution

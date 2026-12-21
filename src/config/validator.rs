@@ -9,6 +9,7 @@
 //! - Var names must not collide with builtin variables
 //! - Computed vars must have non-empty commands
 
+use crate::config::remote_sources::collect_remote_source_issues;
 use crate::config::schema::{BivvyConfig, TimeoutValue, VarDefinition, WorkflowStepEntry};
 use crate::config::state::{
     collect_requires_passed_validation_errors, collect_state_validation_errors,
@@ -53,63 +54,21 @@ pub fn validate_config(config: &BivvyConfig) -> Vec<ValidationError> {
     errors.extend(validate_run_slots(config));
     errors.extend(validate_state_settings(config));
     errors.extend(validate_requires_passed(config));
-    errors.extend(validate_scripts(config));
-    errors.extend(validate_remote_auth(config));
+    errors.extend(validate_remote_sources(config));
 
     errors
 }
 
-fn validate_scripts(config: &BivvyConfig) -> Vec<ValidationError> {
-    crate::config::scripts::validate_script_configs(&config.scripts)
+fn validate_remote_sources(config: &BivvyConfig) -> Vec<ValidationError> {
+    collect_remote_source_issues(config)
         .into_iter()
-        .map(|message| ValidationError {
-            rule: "invalid-script".to_string(),
-            message,
+        .map(|issue| ValidationError {
+            rule: issue.problem.rule_id().to_string(),
+            message: issue.message,
             step: None,
             workflow: None,
         })
         .collect()
-}
-
-fn push_remote_auth_error(
-    url: &str,
-    auth: &crate::config::AuthConfig,
-    errors: &mut Vec<ValidationError>,
-) {
-    if let Err(err) = crate::config::remote::validate_auth_config_url(url, auth) {
-        let message = err.to_string();
-        let rule = if message.contains("insecure HTTP") {
-            "insecure-auth-url"
-        } else {
-            "invalid-auth"
-        };
-        errors.push(ValidationError {
-            rule: rule.to_string(),
-            message,
-            step: None,
-            workflow: None,
-        });
-    }
-}
-
-fn validate_remote_auth(config: &BivvyConfig) -> Vec<ValidationError> {
-    let mut errors = Vec::new();
-
-    if let Some(ref extends) = config.extends {
-        for ext in extends {
-            if let Some(ref auth) = ext.auth {
-                push_remote_auth_error(&ext.url, auth, &mut errors);
-            }
-        }
-    }
-
-    for source in &config.template_sources {
-        if let Some(ref auth) = source.auth {
-            push_remote_auth_error(&source.url, auth, &mut errors);
-        }
-    }
-
-    errors
 }
 
 fn validate_requires_passed(config: &BivvyConfig) -> Vec<ValidationError> {
@@ -268,7 +227,6 @@ fn validate_vars(config: &BivvyConfig) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
     for (name, def) in &config.vars {
-        // Empty or invalid var name
         if !is_valid_var_name(name) {
             errors.push(ValidationError {
                 rule: "invalid-var-name".to_string(),
@@ -283,7 +241,6 @@ fn validate_vars(config: &BivvyConfig) -> Vec<ValidationError> {
             });
         }
 
-        // Collision with builtin variables
         if BUILTIN_VAR_NAMES.contains(&name.as_str()) {
             errors.push(ValidationError {
                 rule: "builtin-var-collision".to_string(),
@@ -297,7 +254,6 @@ fn validate_vars(config: &BivvyConfig) -> Vec<ValidationError> {
             });
         }
 
-        // Computed vars must have a non-empty command
         if let VarDefinition::Computed { command } = def {
             if command.trim().is_empty() {
                 errors.push(ValidationError {
@@ -318,7 +274,6 @@ fn validate_steps(config: &BivvyConfig) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
     for (name, step) in &config.steps {
-        // Step must have either template or command
         if step.template.is_none() && step.execution.command.is_none() {
             errors.push(ValidationError {
                 rule: "missing-command".to_string(),
@@ -328,7 +283,6 @@ fn validate_steps(config: &BivvyConfig) -> Vec<ValidationError> {
             });
         }
 
-        // Validate depends_on references
         for dep in &step.depends_on {
             if !config.steps.contains_key(dep) {
                 errors.push(ValidationError {
@@ -429,7 +383,7 @@ fn validate_dependencies(config: &BivvyConfig) -> Vec<ValidationError> {
                 step: Some(step_name.clone()),
                 workflow: None,
             });
-            break; // Only report one cycle
+            break;
         }
     }
 
@@ -444,7 +398,6 @@ fn detect_cycle(
     path: &mut Vec<String>,
 ) -> Option<String> {
     if rec_stack.contains(step) {
-        // Found cycle - format it
         let cycle_start = path
             .iter()
             .position(|s| s == step)
@@ -641,8 +594,6 @@ mod tests {
             .insert("empty".to_string(), StepConfig::default());
         assert!(validate(&bad_config).is_err());
     }
-
-    // --- Var validation tests ---
 
     #[test]
     fn validates_empty_var_name() {
@@ -958,5 +909,35 @@ scripts:
         let errors = validate_config(&config);
         assert!(errors.iter().any(|e| e.rule == "insecure-auth-url"));
         assert!(errors.iter().any(|e| e.rule == "invalid-script"));
+    }
+
+    #[test]
+    fn reports_invalid_extends_url_and_invalid_auth_rules() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+extends:
+  - url: http://169.254.169.254/latest/meta-data/
+template_sources:
+  - url: https://example.com/templates.yml
+    auth:
+      type: bearer
+      token_env: "  "
+"#,
+        )
+        .unwrap();
+
+        let errors = validate_config(&config);
+        let rules: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|e| (e.rule.as_str(), e.message.as_str()))
+            .collect();
+        assert!(rules.contains(&(
+            "invalid-extends-url",
+            "Extends URL must not reference cloud metadata addresses: http://169.254.169.254/latest/meta-data/"
+        )));
+        assert!(rules.contains(&(
+            "invalid-auth",
+            "Authentication for https://example.com/templates.yml must specify a non-empty token_env"
+        )));
     }
 }

@@ -1389,6 +1389,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Another name for `slot_weight`."
         }
       },
       "type": "object"
@@ -1622,6 +1633,17 @@
             "array",
             "null"
           ]
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Another name for `slot_weight`."
         }
       },
       "type": "object"
@@ -1754,6 +1776,17 @@
             }
           ],
           "description": "Override wall-clock step timeout."
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotWeight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Another name for `slot_weight`."
         }
       },
       "type": "object"

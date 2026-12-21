@@ -78,26 +78,34 @@ pattern-style matching see the built-in patterns documented in
 
 ## Parallel Execution
 
+Turn on parallel runs to start steps that don't depend on each other at the same time.
+
 ```yaml
 settings:
   parallel: true      # Enable parallel execution
   max_parallel: 4     # Maximum concurrent steps (default: 4)
 ```
 
-When `parallel: true`, Bivvy starts each step as soon as all of its
-`depends_on` dependencies finish, running at most `max_parallel` steps
-at once. Values below `1` are treated as `1`.
+When `parallel: true`, Bivvy starts each step as soon as every step it
+waits on has finished. A step waits on the steps in its
+[`depends_on`](steps.md#dependencies) and
+[`requires_passed`](steps.md#requiring-passed-steps-across-runs-requires_passed)
+lists. At most `max_parallel` steps run at once. Values below `1` are
+treated as `1`.
 
 - A failed step or failed precondition blocks only steps that depend on
   it. Independent steps still run and record their results.
 - Completed checks, skips, `--only`, `--skip`, `--force`, state
   recording, and change-check baselines work the same as in sequential
   runs.
-- Output and live status from concurrent steps are labeled with their
-  step name (such as `[lint]`), and the final summary lists every
-  step's result.
-- Steps that prompt for input or hold a `run_lock` coordinate so they
-  do not conflict with other running steps.
+- In non-interactive verbose mode, each output line starts with its
+  step name (such as `[lint] ...`). In a terminal, each live status
+  line shows its step name. The final summary lists every step's result.
+- Only one step at a time can run with
+  [`run_lock: true`](steps.md#run-lock), or with `after_always: true`
+  and `after` commands. Other steps keep running beside it.
+- A step that asks a question waits until no other steps are running.
+  While a failure menu is open, Bivvy starts no new steps.
 
 ## Machine-Wide Run Slots and Resource Checks
 
@@ -129,11 +137,15 @@ settings:
 
 Each step uses `1` slot by default when `budget` is set. Set `slot_weight` on individual steps (or `settings.defaults.slot_weight`) to assign a custom weight, `0` to skip slot accounting, or `all` to claim the full budget.
 
-While a step waits for slots or a delayed check, Bivvy prints what it is waiting for. If a check refuses or `wait_timeout` expires, Bivvy blocks the step and exits with code `6` (and reports `block_reason: "slot_unavailable"` under `--json`).
+While a step waits for slots or a delayed check, Bivvy prints what it is waiting for. If a check refuses or `wait_timeout` expires, Bivvy blocks the step and [exits with code `6`](../commands/run.md#exit-codes) (and reports `block_reason: "slot_unavailable"` under `--json`).
+
+Bivvy checks slots, disk space, and load just before each step runs. Skipped steps never wait. You can set `disk` or `load` without `budget`.
+
+All projects on the machine share the same slots. Set `run_slots` once in `~/.bivvy/config.yml` so every project uses the same budget.
 
 ## Tree-Keyed State and Shared Baselines
 
-Opt in to share step baselines and exact-tree passing results across every git worktree of a repository.
+Opt in to share step baselines and passing results across every git worktree of a repository. A worktree is an extra checkout of the same repository in another folder.
 
 ```yaml
 settings:
@@ -154,17 +166,19 @@ settings:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mode` | `folder` \| `tree` | `folder` | `folder` stores state per directory under `~/.bivvy/projects/`; `tree` (alias `shared`) shares baselines and tree results per repository under `~/.bivvy/repos/`. |
+| `mode` | `folder` \| `tree` | `folder` | `folder` stores state per directory under `~/.bivvy/projects/`; `tree` (alias `shared`) shares baselines and recorded results per repository under `~/.bivvy/repos/`. |
 | `baseline_branch` | string | `"main"` | Branch whose clean passing runs set each step's shared baseline. |
-| `max_entries` | int | `500` | Maximum exact-tree entries retained per step key scope (minimum `1`). |
+| `max_entries` | int | `500` | Most recorded results kept for each step. The oldest are removed first, and the current baseline is always kept. Minimum `1`. |
 | `key.platform` | bool | `true` | Include `{os}-{arch}` in the result key. |
-| `key.settings` | bool | `true` | Include a hash of the step command, hooks, YAML env vars, and `input_files` in the result key. |
+| `key.settings` | bool | `true` | Include the step's command, hooks, YAML environment variables, `env_file` path, `requires_sudo`, and `input_files` in the result key. |
 | `key.environment` | bool | `false` | Include the active Bivvy environment name in the result key. |
 | `key.workflow` | bool | `false` | Include the workflow name in the result key. |
 | `key.env` | list of strings | `[]` | Extra environment variable names whose effective values are hashed into the key. |
-| `key.commands` | list of strings | `[]` | Commands whose trimmed stdout is hashed into the key. If a command fails, cached results are not reused. |
+| `key.commands` | list of strings | `[]` | Commands whose output is included in the key (for example `rustc --version`). They run in the project folder. If one fails, Bivvy runs the step and does not save its result, so steps that list it in `requires_passed` stay blocked. |
 
-See [State Management](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines, worktree diffs, and exact-tree reuse work together.
+Set `settings.defaults.reuse_recorded_result: false` to make every step run each time while still recording results for `requires_passed`.
+
+See [State Management](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines, worktree diffs, and result reuse work together.
 
 ## History Retention
 
@@ -273,7 +287,7 @@ settings:
     slot_weight: 1          # Default machine-wide run-slot weight (default: 1)
 ```
 
-Steps can override `timeout` and `no_output_timeout` individually, or set them to `0` or `"none"` to opt out of the project default.
+Steps can override `timeout` and `no_output_timeout` individually, or set them to `0` or `"none"` to opt out of the project default. See [Timeouts and No-Output Watchdog](steps.md#timeouts-and-no-output-watchdog).
 
 See [Auto-Run and the Decision Engine](../guides/auto-run.md) for details
 on how these settings interact.

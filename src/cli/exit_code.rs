@@ -39,7 +39,12 @@ pub fn exit_code_for_error(error: &BivvyError) -> i32 {
         | BivvyError::ConfigParseError { .. }
         | BivvyError::ConfigValidationError { .. }
         | BivvyError::CircularDependency { .. }
-        | BivvyError::UntrustedUrl { .. } => EXIT_CONFIG_ERROR,
+        | BivvyError::UntrustedUrl { .. }
+        | BivvyError::UntrustedUrlDeclined { .. }
+        | BivvyError::RefusedExtendsUrl { .. }
+        | BivvyError::RefusedAddress(_)
+        | BivvyError::RefusedTemplateSource(_)
+        | BivvyError::InvalidTemplateSourceUrl { .. } => EXIT_CONFIG_ERROR,
         BivvyError::UnknownTemplate { .. } => EXIT_TEMPLATE_ERROR,
         BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => EXIT_STEP_BLOCKED,
         BivvyError::StepExecutionError { .. }
@@ -59,7 +64,12 @@ pub fn error_kind_for_error(error: &BivvyError) -> &'static str {
         | BivvyError::ConfigParseError { .. }
         | BivvyError::ConfigValidationError { .. }
         | BivvyError::CircularDependency { .. }
-        | BivvyError::UntrustedUrl { .. } => "config",
+        | BivvyError::UntrustedUrl { .. }
+        | BivvyError::UntrustedUrlDeclined { .. }
+        | BivvyError::RefusedExtendsUrl { .. }
+        | BivvyError::RefusedAddress(_)
+        | BivvyError::RefusedTemplateSource(_)
+        | BivvyError::InvalidTemplateSourceUrl { .. } => "config",
         BivvyError::UnknownTemplate { .. } => "template",
         BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => "blocked",
         BivvyError::StepExecutionError { .. }
@@ -162,6 +172,38 @@ mod tests {
             BivvyError::UntrustedUrl {
                 kind: "config".to_string(),
                 url: "https://example.invalid/config.yml".to_string(),
+            },
+            BivvyError::UntrustedUrlDeclined {
+                kind: "template source".to_string(),
+                url: "https://example.invalid/templates.yml".to_string(),
+            },
+            BivvyError::RefusedExtendsUrl {
+                message: "Extends URL must not reference cloud metadata addresses: http://169.254.169.254/".to_string(),
+            },
+            BivvyError::RefusedAddress(
+                crate::config::RedirectRefusal::CloudMetadata {
+                    from: "https://example.invalid/config.yml".to_string(),
+                    to: "http://169.254.169.254/".to_string(),
+                }
+                .into(),
+            ),
+            BivvyError::RefusedAddress(
+                crate::config::ConnectRefusal::CloudMetadata {
+                    url: "https://example.invalid/config.yml".to_string(),
+                    host: "example.invalid".to_string(),
+                    address: "100.100.100.200".parse().unwrap(),
+                }
+                .into(),
+            ),
+            BivvyError::RefusedTemplateSource(
+                crate::config::ConnectRefusal::CloudMetadataName {
+                    url: "https://metadata.google.internal/templates.yml".to_string(),
+                    host: "metadata.google.internal".to_string(),
+                }
+                .into(),
+            ),
+            BivvyError::InvalidTemplateSourceUrl {
+                message: "Invalid git template source URL: Unsupported git URL scheme: file:///tmp/templates".to_string(),
             },
         ];
 

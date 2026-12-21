@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::args::LintArgs;
 use crate::config::{
-    collect_reachable_step_names, load_config, load_config_file, load_included_workflow_files,
-    load_merged_config, load_project_config, load_single_step_file, load_single_workflow_file,
-    BivvyConfig, ConfigPaths, Discovery, StepConfig, WorkflowFile,
+    collect_reachable_step_names, collect_remote_source_issues, load_config, load_config_file,
+    load_included_workflow_files, load_merged_config_unresolved, load_project_config,
+    load_single_step_file, load_single_workflow_file, resolve_extends_with_trust_and_warnings,
+    BivvyConfig, ConfigPaths, Discovery, ExtendsResolver, RemoteTrust, StepConfig, WorkflowFile,
 };
 use crate::error::{BivvyError, Result};
 use crate::lint::{
@@ -48,6 +49,7 @@ pub struct LintCommand {
     project_root: PathBuf,
     args: LintArgs,
     config_override: Option<PathBuf>,
+    remote_trust: RemoteTrust,
 }
 
 impl LintCommand {
@@ -57,6 +59,7 @@ impl LintCommand {
             project_root: project_root.to_path_buf(),
             args,
             config_override: None,
+            remote_trust: RemoteTrust::default(),
         }
     }
 
@@ -64,6 +67,64 @@ impl LintCommand {
     pub fn with_config_override(mut self, config_override: Option<PathBuf>) -> Self {
         self.config_override = config_override;
         self
+    }
+
+    /// Set how remote URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
+        self
+    }
+
+    fn uses_human_format(&self) -> bool {
+        self.args.format.is_empty() || self.args.format == "human"
+    }
+
+    fn lint_trust(&self, ui: &dyn UserInterface) -> RemoteTrust {
+        self.remote_trust
+            .without_prompt_when(!self.uses_human_format() || !ui.is_interactive())
+    }
+
+    fn load_all_for_lint(&self, ui: &mut dyn UserInterface) -> Result<BivvyConfig> {
+        let unresolved = load_merged_config_unresolved(&self.project_root)?;
+        if !collect_remote_source_issues(&unresolved).is_empty() {
+            return Ok(unresolved);
+        }
+        let trust = self.lint_trust(ui);
+        let (resolved, warnings) = resolve_extends_with_trust_and_warnings(
+            unresolved,
+            &ExtendsResolver::default(),
+            trust.policy(),
+            trust.store_path(),
+            ui,
+        )?;
+        if self.uses_human_format() {
+            for warning in &warnings {
+                ui.warning(warning);
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn load_template_registry(
+        &self,
+        config: &BivvyConfig,
+        ui: &mut dyn UserInterface,
+    ) -> Result<Option<Registry>> {
+        if !collect_remote_source_issues(config).is_empty() {
+            return Ok(None);
+        }
+        let trust = self.lint_trust(ui);
+        match Registry::for_config(&self.project_root, &config.template_sources, &trust, ui) {
+            Ok(registry) => Ok(Some(registry)),
+            Err(err @ BivvyError::UntrustedUrl { .. })
+            | Err(err @ BivvyError::UntrustedUrlDeclined { .. })
+            | Err(err @ BivvyError::RefusedTemplateSource(_))
+            | Err(err @ BivvyError::InvalidTemplateSourceUrl { .. }) => Err(err),
+            Err(err) => {
+                tracing::warn!("Skipping template lint rules: {}", err);
+                Ok(None)
+            }
+        }
     }
 
     /// Get the project root path.
@@ -109,7 +170,6 @@ impl LintCommand {
     /// Resolve which target the user asked to lint.
     fn resolve_target(&self) -> Result<LintTarget> {
         if self.config_override.is_some() {
-            // Explicit config file override: lint just that file via load_config.
             return Ok(LintTarget::ProjectConfig);
         }
         if let Some(ref name) = self.args.workflow {
@@ -128,7 +188,6 @@ impl LintCommand {
             let discovery = Discovery::new(&self.project_root);
             if discovery.workflow_path(name).is_some() {
                 if discovery.step_path(name).is_some() {
-                    // Both exist (rare) — pick workflow but surface a hint.
                     return Ok(LintTarget::WorkflowFile(name.clone()));
                 }
                 return Ok(LintTarget::WorkflowFile(name.clone()));
@@ -147,9 +206,12 @@ impl LintCommand {
     }
 
     /// Build the [`BivvyConfig`] view to lint plus the source paths it draws from.
-    fn build_target_config(&self, target: &LintTarget) -> Result<(BivvyConfig, Vec<PathBuf>)> {
+    fn build_target_config(
+        &self,
+        target: &LintTarget,
+        ui: &mut dyn UserInterface,
+    ) -> Result<(BivvyConfig, Vec<PathBuf>)> {
         if let Some(ref override_path) = self.config_override {
-            // Explicit override: just load that file in isolation.
             let cfg = load_config(&self.project_root, Some(override_path))?;
             return Ok((cfg, vec![override_path.clone()]));
         }
@@ -175,9 +237,6 @@ impl LintCommand {
                                 .join(format!("{name}.yml")),
                         })?;
 
-                // Project file gives us context (settings, templates, custom
-                // requirements). Missing project file is fine — fall back to
-                // a default config so we can still lint the workflow file.
                 let mut cfg = match load_project_config(&self.project_root) {
                     Ok(c) => c,
                     Err(BivvyError::ConfigNotFound { .. }) => BivvyConfig::default(),
@@ -186,9 +245,6 @@ impl LintCommand {
 
                 let workflow_file = load_single_workflow_file(&workflow_path)?;
 
-                // Replace workflows with the targeted workflow plus any workflows
-                // it transitively includes (from project config or split files),
-                // so unrelated workflows don't fire diagnostics.
                 let project_workflows = std::mem::take(&mut cfg.workflows);
                 let mut workflow = workflow_file.workflow.clone();
                 if workflow.description.is_none() {
@@ -196,7 +252,6 @@ impl LintCommand {
                 }
                 cfg.workflows.insert(name.clone(), workflow);
 
-                // Splice in steps and vars from the workflow file.
                 for (step_name, step_config) in workflow_file.steps {
                     cfg.steps.insert(step_name, step_config);
                 }
@@ -287,7 +342,7 @@ impl LintCommand {
                 Ok((cfg, paths))
             }
             LintTarget::All => {
-                let cfg = load_merged_config(&self.project_root)?;
+                let cfg = self.load_all_for_lint(ui)?;
                 let discovered = ConfigPaths::discover(&self.project_root);
                 let mut paths: Vec<PathBuf> = discovered
                     .all_existing()
@@ -314,7 +369,6 @@ impl LintCommand {
         let home_ref = home.as_deref();
         let proj = &self.project_root;
 
-        // Group diagnostics by canonical absolute path string.
         let mut by_path: HashMap<String, Vec<LintDiagnostic>> = HashMap::new();
         let mut no_path: Vec<LintDiagnostic> = Vec::new();
         for d in diagnostics {
@@ -331,7 +385,6 @@ impl LintCommand {
         let mut report = HumanReport::new();
         let discovered = ConfigPaths::discover(proj);
 
-        // Determine which file cards to emit and which to mark as context.
         let (primary_paths, context_paths) = self.report_file_set(target, &discovered);
 
         for path in &primary_paths {
@@ -355,9 +408,6 @@ impl LintCommand {
             report.push_context_file(display);
         }
 
-        // Any diagnostics we didn't place in a card go in the no-file bucket
-        // (e.g. rules that fire without a span, or spans pointing at files
-        // outside our card set).
         for (_, mut group) in by_path {
             no_path.append(&mut group);
         }
@@ -710,7 +760,6 @@ pub fn print_rule_list(ui: &mut dyn UserInterface) {
             )
         })
         .collect();
-    // Add the synthetic parse-error rules so users can `--explain` them.
     rows.push((
         "parse-error".to_string(),
         Severity::Error.to_string(),
@@ -794,7 +843,6 @@ pub fn print_rule_explanation(ui: &mut dyn UserInterface, rule_id: &str) -> bool
 /// Look up the description for a rule by id, including the synthetic
 /// `parse-error/*` rules. Returns `(severity, name, description)`.
 fn builtin_rule_info(rule_id: &str) -> Option<(String, String, String)> {
-    // First try the live registry.
     let registry = RuleRegistry::with_builtins();
     if let Some(rule) = registry.get(&RuleId::new(rule_id)) {
         return Some((
@@ -803,7 +851,6 @@ fn builtin_rule_info(rule_id: &str) -> Option<(String, String, String)> {
             rule.description().to_string(),
         ));
     }
-    // Synthetic parse-error rules.
     let entry = match rule_id {
         "parse-error" => Some((
             "Configuration parse error",
@@ -856,7 +903,6 @@ fn wrap_text(text: &str, max: usize) -> Vec<String> {
 
 impl Command for LintCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Standalone modes that don't need to load config.
         if self.args.list_rules {
             print_rule_list(ui);
             return Ok(CommandResult::success());
@@ -870,7 +916,6 @@ impl Command for LintCommand {
             });
         }
 
-        // Create event bus for structured logging
         let mut event_bus = crate::logging::EventBus::new();
         if let Ok(logger) = crate::logging::EventLogger::new(
             crate::logging::default_log_dir(),
@@ -904,7 +949,6 @@ impl Command for LintCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        // Check if config exists (skip check when override is provided)
         if self.config_override.is_none() {
             let paths = ConfigPaths::discover(&self.project_root);
             if !paths.has_project_config() {
@@ -917,7 +961,6 @@ impl Command for LintCommand {
             }
         }
 
-        // Resolve which target the user asked to lint.
         let target = match self.resolve_target() {
             Ok(t) => t,
             Err(BivvyError::ConfigValidationError { message }) => {
@@ -940,10 +983,8 @@ impl Command for LintCommand {
             Err(e) => return Err(e),
         };
 
-        // Build the BivvyConfig view to lint along with the file paths
-        // we actually consulted (used for raw-YAML deprecation scanning).
         let (config_opt, lint_file_paths, parse_error_diag) =
-            match self.build_target_config(&target) {
+            match self.build_target_config(&target, ui) {
                 Ok((cfg, paths)) => (Some(cfg), paths, None),
                 Err(BivvyError::ConfigParseError { path, message }) => {
                     let diag = parse_error_to_diagnostic(&path, &message);
@@ -960,10 +1001,9 @@ impl Command for LintCommand {
                 Err(e) => return Err(e),
             };
 
-        // If we couldn't parse, render a single-card report and exit 1.
         if let Some(diag) = parse_error_diag {
             let report = build_parse_error_report(&self.project_root, &lint_file_paths[0], diag);
-            if self.args.format.is_empty() || self.args.format == "human" {
+            if self.uses_human_format() {
                 self.emit_report_to_ui(&report, ui);
             } else {
                 let diags: Vec<LintDiagnostic> = report
@@ -985,7 +1025,6 @@ impl Command for LintCommand {
         let mut deprecation_warnings =
             crate::lint::rules::deprecated_fields::collect_deprecation_warnings(&config);
 
-        // Scan raw YAML for alias-based deprecations (e.g., old field names)
         {
             let refs: Vec<&std::path::Path> = lint_file_paths.iter().map(|p| p.as_path()).collect();
             deprecation_warnings.extend(
@@ -993,14 +1032,8 @@ impl Command for LintCommand {
             );
         }
 
-        // Surface nested config typos (e.g. `paralel:`, `comand:`) that serde
-        // silently drops because `deny_unknown_fields` is incompatible with the
-        // flattened `settings`/step sub-structs. These are display-only: unknown
-        // fields are not deprecations, so they stay out of the `ConfigLoaded`
-        // event's `deprecation_warnings` vector.
         let unknown_field_warnings = config.unknown_field_warnings();
 
-        // Display deprecation warnings and unknown-field warnings to the user
         for warning in deprecation_warnings.iter().chain(&unknown_field_warnings) {
             ui.warning(warning);
         }
@@ -1015,29 +1048,19 @@ impl Command for LintCommand {
             deprecation_warnings,
         });
 
-        // Apply config default_output when no CLI flag was explicitly set
         if ui.output_mode() == OutputMode::Normal {
             ui.set_output_mode(config.settings.defaults.output.into());
         }
 
-        // Create rule registry with built-in rules
         let mut rule_registry = RuleRegistry::with_builtins();
 
-        // Add template-related rules if we can load the template registry
-        let template_registry_result = if config.template_sources.is_empty() {
-            Registry::new(Some(&self.project_root))
-        } else {
-            Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)
-        };
-        if let Ok(template_registry) = template_registry_result {
+        if let Some(template_registry) = self.load_template_registry(&config, ui)? {
             rule_registry.register(Box::new(UndefinedTemplateRule::new(
                 template_registry.clone(),
             )));
             rule_registry.register(Box::new(TemplateInputsRule::new(template_registry)));
         }
 
-        // Add requirement-related rules
-        // Each rule takes ownership of its own RequirementRegistry instance
         let make_req_registry = || RequirementRegistry::new().with_custom(&config.requirements);
         rule_registry.register(Box::new(UnknownRequirementRule::new(make_req_registry())));
         rule_registry.register(Box::new(CircularRequirementDepRule::new(
@@ -1050,24 +1073,19 @@ impl Command for LintCommand {
             make_req_registry(),
         )));
 
-        // Run all lint rules
         let mut diagnostics = self.run_rules(&rule_registry, &config);
 
-        // Apply fixes if requested
         if self.args.fix {
             let fixes: Vec<Fix> = diagnostics
                 .iter()
-                .filter_map(|d| {
-                    // Only create fixes for diagnostics that have suggestions and spans
-                    match (&d.suggestion, &d.span) {
-                        (Some(suggestion), Some(span)) => Some(Fix {
-                            file: span.file.clone(),
-                            start: 0, // Would need actual byte offsets from marked_yaml
-                            end: 0,
-                            replacement: suggestion.clone(),
-                        }),
-                        _ => None,
-                    }
+                .filter_map(|d| match (&d.suggestion, &d.span) {
+                    (Some(suggestion), Some(span)) => Some(Fix {
+                        file: span.file.clone(),
+                        start: 0,
+                        end: 0,
+                        replacement: suggestion.clone(),
+                    }),
+                    _ => None,
                 })
                 .collect();
 
@@ -1076,13 +1094,11 @@ impl Command for LintCommand {
                 let result = engine.apply_fixes(&diagnostics, &fixes);
                 if result.applied > 0 {
                     ui.success(&format!("Applied {} fix(es)", result.applied));
-                    // Re-run rules after fixes
                     diagnostics = self.run_rules(&rule_registry, &config);
                 }
             }
         }
 
-        // Evaluate checks defined in config and emit CheckEvaluated events
         {
             let ctx = crate::config::interpolation::InterpolationContext::default();
             let mut snapshot_store = crate::snapshots::SnapshotStore::empty();
@@ -1107,12 +1123,11 @@ impl Command for LintCommand {
             }
         }
 
-        // Check for errors based on strict mode
         let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
         let has_warnings = diagnostics.iter().any(|d| d.severity == Severity::Warning);
         let should_fail = has_errors || (self.args.strict && has_warnings);
 
-        if self.args.format.is_empty() || self.args.format == "human" {
+        if self.uses_human_format() {
             let report = self.build_report(&target, Some(&config), &diagnostics);
             self.emit_report_to_ui(&report, ui);
         } else {
@@ -1206,9 +1221,6 @@ mod tests {
 
     #[test]
     fn lint_warns_on_unknown_nested_fields() {
-        // Typos under `settings:` and inside a step are dropped by serde
-        // (flatten + no deny_unknown_fields), so lint must surface them. This
-        // is the check the `bivvy run` warning points users to.
         let config = r#"
 app_name: test-app
 settings:
@@ -1267,8 +1279,6 @@ workflows:
         let out = collect_output(&ui);
         assert!(out.contains("(project config)"), "got:\n{out}");
         assert!(out.contains("Errors:"), "got:\n{out}");
-        // Stable invariant: zero-error card carries "Errors: ... 0" — find a
-        // line that starts with whitespace + "Errors" + colon + spaces + "0".
         assert!(
             out.lines().any(|l| {
                 let t = l.trim_start();
@@ -1440,7 +1450,6 @@ workflows:
 
         let result = cmd.execute(&mut ui).unwrap();
 
-        // App name with spaces produces a warning
         assert!(!result.success);
     }
 
@@ -1462,14 +1471,11 @@ workflows:
 
         let result = cmd.execute(&mut ui).unwrap();
 
-        // Without strict mode, warnings don't cause failure
         assert!(result.success);
     }
 
     #[test]
     fn lint_targeted_workflow_does_not_parse_other_workflow_files() {
-        // A malformed sibling workflow file must NOT block targeted lint of
-        // a different workflow.
         let temp = setup_project("app_name: Test\n");
         let workflows_dir = temp.path().join(".bivvy").join("workflows");
         fs::create_dir_all(&workflows_dir).unwrap();
@@ -1583,7 +1589,6 @@ workflows:
         assert!(result.success);
 
         let out = collect_output(&ui);
-        // We should see both the project card AND the workflow card.
         assert!(out.contains("(project config)"), "got:\n{out}");
         assert!(out.contains("workflow file: ci"), "got:\n{out}");
     }
@@ -1630,7 +1635,6 @@ workflows:
 
     #[test]
     fn lint_list_rules_does_not_require_config() {
-        // Note: no .bivvy directory at all.
         let temp = TempDir::new().unwrap();
         let args = LintArgs {
             list_rules: true,
@@ -1710,8 +1714,6 @@ workflows:
         let cmd = LintCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
         let result = cmd.execute(&mut ui).unwrap();
-        // app-name-format would fire a warning on "My App With Spaces", but
-        // we disabled it — strict mode therefore passes.
         assert!(result.success);
     }
 
@@ -1728,9 +1730,6 @@ workflows:
     steps: [alpha]
 "#;
         let temp = setup_project(config);
-        // With --rule self-dependency only, the run should still fail (the
-        // self-dep rule fires) and the report should contain the self-dep
-        // diagnostic.
         let args = LintArgs {
             rule: vec!["self-dependency".to_string()],
             ..Default::default()
@@ -1741,9 +1740,6 @@ workflows:
         assert!(!result.success);
         let out = collect_output(&ui);
         assert!(out.contains("self-dependency"), "got:\n{out}");
-        // app-name-format would normally also fire (warning), but the rule
-        // filter excluded it. With strict off, that doesn't affect exit code,
-        // but the diagnostic should not appear in the output either.
         assert!(!out.contains("app-name-format"), "got:\n{out}");
     }
 
@@ -1773,5 +1769,192 @@ workflows:
         let lines = wrap_text("a quick brown fox jumps", 10);
         assert!(lines.iter().all(|l| l.len() <= 10));
         assert_eq!(lines.join(" "), "a quick brown fox jumps");
+    }
+
+    fn rejecting_trust(trust_dir: &TempDir) -> RemoteTrust {
+        RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        )
+    }
+
+    #[test]
+    fn lint_reports_remote_source_rules_as_errors() {
+        let temp = setup_project(
+            r#"
+app_name: Test
+scripts:
+  gate.sh:
+    url: http://example.com/gate.sh
+    auth:
+      type: bearer
+      token_env: GITHUB_TOKEN
+steps:
+  hello:
+    command: git status
+workflows:
+  default:
+    steps: [hello]
+"#,
+        );
+        let trust_dir = TempDir::new().unwrap();
+        let args = LintArgs {
+            format: "json".to_string(),
+            ..Default::default()
+        };
+        let cmd =
+            LintCommand::new(temp.path(), args).with_remote_trust(rejecting_trust(&trust_dir));
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui).unwrap();
+
+        assert_eq!(result.exit_code, 1);
+        let out = collect_output(&ui);
+        assert!(out.contains("insecure-auth-url"), "got:\n{out}");
+        assert!(!out.contains("invalid-script"), "got:\n{out}");
+    }
+
+    #[test]
+    fn lint_all_with_invalid_extends_url_does_not_download() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET);
+            then.status(200).body("app_name: Remote\n");
+        });
+        let temp = setup_project(&format!(
+            "app_name: Test\nextends:\n  - url: {}\n  - url: http://169.254.169.254/latest/meta-data/\nsteps:\n  hello:\n    command: git status\n",
+            server.url("/base.yml")
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let args = LintArgs {
+            all: true,
+            format: "json".to_string(),
+            ..Default::default()
+        };
+        let cmd = LintCommand::new(temp.path(), args).with_remote_trust(RemoteTrust::new(
+            crate::config::TrustPolicy::TrustAll,
+            trust_dir.path().join("trusted_urls.yml"),
+        ));
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui).unwrap();
+
+        assert_eq!(result.exit_code, 1);
+        let out = collect_output(&ui);
+        assert!(out.contains("invalid-extends-url"), "got:\n{out}");
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn lint_refuses_untrusted_template_source_in_machine_format() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("name: never-fetched\n");
+        });
+        let url = server.url("/templates.yml");
+        let temp = setup_project(&format!(
+            "app_name: Test\ntemplate_sources:\n  - url: \"{url}\"\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n"
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let args = LintArgs {
+            format: "sarif".to_string(),
+            ..Default::default()
+        };
+        let cmd = LintCommand::new(temp.path(), args).with_remote_trust(RemoteTrust::new(
+            crate::config::TrustPolicy::Prompt,
+            trust_dir.path().join("trusted_urls.yml"),
+        ));
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(matches!(
+            result,
+            Err(BivvyError::UntrustedUrl { url: ref refused, .. }) if *refused == url
+        ));
+        assert!(ui.prompts_shown().is_empty());
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn lint_fails_on_template_source_address_that_run_refuses() {
+        let temp = setup_project(
+            "app_name: Test\ntemplate_sources:\n  - url: \"http://169.254.169.254/templates.yml\"\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n",
+        );
+        let trust_dir = TempDir::new().unwrap();
+        let cmd =
+            LintCommand::new(temp.path(), LintArgs::default()).with_remote_trust(RemoteTrust::new(
+                crate::config::TrustPolicy::TrustAll,
+                trust_dir.path().join("trusted_urls.yml"),
+            ));
+        let mut ui = MockUI::new();
+
+        let err = cmd.execute(&mut ui).map(|_| ()).unwrap_err();
+
+        assert!(
+            matches!(err, BivvyError::RefusedTemplateSource(_)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid configuration: Failed to load remote templates: Refusing to connect to 169.254.169.254 for http://169.254.169.254/templates.yml: 169.254.169.254 resolves to the cloud metadata address 169.254.169.254. Use a different URL"
+        );
+        assert_eq!(crate::cli::exit_code::exit_code_for_error(&err), 2);
+    }
+
+    #[test]
+    fn lint_fails_on_template_source_url_with_control_characters_that_run_refuses() {
+        let temp = setup_project(
+            "app_name: Test\ntemplate_sources:\n  - url: \"https://example.com/t\\x1b.yml\"\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n",
+        );
+        let trust_dir = TempDir::new().unwrap();
+        let cmd =
+            LintCommand::new(temp.path(), LintArgs::default()).with_remote_trust(RemoteTrust::new(
+                crate::config::TrustPolicy::TrustAll,
+                trust_dir.path().join("trusted_urls.yml"),
+            ));
+        let mut ui = MockUI::new();
+
+        let err = cmd.execute(&mut ui).map(|_| ()).unwrap_err();
+
+        assert!(
+            matches!(err, BivvyError::InvalidTemplateSourceUrl { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid configuration: Remote template source URL contains control characters: https://example.com/t\\u{1b}.yml. Remove them from the URL"
+        );
+        assert_eq!(crate::cli::exit_code::exit_code_for_error(&err), 2);
+    }
+
+    #[test]
+    fn lint_skips_template_rules_when_template_source_token_variable_is_unset() {
+        let temp = setup_project(
+            "app_name: Test\ntemplate_sources:\n  - url: \"https://example.invalid/templates.yml\"\n    auth:\n      type: bearer\n      token_env: BIVVY_LINT_TEST_TOKEN_THAT_IS_NEVER_SET\nsteps:\n  hello:\n    template: tool-that-does-not-exist\nworkflows:\n  default:\n    steps: [hello]\n",
+        );
+        let trust_dir = TempDir::new().unwrap();
+        let args = LintArgs {
+            format: "json".to_string(),
+            ..Default::default()
+        };
+        let cmd = LintCommand::new(temp.path(), args).with_remote_trust(RemoteTrust::new(
+            crate::config::TrustPolicy::TrustAll,
+            trust_dir.path().join("trusted_urls.yml"),
+        ));
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui).unwrap();
+
+        assert_eq!(result.exit_code, 0);
+        let out = collect_output(&ui);
+        assert!(!out.contains("undefined-template"), "got:\n{out}");
+        assert!(ui.prompts_shown().is_empty());
     }
 }

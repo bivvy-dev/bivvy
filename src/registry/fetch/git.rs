@@ -6,6 +6,12 @@
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use super::git_version::GitVersion;
+use crate::config::connect_guard::{
+    check_git_source_address, ConnectRefusal, HostLookup, PinnedGitAddress, UrlSource,
+};
 
 /// Parse the SHA from `git ls-remote` stdout.
 ///
@@ -33,8 +39,12 @@ pub(crate) fn parse_ls_remote_sha(stdout: &[u8]) -> Result<Option<String>> {
 ///
 /// Rejected schemes include `file://` (local filesystem access), `ftp://`,
 /// and plain `http://` (unencrypted, vulnerable to MITM).
+///
+/// URLs containing a backslash are rejected too, because git and the URL
+/// parser that checks the host disagree on where such a host ends.
 pub fn validate_git_url(url: &str) -> Result<()> {
-    // SCP-style shorthand: git@host:path
+    reject_backslashes(url)?;
+
     if url.starts_with("git@") {
         return Ok(());
     }
@@ -53,10 +63,64 @@ pub fn validate_git_url(url: &str) -> Result<()> {
     );
 }
 
+/// A git URL that contains a backslash.
+///
+/// The URL parser ends an `https://` host at a backslash, but git does not,
+/// so the host Bivvy checks could differ from the host git connects to.
+#[derive(Debug, thiserror::Error)]
+#[error("Git URL must not contain backslashes: {url}\nUse forward slashes in the URL")]
+pub(crate) struct GitUrlWithBackslash {
+    url: String,
+}
+
+/// Reject a git URL that contains a backslash.
+pub(crate) fn reject_backslashes(url: &str) -> std::result::Result<(), GitUrlWithBackslash> {
+    if url.contains('\\') {
+        return Err(GitUrlWithBackslash {
+            url: url.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn git_command(pinned_address: Option<&PinnedGitAddress>) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.args(["-c", "http.followRedirects=false"]);
+    let resolve_entries = pinned_address.map(PinnedGitAddress::curl_resolve_entries);
+    for entry in resolve_entries.into_iter().flatten() {
+        command
+            .arg("-c")
+            .arg(format!("http.curloptResolve={entry}"));
+    }
+    command
+}
+
+fn detect_installed_git_version() -> Option<GitVersion> {
+    let output = match std::process::Command::new("git").arg("--version").output() {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::debug!("Could not run git --version to read the git version: {error}");
+            return None;
+        }
+    };
+    if !output.status.success() {
+        tracing::debug!(
+            "git --version failed, so the git version is unknown: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    GitVersion::from_version_output(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|error| tracing::debug!("{error}"))
+        .ok()
+}
+
 /// Fetches templates from git repositories.
 pub struct GitFetcher {
     /// Directory for cloned repositories.
     clone_dir: PathBuf,
+    host_lookup: HostLookup,
+    installed_git_version: OnceLock<Option<GitVersion>>,
 }
 
 /// Information about a git fetch.
@@ -73,7 +137,76 @@ impl GitFetcher {
     pub fn new(clone_dir: impl Into<PathBuf>) -> Self {
         Self {
             clone_dir: clone_dir.into(),
+            host_lookup: HostLookup::default(),
+            installed_git_version: OnceLock::new(),
         }
+    }
+
+    /// Act as if `version` of git is installed in unit tests, without running git.
+    #[cfg(test)]
+    pub(crate) fn with_installed_git_version_for_tests(mut self, version: GitVersion) -> Self {
+        self.installed_git_version = OnceLock::from(Some(version));
+        self
+    }
+
+    fn installed_git_version(&self) -> Option<GitVersion> {
+        *self
+            .installed_git_version
+            .get_or_init(detect_installed_git_version)
+    }
+
+    fn git_can_pin_addresses(&self) -> bool {
+        match self.installed_git_version() {
+            Some(version) if version.supports_curlopt_resolve() => true,
+            Some(version) => {
+                tracing::debug!(
+                    "git {version} is older than 2.37, so git sources are checked before cloning but git is not pinned to the checked address"
+                );
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Judge `host` as resolving to `resolves_to` in unit tests, without a DNS lookup.
+    #[cfg(test)]
+    pub(crate) fn with_host_resolving_for_tests(
+        self,
+        host: &str,
+        resolves_to: std::net::IpAddr,
+    ) -> Self {
+        self.with_host_resolving_to_addresses_for_tests(host, &[resolves_to])
+    }
+
+    /// Judge `host` as resolving to each of `addresses` in unit tests, without a DNS lookup.
+    #[cfg(test)]
+    pub(crate) fn with_host_resolving_to_addresses_for_tests(
+        mut self,
+        host: &str,
+        addresses: &[std::net::IpAddr],
+    ) -> Self {
+        self.host_lookup = self.host_lookup.with_stand_in_addresses(host, addresses);
+        self
+    }
+
+    /// Fail every lookup of `host` in unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_unresolvable_host_for_tests(mut self, host: &str) -> Self {
+        self.host_lookup = self.host_lookup.with_unresolvable_stand_in(host);
+        self
+    }
+
+    /// Check the host of `url`, written in `source`, against the address rules before cloning it.
+    ///
+    /// Returns the checked address to pin git to when the source is an https
+    /// URL named by a downloaded config and the installed git is 2.37 or later.
+    pub(crate) fn check_source_address(
+        &self,
+        url: &str,
+        source: &UrlSource,
+    ) -> std::result::Result<Option<PinnedGitAddress>, ConnectRefusal> {
+        let pinned = check_git_source_address(url, source, &self.host_lookup)?;
+        Ok(pinned.filter(|_| self.git_can_pin_addresses()))
     }
 
     /// Get the clone directory.
@@ -98,15 +231,26 @@ impl GitFetcher {
         url: &str,
         git_ref: Option<&str>,
     ) -> Result<GitFetchResult> {
+        self.fetch_checked_source(url, git_ref, None)
+    }
+
+    /// Clone or update a source whose address check returned `pinned_address`,
+    /// so every git command for it connects only to that address.
+    pub(crate) fn fetch_checked_source(
+        &self,
+        url: &str,
+        git_ref: Option<&str>,
+        pinned_address: Option<&PinnedGitAddress>,
+    ) -> Result<GitFetchResult> {
         let repo_path = self.repo_path(url);
 
         if repo_path.exists() {
-            self.update_repo(&repo_path, git_ref)?;
+            self.update_repo(&repo_path, git_ref, pinned_address)?;
         } else {
-            self.clone_repo(url, &repo_path, git_ref)?;
+            self.clone_repo(url, &repo_path, git_ref, pinned_address)?;
         }
 
-        let commit_sha = self.get_head_sha(&repo_path)?;
+        let commit_sha = self.get_head_sha(&repo_path, pinned_address)?;
 
         Ok(GitFetchResult {
             local_path: repo_path,
@@ -145,8 +289,6 @@ impl GitFetcher {
     fn resolve_ref_unchecked(&self, url: &str, git_ref: Option<&str>) -> Result<String> {
         let refspec = git_ref.unwrap_or("HEAD");
 
-        // Try the refspec directly, then with refs/heads/ and refs/tags/ prefixes.
-        // Short refspecs like "v1.0" may not match "refs/tags/v1.0" in all git versions.
         let candidates = if refspec == "HEAD" {
             vec![refspec.to_string()]
         } else {
@@ -158,7 +300,7 @@ impl GitFetcher {
         };
 
         for candidate in &candidates {
-            let output = std::process::Command::new("git")
+            let output = git_command(None)
                 .args(["ls-remote", url, candidate])
                 .output()?;
 
@@ -177,12 +319,18 @@ impl GitFetcher {
         bail!("Could not resolve ref '{refspec}' from {url}")
     }
 
-    fn clone_repo(&self, url: &str, path: &Path, git_ref: Option<&str>) -> Result<()> {
+    fn clone_repo(
+        &self,
+        url: &str,
+        path: &Path,
+        git_ref: Option<&str>,
+        pinned_address: Option<&PinnedGitAddress>,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = git_command(pinned_address);
         cmd.args(["clone", "--depth", "1"]);
 
         if let Some(r) = git_ref {
@@ -202,8 +350,13 @@ impl GitFetcher {
         Ok(())
     }
 
-    fn update_repo(&self, path: &PathBuf, git_ref: Option<&str>) -> Result<()> {
-        let output = std::process::Command::new("git")
+    fn update_repo(
+        &self,
+        path: &PathBuf,
+        git_ref: Option<&str>,
+        pinned_address: Option<&PinnedGitAddress>,
+    ) -> Result<()> {
+        let output = git_command(pinned_address)
             .args(["fetch", "origin"])
             .current_dir(path)
             .output()?;
@@ -221,7 +374,7 @@ impl GitFetcher {
             "origin/HEAD".to_string()
         };
 
-        let output = std::process::Command::new("git")
+        let output = git_command(pinned_address)
             .args(["reset", "--hard", &refspec])
             .current_dir(path)
             .output()?;
@@ -236,8 +389,12 @@ impl GitFetcher {
         Ok(())
     }
 
-    fn get_head_sha(&self, path: &PathBuf) -> Result<String> {
-        let output = std::process::Command::new("git")
+    fn get_head_sha(
+        &self,
+        path: &PathBuf,
+        pinned_address: Option<&PinnedGitAddress>,
+    ) -> Result<String> {
+        let output = git_command(pinned_address)
             .args(["rev-parse", "HEAD"])
             .current_dir(path)
             .output()?;
@@ -340,7 +497,6 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    // Serialize git-process tests to avoid flaky failures under parallel execution
     static GIT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -430,23 +586,18 @@ mod tests {
         let path = fetcher.repo_path("https://github.com/org/repo.git");
         let filename = path.file_name().unwrap().to_string_lossy();
 
-        // Should be 16 hex characters (8 bytes encoded)
         assert_eq!(filename.len(), 16);
         assert!(filename.chars().all(|c| c.is_ascii_hexdigit()));
     }
-
-    // --- Local bare repo git tests ---
 
     /// Create a bare git repo with an initial commit containing a template file.
     /// Returns the path to the bare repo.
     fn create_bare_repo(parent: &Path) -> PathBuf {
         let bare_path = parent.join("test-repo.git");
 
-        // Create a temporary working directory for the initial commit
         let work_dir = parent.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
 
-        // Initialize bare repo with explicit default branch
         let output = std::process::Command::new("git")
             .args([
                 "init",
@@ -458,7 +609,6 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "bare init failed");
 
-        // Clone bare to working dir
         let output = std::process::Command::new("git")
             .args([
                 "clone",
@@ -469,7 +619,6 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "clone failed");
 
-        // Configure git user for commits
         for (key, val) in [("user.name", "Test"), ("user.email", "test@test.com")] {
             let output = std::process::Command::new("git")
                 .args(["config", key, val])
@@ -479,7 +628,6 @@ mod tests {
             assert!(output.status.success(), "git config {key} failed");
         }
 
-        // Create a template file and commit
         let templates_dir = work_dir.join("templates");
         std::fs::create_dir_all(&templates_dir).unwrap();
         std::fs::write(
@@ -569,8 +717,6 @@ mod tests {
         assert!(output.status.success(), "git push failed");
     }
 
-    // --- URL validation tests ---
-
     #[test]
     fn validate_accepts_https_url() {
         assert!(validate_git_url("https://github.com/org/repo.git").is_ok());
@@ -615,6 +761,15 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("Unsupported git URL scheme"));
+    }
+
+    #[test]
+    fn validate_rejects_url_with_backslash() {
+        let err = validate_git_url("https://github.com\\@127.0.0.1/org/repo.git").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Git URL must not contain backslashes: https://github.com\\@127.0.0.1/org/repo.git\nUse forward slashes in the URL"
+        );
     }
 
     #[test]
@@ -668,8 +823,6 @@ mod tests {
             .contains("Unsupported git URL scheme"));
     }
 
-    // --- Local bare repo git tests (use unchecked methods for local paths) ---
-
     #[test]
     fn clone_from_local_bare_repo() {
         let _lock = GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -685,7 +838,6 @@ mod tests {
 
         assert!(!result.commit_sha.is_empty());
         assert!(result.local_path.exists());
-        // Template file should exist in clone
         assert!(result.local_path.join("templates/node.yml").exists());
     }
 
@@ -698,12 +850,10 @@ mod tests {
         let clone_dir = temp.path().join("clones");
         let fetcher = GitFetcher::new(&clone_dir);
 
-        // Clone first
         let result = fetcher
             .fetch_unchecked(&bare_path.to_string_lossy(), Some("main"))
             .unwrap();
 
-        // No changes have been made
         let has_updates = fetcher
             .has_updates_unchecked(
                 &bare_path.to_string_lossy(),
@@ -724,16 +874,13 @@ mod tests {
         let clone_dir = temp.path().join("clones");
         let fetcher = GitFetcher::new(&clone_dir);
 
-        // Clone and get initial SHA
         let result = fetcher
             .fetch_unchecked(&bare_path.to_string_lossy(), Some("main"))
             .unwrap();
         let initial_sha = result.commit_sha;
 
-        // Push a new commit
         push_commit_to_bare(temp.path(), &bare_path);
 
-        // Now should detect updates
         let has_updates = fetcher
             .has_updates_unchecked(&bare_path.to_string_lossy(), Some("main"), &initial_sha)
             .unwrap();
@@ -754,7 +901,6 @@ mod tests {
             .unwrap();
 
         assert!(!sha.is_empty());
-        // SHA should be 40 hex characters
         assert_eq!(sha.len(), 40);
         assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
     }
@@ -765,7 +911,6 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let bare_path = create_bare_repo(temp.path());
 
-        // Create a tag
         let work_dir = temp.path().join("tag-work");
         std::process::Command::new("git")
             .args([
@@ -813,13 +958,485 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let fetcher = GitFetcher::new(temp.path().join("clones"));
 
-        // Bare paths are now rejected by URL validation
         let result = fetcher.fetch("/nonexistent/path/repo.git", Some("main"));
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("Unsupported git URL scheme"));
+    }
+
+    struct RedirectedRepository<'a> {
+        url: String,
+        redirect: httpmock::Mock<'a>,
+        redirect_target: httpmock::Mock<'a>,
+    }
+
+    fn redirected_repository(server: &httpmock::MockServer) -> RedirectedRepository<'_> {
+        use httpmock::Method::GET;
+
+        let moved = server.url("/moved.git/info/refs?service=git-upload-pack");
+        let redirect = server.mock(|when, then| {
+            when.method(GET).path("/templates.git/info/refs");
+            then.status(302).header("Location", moved);
+        });
+        let redirect_target = server.mock(|when, then| {
+            when.method(GET).path("/moved.git/info/refs");
+            then.status(404);
+        });
+        RedirectedRepository {
+            url: server.url("/templates.git"),
+            redirect,
+            redirect_target,
+        }
+    }
+
+    #[test]
+    fn clone_does_not_follow_redirects() {
+        let server = httpmock::MockServer::start();
+        let repository = redirected_repository(&server);
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+
+        let result = fetcher.fetch_unchecked(&repository.url, None);
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        repository.redirect.assert_calls(1);
+        repository.redirect_target.assert_calls(0);
+    }
+
+    #[test]
+    fn ref_lookup_does_not_follow_redirects() {
+        let server = httpmock::MockServer::start();
+        let repository = redirected_repository(&server);
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+
+        let result = fetcher.resolve_ref_unchecked(&repository.url, None);
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Failed to query remote: "));
+        repository.redirect.assert_calls(1);
+        repository.redirect_target.assert_calls(0);
+    }
+
+    #[test]
+    fn update_does_not_follow_redirects() {
+        let server = httpmock::MockServer::start();
+        let repository = redirected_repository(&server);
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+        let existing_clone = fetcher.repo_path(&repository.url);
+        std::fs::create_dir_all(&existing_clone).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["remote", "add", "origin", repository.url.as_str()],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&existing_clone)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let result = fetcher.fetch_unchecked(&repository.url, None);
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        repository.redirect.assert_calls(1);
+        repository.redirect_target.assert_calls(0);
+    }
+
+    fn pinned_templates_address() -> PinnedGitAddress {
+        PinnedGitAddress::new(
+            "templates.example",
+            443,
+            vec![std::net::IpAddr::from([203, 0, 113, 10])],
+        )
+    }
+
+    fn command_arguments(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn named_by_downloaded_config() -> UrlSource {
+        UrlSource::DownloadedConfig {
+            config_url: "https://configs.example/bivvy.yml".to_string(),
+        }
+    }
+
+    fn fetcher_on_git(temp: &TempDir, version: GitVersion) -> GitFetcher {
+        GitFetcher::new(temp.path().join("clones"))
+            .with_host_resolving_for_tests(
+                "templates.example",
+                std::net::IpAddr::from([203, 0, 113, 10]),
+            )
+            .with_installed_git_version_for_tests(version)
+    }
+
+    #[test]
+    fn git_commands_for_a_pinned_source_resolve_its_host_to_the_checked_address() {
+        let command = git_command(Some(&pinned_templates_address()));
+
+        assert_eq!(
+            command_arguments(&command),
+            [
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.curloptResolve=templates.example:443:203.0.113.10",
+            ]
+        );
+    }
+
+    #[test]
+    fn git_commands_without_a_pin_leave_host_resolution_to_git() {
+        let command = git_command(None);
+
+        assert_eq!(
+            command_arguments(&command),
+            ["-c", "http.followRedirects=false"]
+        );
+    }
+
+    #[test]
+    fn https_sources_named_by_downloaded_config_are_pinned_on_git_2_37_and_later() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_on_git(&temp, GitVersion::new(2, 37, 0));
+
+        let checked = fetcher.check_source_address(
+            "https://templates.example/org/templates.git",
+            &named_by_downloaded_config(),
+        );
+
+        assert_eq!(checked, Ok(Some(pinned_templates_address())));
+    }
+
+    #[test]
+    fn https_sources_are_checked_but_not_pinned_on_git_older_than_2_37() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_on_git(&temp, GitVersion::new(2, 36, 6));
+
+        let checked = fetcher.check_source_address(
+            "https://templates.example/org/templates.git",
+            &named_by_downloaded_config(),
+        );
+
+        assert_eq!(checked, Ok(None));
+    }
+
+    #[test]
+    fn git_older_than_2_37_still_refuses_hosts_that_resolve_locally() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_host_resolving_for_tests(
+                "internal.example",
+                std::net::IpAddr::from([10, 0, 0, 5]),
+            )
+            .with_installed_git_version_for_tests(GitVersion::new(2, 36, 6));
+
+        let checked = fetcher.check_source_address(
+            "https://internal.example/org/templates.git",
+            &named_by_downloaded_config(),
+        );
+
+        assert_eq!(
+            checked,
+            Err(ConnectRefusal::LocalFromDownloadedConfig {
+                url: "https://internal.example/org/templates.git".to_string(),
+                host: "internal.example".to_string(),
+                address: std::net::IpAddr::from([10, 0, 0, 5]),
+                config_url: "https://configs.example/bivvy.yml".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn sources_named_by_downloaded_config_whose_host_cannot_be_resolved_are_refused() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_unresolvable_host_for_tests("templates.example")
+            .with_installed_git_version_for_tests(GitVersion::new(2, 50, 1));
+
+        let checked = fetcher.check_source_address(
+            "https://templates.example/org/templates.git",
+            &named_by_downloaded_config(),
+        );
+
+        assert_eq!(
+            checked,
+            Err(ConnectRefusal::UnresolvedFromDownloadedConfig {
+                url: "https://templates.example/org/templates.git".to_string(),
+                host: "templates.example".to_string(),
+                config_url: "https://configs.example/bivvy.yml".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn sources_in_users_config_whose_host_cannot_be_resolved_are_left_to_git() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"))
+            .with_unresolvable_host_for_tests("templates.example")
+            .with_installed_git_version_for_tests(GitVersion::new(2, 50, 1));
+
+        let checked = fetcher.check_source_address(
+            "https://templates.example/org/templates.git",
+            &UrlSource::UserConfig,
+        );
+
+        assert_eq!(checked, Ok(None));
+    }
+
+    #[test]
+    fn ssh_sources_named_by_downloaded_config_are_not_pinned() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_on_git(&temp, GitVersion::new(2, 50, 1));
+
+        for url in [
+            "ssh://git@templates.example/org/templates.git",
+            "git@templates.example:org/templates.git",
+            "git://templates.example/org/templates.git",
+        ] {
+            let checked = fetcher.check_source_address(url, &named_by_downloaded_config());
+
+            assert_eq!(checked, Ok(None), "{url}");
+        }
+    }
+
+    #[test]
+    fn installed_git_version_is_read_from_git() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+
+        assert!(fetcher.installed_git_version().is_some());
+    }
+
+    #[test]
+    fn pinned_clone_connects_to_the_pinned_address_without_resolving_the_host() {
+        use httpmock::Method::GET;
+
+        let server = httpmock::MockServer::start();
+        let repository = server.mock(|when, then| {
+            when.method(GET).path("/templates.git/info/refs");
+            then.status(404);
+        });
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+        let pinned = PinnedGitAddress::new(
+            "templates.example",
+            server.port(),
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        );
+        let url = format!("http://templates.example:{}/templates.git", server.port());
+
+        let result = fetcher.fetch_checked_source(&url, None, Some(&pinned));
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        repository.assert_calls(1);
+    }
+
+    fn fetcher_resolving_templates_host_to(
+        temp: &TempDir,
+        addresses: &[std::net::IpAddr],
+    ) -> GitFetcher {
+        GitFetcher::new(temp.path().join("clones"))
+            .with_host_resolving_to_addresses_for_tests("templates.example", addresses)
+            .with_installed_git_version_for_tests(GitVersion::new(2, 50, 1))
+    }
+
+    #[test]
+    fn https_sources_named_by_downloaded_config_are_pinned_to_every_checked_address() {
+        let temp = TempDir::new().unwrap();
+        let addresses = [
+            std::net::IpAddr::from([203, 0, 113, 10]),
+            "2001:db8::10".parse().unwrap(),
+            std::net::IpAddr::from([203, 0, 113, 11]),
+        ];
+        let fetcher = fetcher_resolving_templates_host_to(&temp, &addresses);
+
+        let pinned = fetcher
+            .check_source_address(
+                "https://templates.example/org/templates.git",
+                &named_by_downloaded_config(),
+            )
+            .unwrap()
+            .expect("https source named by a downloaded config must be pinned");
+
+        assert_eq!(
+            pinned.curl_resolve_entries(),
+            [
+                "templates.example:443:203.0.113.10",
+                "templates.example:443:203.0.113.10,[2001:db8::10],203.0.113.11",
+            ]
+        );
+    }
+
+    #[test]
+    fn git_commands_for_a_source_pinned_to_several_addresses_list_every_address_last() {
+        let pinned = PinnedGitAddress::new(
+            "templates.example",
+            443,
+            vec![
+                std::net::IpAddr::from([203, 0, 113, 10]),
+                std::net::IpAddr::from([203, 0, 113, 11]),
+            ],
+        );
+
+        let command = git_command(Some(&pinned));
+
+        assert_eq!(
+            command_arguments(&command),
+            [
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.curloptResolve=templates.example:443:203.0.113.10",
+                "-c",
+                "http.curloptResolve=templates.example:443:203.0.113.10,203.0.113.11",
+            ]
+        );
+    }
+
+    #[test]
+    fn https_sources_are_refused_when_any_checked_address_is_local() {
+        let temp = TempDir::new().unwrap();
+        let fetcher = fetcher_resolving_templates_host_to(
+            &temp,
+            &[
+                std::net::IpAddr::from([203, 0, 113, 10]),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ],
+        );
+
+        let checked = fetcher.check_source_address(
+            "https://templates.example/org/templates.git",
+            &named_by_downloaded_config(),
+        );
+
+        assert_eq!(
+            checked,
+            Err(ConnectRefusal::LocalFromDownloadedConfig {
+                url: "https://templates.example/org/templates.git".to_string(),
+                host: "templates.example".to_string(),
+                address: std::net::IpAddr::from([127, 0, 0, 1]),
+                config_url: "https://configs.example/bivvy.yml".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn git_commands_leave_tls_verification_on() {
+        for pinned in [None, Some(pinned_templates_address())] {
+            let command = git_command(pinned.as_ref());
+
+            assert!(
+                command
+                    .get_envs()
+                    .all(|(name, _)| !name.to_string_lossy().starts_with("GIT_SSL")),
+                "{pinned:?}"
+            );
+            assert!(
+                command_arguments(&command)
+                    .iter()
+                    .all(|argument| !argument.to_ascii_lowercase().contains("ssl")),
+                "{pinned:?}"
+            );
+        }
+    }
+
+    fn repository_reached_by_its_own_host_name<'a>(
+        server: &'a httpmock::MockServer,
+    ) -> httpmock::Mock<'a> {
+        use httpmock::Method::GET;
+
+        let host_header = format!("templates.example:{}", server.port());
+        server.mock(move |when, then| {
+            when.method(GET)
+                .path("/templates.git/info/refs")
+                .header("Host", host_header);
+            then.status(404);
+        })
+    }
+
+    fn pinned_to_unreachable_then_server(server: &httpmock::MockServer) -> PinnedGitAddress {
+        PinnedGitAddress::new(
+            "templates.example",
+            server.port(),
+            vec![
+                "::1".parse().unwrap(),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ],
+        )
+    }
+
+    #[test]
+    fn pinned_clone_tries_each_checked_address_and_keeps_the_host_name() {
+        let server = httpmock::MockServer::start();
+        let repository = repository_reached_by_its_own_host_name(&server);
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("http://templates.example:{}/templates.git", server.port());
+
+        let result = fetcher.fetch_checked_source(
+            &url,
+            None,
+            Some(&pinned_to_unreachable_then_server(&server)),
+        );
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git clone failed: "));
+        repository.assert_calls(1);
+    }
+
+    #[test]
+    fn pinned_update_of_an_existing_clone_connects_to_the_checked_address() {
+        let server = httpmock::MockServer::start();
+        let repository = repository_reached_by_its_own_host_name(&server);
+        let temp = TempDir::new().unwrap();
+        let fetcher = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("http://templates.example:{}/templates.git", server.port());
+        let existing_clone = fetcher.repo_path(&url);
+        std::fs::create_dir_all(&existing_clone).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["remote", "add", "origin", url.as_str()],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&existing_clone)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let result = fetcher.fetch_checked_source(
+            &url,
+            None,
+            Some(&pinned_to_unreachable_then_server(&server)),
+        );
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Git fetch failed: "));
+        repository.assert_calls(1);
     }
 
     #[test]
@@ -835,7 +1452,6 @@ mod tests {
             .fetch_unchecked(&bare_path.to_string_lossy(), Some("main"))
             .unwrap();
 
-        // The "templates" subdirectory should contain our template
         let templates_path = result.local_path.join("templates");
         assert!(templates_path.is_dir());
 

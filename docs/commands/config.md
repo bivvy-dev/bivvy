@@ -49,6 +49,8 @@ With `--merged`, configuration is merged from all sources in this order:
 
 Later sources override earlier ones. The output header lists all config files that were merged.
 
+Bivvy asks you to approve each new `extends:` URL before it downloads it. With `--json`, or when no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
+
 ## Example Output
 
 ```bash

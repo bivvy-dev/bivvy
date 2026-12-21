@@ -14,10 +14,10 @@ runtimes instead of installing from scratch.
 
 Bivvy picks a single active environment using this priority chain:
 
-1. **`--env` flag** — explicit override on the command line
-2. **`default_environment`** — setting in config
-3. **Auto-detection** — inspects environment variables and filesystem
-4. **Fallback** — defaults to `development`
+1. **`--env` flag** - explicit override on the command line
+2. **`default_environment`** - setting in config
+3. **Auto-detection** - inspects environment variables and filesystem
+4. **Fallback** - defaults to `development`
 
 The first match wins.
 
@@ -33,7 +33,7 @@ Bivvy recognizes four built-in environments:
 | `development` | Fallback when nothing else matches |
 
 Auto-detection checks custom rules first (alphabetically), then CI,
-Codespace, and Docker — in that order.
+Codespace, and Docker, in that order.
 
 ## Using the `--env` flag
 
@@ -101,7 +101,7 @@ detect:
 ```
 
 If `value` is omitted, the rule matches when the variable is set to any
-value. All rules in the list are checked independently — any single match
+value. All rules in the list are checked independently. Any single match
 triggers the environment.
 
 ## Step filtering with `only_environments`
@@ -170,9 +170,13 @@ Overridable fields:
 | `tools` | System requirements (alias `requires`) |
 | `retry` | Retry attempts |
 | `rerun_window` | How long a successful run counts as satisfied |
-| `run_lock` | Hold the worktree run lock while the step runs |
+| `run_lock` | Let only one locked step run at a time in this worktree |
 | `timeout` | Maximum wall-clock duration before stopping the step |
 | `no_output_timeout` | Maximum silent duration without output before stopping the step |
+| `slot_weight` | Machine-wide run slots the step uses |
+| `input_files` | Files that affect the step's recorded result (alias `input_globs`) |
+| `requires_passed` | Steps that must have passed first |
+| `reuse_recorded_result` | Whether a recorded pass is reused |
 
 ## Provided requirements
 

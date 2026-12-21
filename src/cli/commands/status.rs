@@ -11,8 +11,9 @@ use serde_json::json;
 use crate::cli::args::StatusArgs;
 use crate::config::{
     any_workflow_has_includes, build_workflow_tree, discover_all_workflow_names, load_config,
-    load_for_run, load_included_workflow_files, load_merged_config, load_project_config,
-    BivvyConfig, WorkflowTreeItem, WorkflowTreeNode,
+    load_for_run, load_for_run_with_trust_and_warnings, load_included_workflow_files,
+    load_merged_config_with_trust_and_warnings, load_project_config, BivvyConfig, ExtendsResolver,
+    RemoteTrust, WorkflowTreeItem, WorkflowTreeNode,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -32,6 +33,7 @@ pub struct StatusCommand {
     project_root: PathBuf,
     args: StatusArgs,
     config_override: Option<PathBuf>,
+    remote_trust: RemoteTrust,
 }
 
 impl StatusCommand {
@@ -41,12 +43,19 @@ impl StatusCommand {
             project_root: project_root.to_path_buf(),
             args,
             config_override: None,
+            remote_trust: RemoteTrust::default(),
         }
     }
 
     /// Set an override config path.
     pub fn with_config_override(mut self, config_override: Option<PathBuf>) -> Self {
         self.config_override = config_override;
+        self
+    }
+
+    /// Set how remote `extends:` URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
         self
     }
 
@@ -241,13 +250,71 @@ impl StatusCommand {
             .collect()
     }
 
-    fn load_status_config(&self) -> Result<BivvyConfig> {
+    fn load_status_config(&self, ui: &mut dyn UserInterface) -> Result<BivvyConfig> {
+        let mut load_warnings = Vec::new();
+        let loaded = self.load_status_config_collecting(ui, &mut load_warnings);
+        if !self.args.json {
+            let mut seen = HashSet::new();
+            load_warnings.retain(|warning| seen.insert(warning.clone()));
+            for warning in &load_warnings {
+                ui.warning(warning);
+            }
+        }
+        loaded
+    }
+
+    fn load_trusted_for_run(
+        &self,
+        workflow_name: &str,
+        ui: &mut dyn UserInterface,
+        load_warnings: &mut Vec<String>,
+    ) -> Result<BivvyConfig> {
+        let trust = self.status_trust(ui);
+        let (config, warnings) = load_for_run_with_trust_and_warnings(
+            &self.project_root,
+            workflow_name,
+            &ExtendsResolver::default(),
+            trust.policy(),
+            trust.store_path(),
+            ui,
+        )?;
+        load_warnings.extend(warnings);
+        Ok(config)
+    }
+
+    fn load_trusted_merged(
+        &self,
+        ui: &mut dyn UserInterface,
+        load_warnings: &mut Vec<String>,
+    ) -> Result<BivvyConfig> {
+        let trust = self.status_trust(ui);
+        let (config, warnings) = load_merged_config_with_trust_and_warnings(
+            &self.project_root,
+            &ExtendsResolver::default(),
+            trust.policy(),
+            trust.store_path(),
+            ui,
+        )?;
+        load_warnings.extend(warnings);
+        Ok(config)
+    }
+
+    fn status_trust(&self, ui: &dyn UserInterface) -> RemoteTrust {
+        self.remote_trust
+            .without_prompt_when(self.args.json || !ui.is_interactive())
+    }
+
+    fn load_status_config_collecting(
+        &self,
+        ui: &mut dyn UserInterface,
+        load_warnings: &mut Vec<String>,
+    ) -> Result<BivvyConfig> {
         if let Some(ref override_path) = self.config_override {
             return load_config(&self.project_root, Some(override_path));
         }
 
         if let Some(workflow_name) = self.args.effective_workflow() {
-            return load_for_run(&self.project_root, workflow_name);
+            return self.load_trusted_for_run(workflow_name, ui, load_warnings);
         }
 
         let phase1 = match load_project_config(&self.project_root) {
@@ -258,15 +325,15 @@ impl StatusCommand {
         let (phase1_env, _) = self.resolve_environment(&phase1);
         let default_wf = default_workflow_for_env(&phase1, &phase1_env.name);
 
-        let mut config = load_for_run(&self.project_root, &default_wf)?;
+        let mut config = self.load_trusted_for_run(&default_wf, ui, load_warnings)?;
         let (merged_env, _) = self.resolve_environment(&config);
         let merged_default_wf = default_workflow_for_env(&config, &merged_env.name);
         if merged_default_wf != default_wf {
-            config = load_for_run(&self.project_root, &merged_default_wf)?;
+            config = self.load_trusted_for_run(&merged_default_wf, ui, load_warnings)?;
         }
 
         if !config.workflows.contains_key(&merged_default_wf) {
-            match load_merged_config(&self.project_root) {
+            match self.load_trusted_merged(ui, load_warnings) {
                 Ok(merged) => return Ok(merged),
                 Err(err) => {
                     tracing::warn!(
@@ -446,7 +513,7 @@ impl Command for StatusCommand {
             working_directory: Some(self.project_root.display().to_string()),
         });
 
-        let config = match self.load_status_config() {
+        let config = match self.load_status_config(ui) {
             Ok(c) => c,
             Err(BivvyError::ConfigNotFound { .. }) => {
                 ui.error("No configuration found. Run 'bivvy init' first.");
@@ -1494,12 +1561,10 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Never-run steps should show ◌ icon (pending)
         assert!(ui
             .messages()
             .iter()
             .any(|m| m.contains("◌") && m.contains("hello")));
-        // Should NOT use warning for pending steps
         assert!(!ui.warnings().iter().any(|m| m.contains("hello")));
     }
 
@@ -1549,7 +1614,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // All steps pending → hint to run setup
         assert!(ui.hints().iter().any(|m| m.contains("bivvy run")));
     }
 
@@ -1594,9 +1658,7 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should show Requirements label
         assert!(ui.messages().iter().any(|m| m.contains("Requirements:")));
-        // Should show ruby requirement with some status
         assert!(ui.messages().iter().any(|m| m.contains("ruby")));
     }
 
@@ -1618,7 +1680,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should NOT show Requirements label
         assert!(!ui.messages().iter().any(|m| m.contains("Requirements:")));
     }
 
@@ -1646,7 +1707,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // "node" should appear only once in the requirements section
         let node_count = ui
             .messages()
             .iter()
@@ -1673,10 +1733,7 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should show Environment label
         assert!(ui.messages().iter().any(|m| m.contains("Environment:")));
-        // The resolved name depends on where the test runs:
-        // "ci" in CI (auto-detected), "development" locally (fallback)
         let has_env_name = ui
             .messages()
             .iter()
@@ -1761,7 +1818,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // dev_only should show as skipped in ci
         assert!(
             ui.messages()
                 .iter()
@@ -1769,7 +1825,6 @@ workflows:
             "Expected 'dev_only' to be shown as 'skipped in ci', messages: {:?}",
             ui.messages()
         );
-        // always_run should show normally (no only_environments = runs in all)
         assert!(
             ui.messages()
                 .iter()
@@ -1802,7 +1857,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // ci_step should show normally (pending icon), not skipped
         assert!(
             ui.messages()
                 .iter()
@@ -1841,7 +1895,6 @@ workflows:
 "#;
         let temp = setup_project(config);
 
-        // Bare status shows Workflows section with nesting
         let mut ui = MockUI::new();
         let cmd = StatusCommand::new(temp.path(), StatusArgs::default());
         assert!(cmd.execute(&mut ui).unwrap().success);
@@ -1853,7 +1906,6 @@ workflows:
             "got:\n{text}"
         );
 
-        // Targeted workflow status shows Workflow header and nested Steps
         let mut target_ui = MockUI::new();
         let target_cmd = StatusCommand::new(
             temp.path(),
@@ -1868,7 +1920,6 @@ workflows:
         assert!(target_text.contains("rust-tests"));
         assert!(target_text.contains("test-core"));
 
-        // Bare status --json includes workflows array with nesting
         let mut json_ui = MockUI::new();
         let json_cmd = StatusCommand::new(
             temp.path(),
@@ -1890,7 +1941,6 @@ workflows:
         assert_eq!(gate["steps"][1]["steps"][0]["name"], "test-core");
         assert_eq!(gate["steps"][2]["name"], "lint");
 
-        // Targeted status <workflow> --json includes workflow tree
         let mut target_json_ui = MockUI::new();
         let target_json_cmd = StatusCommand::new(
             temp.path(),
@@ -2741,5 +2791,35 @@ workflows:
             "expected no hint for step owned only by shadowed default workflow, got: {:?}",
             shadowed_step_ui.hints()
         );
+    }
+
+    #[test]
+    fn status_refuses_untrusted_extends_without_downloading() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: Base\n");
+        });
+        let url = server.url("/base.yml");
+        let temp = setup_project(&format!(
+            "app_name: Test\nextends:\n  - url: {url}\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n"
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let trust = crate::config::RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let cmd = StatusCommand::new(temp.path(), StatusArgs::default()).with_remote_trust(trust);
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(
+            matches!(result, Err(BivvyError::UntrustedUrl { url: ref refused, .. }) if *refused == url),
+            "expected UntrustedUrl for {url}"
+        );
+        mock.assert_calls(0);
     }
 }

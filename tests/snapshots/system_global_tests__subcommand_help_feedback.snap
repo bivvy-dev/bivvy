@@ -25,6 +25,6 @@ Options:
       --session <SESSION>  Session ID to attach (defaults to most recent)
       --debug              Enable debug logging
       --no-deliver         Skip the delivery prompt (save locally only)
-      --trust              Trust remote config and script URLs without prompting
+      --trust              Trust remote config, script, and template source URLs without prompting
   -h, --help               Print help
   -V, --version            Print version

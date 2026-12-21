@@ -1560,3 +1560,198 @@ workflows:
         "reverting to starting feature tree must reuse the recorded starting-tree pass"
     );
 }
+
+fn run_json(repo: &Path, home: &Path, extra_args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let mut args = vec!["run", "--non-interactive", "--json"];
+    args.extend_from_slice(extra_args);
+    let output = bivvy_cmd(repo, home).args(&args).output().unwrap();
+    (output.status.code(), parse_json_stdout(&output))
+}
+
+#[test]
+fn fresh_reruns_reused_tree_results_and_records_new_results() {
+    for parallel in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let rust_count = temp.path().join("rust.log");
+        let docs_count = temp.path().join("docs.log");
+        let toolchain_count = temp.path().join("toolchain.log");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let config = format!(
+            r#"
+app_name: demo
+settings:
+  parallel: {parallel}
+  state:
+    mode: tree
+steps:
+  rust-tests:
+    command: "printf 'run\n' >> '{r}'"
+    input_files:
+      - "src/**"
+  docs-check:
+    command: "printf 'run\n' >> '{d}'"
+    input_files:
+      - "docs/**"
+  toolchain:
+    command: "printf 'run\n' >> '{t}'"
+    check:
+      type: execution
+      command: "git --version"
+      validation: success
+workflows:
+  default:
+    steps: [rust-tests, docs-check, toolchain]
+"#,
+            r = rust_count.display(),
+            d = docs_count.display(),
+            t = toolchain_count.display()
+        );
+        init_tree_repo(&repo, &home, &config);
+
+        let (first_code, _) = run_json(&repo, &home, &[]);
+        assert_eq!(first_code, Some(0), "parallel={parallel}");
+        assert_eq!(read_run_count(&rust_count), 1);
+        assert_eq!(read_run_count(&docs_count), 1);
+
+        let (reused_code, reused) = run_json(&repo, &home, &[]);
+        assert_eq!(reused_code, Some(0), "parallel={parallel}");
+        assert_eq!(
+            find_step(&reused, "rust-tests")["decision"],
+            "reused_recorded_result"
+        );
+        assert_eq!(read_run_count(&rust_count), 1);
+
+        let (fresh_code, fresh) = run_json(&repo, &home, &["--fresh"]);
+        assert_eq!(fresh_code, Some(0), "parallel={parallel}");
+        for step in ["rust-tests", "docs-check"] {
+            assert_eq!(find_step(&fresh, step)["ran"], true, "parallel={parallel}");
+            assert_eq!(find_step(&fresh, step)["decision"], "passed");
+        }
+        assert_eq!(read_run_count(&rust_count), 2);
+        assert_eq!(read_run_count(&docs_count), 2);
+        assert_eq!(find_step(&fresh, "toolchain")["ran"], false);
+        assert_eq!(read_run_count(&toolchain_count), 0);
+
+        let (after_code, after_fresh) = run_json(&repo, &home, &[]);
+        assert_eq!(after_code, Some(0), "parallel={parallel}");
+        for step in ["rust-tests", "docs-check"] {
+            assert_eq!(find_step(&after_fresh, step)["ran"], false);
+            assert_eq!(
+                find_step(&after_fresh, step)["decision"],
+                "reused_recorded_result"
+            );
+        }
+        assert_eq!(read_run_count(&rust_count), 2);
+        assert_eq!(read_run_count(&docs_count), 2);
+    }
+}
+
+#[test]
+fn fresh_still_enforces_requires_passed_gate_in_tree_mode() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let lint_fail_marker = temp.path().join("fail_lint");
+    let test_count = temp.path().join("test.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(&lint_fail_marker, "1").unwrap();
+
+    let config = format!(
+        r#"
+app_name: demo
+settings:
+  state:
+    mode: tree
+steps:
+  lint:
+    command: "test ! -f '{fail}'"
+    input_files:
+      - "src/**"
+  test:
+    command: "printf 'run\n' >> '{t}'"
+    input_files:
+      - "src/**"
+    requires_passed: [lint]
+workflows:
+  default:
+    steps: [lint, test]
+"#,
+        fail = lint_fail_marker.display(),
+        t = test_count.display()
+    );
+    init_tree_repo(&repo, &home, &config);
+
+    let (lint_fail_code, _) = run_json(&repo, &home, &["--only", "lint"]);
+    assert_eq!(lint_fail_code, Some(1));
+
+    let (blocked_code, blocked) = run_json(&repo, &home, &["--only", "test", "--fresh"]);
+    assert_eq!(blocked_code, Some(6));
+    let blocked_test = find_step(&blocked, "test");
+    assert_eq!(blocked_test["decision"], "blocked");
+    assert_eq!(blocked_test["block_reason"], "required_steps_not_passed");
+    assert_eq!(blocked_test["ran"], false);
+    assert_eq!(read_run_count(&test_count), 0);
+
+    fs::remove_file(&lint_fail_marker).unwrap();
+    let (lint_pass_code, _) = run_json(&repo, &home, &["--only", "lint", "--fresh"]);
+    assert_eq!(lint_pass_code, Some(0));
+
+    let (allowed_code, allowed) = run_json(&repo, &home, &["--only", "test", "--fresh"]);
+    assert_eq!(allowed_code, Some(0));
+    assert_eq!(find_step(&allowed, "test")["ran"], true);
+    assert_eq!(find_step(&allowed, "test")["decision"], "passed");
+    assert_eq!(read_run_count(&test_count), 1);
+
+    let (reused_code, reused) = run_json(&repo, &home, &["--only", "test"]);
+    assert_eq!(reused_code, Some(0));
+    assert_eq!(
+        find_step(&reused, "test")["decision"],
+        "reused_recorded_result"
+    );
+    assert_eq!(read_run_count(&test_count), 1);
+
+    let (rerun_code, rerun) = run_json(&repo, &home, &["--only", "test", "--fresh"]);
+    assert_eq!(rerun_code, Some(0));
+    assert_eq!(find_step(&rerun, "test")["ran"], true);
+    assert_eq!(read_run_count(&test_count), 2);
+}
+
+#[test]
+fn fresh_in_folder_mode_still_skips_steps_inside_rerun_window() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let run_count = temp.path().join("runs.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let config = format!(
+        r#"
+app_name: demo
+steps:
+  build:
+    command: "printf 'run\n' >> '{c}'"
+    rerun_window: "4h"
+workflows:
+  default:
+    steps: [build]
+"#,
+        c = run_count.display()
+    );
+    init_tree_repo(&repo, &home, &config);
+
+    let (first_code, first) = run_json(&repo, &home, &[]);
+    assert_eq!(first_code, Some(0));
+    assert_eq!(find_step(&first, "build")["ran"], true);
+    assert_eq!(read_run_count(&run_count), 1);
+
+    let (fresh_code, fresh) = run_json(&repo, &home, &["--fresh"]);
+    assert_eq!(fresh_code, Some(0));
+    assert_eq!(find_step(&fresh, "build")["ran"], false);
+    assert_eq!(read_run_count(&run_count), 1);
+}

@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::{Cli, Commands};
-use crate::config::TrustPolicy;
+use crate::config::{RemoteTrust, TrustPolicy};
 use crate::error::Result;
 use crate::ui::UserInterface;
 
@@ -87,21 +87,15 @@ impl CommandDispatcher {
     /// Routes the CLI subcommand to the appropriate command implementation
     /// and executes it.
     pub fn dispatch(&self, cli: &Cli, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Determine trust policy from CLI flags
-        let trust_policy = if cli.trust {
-            TrustPolicy::TrustAll
-        } else if ui.is_interactive() {
-            TrustPolicy::Prompt
-        } else {
-            TrustPolicy::Reject
-        };
+        let remote_trust =
+            RemoteTrust::from_policy(trust_policy_for(cli.trust, ui.is_interactive()));
 
         let config_override = self.config_override.clone().or_else(|| cli.config.clone());
 
         match &cli.command {
             Some(Commands::Run(args)) => {
                 let cmd = super::run::RunCommand::new(&self.project_root, args.clone())
-                    .with_trust_policy(trust_policy)
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
@@ -115,21 +109,24 @@ impl CommandDispatcher {
             }
             Some(Commands::Add(args)) => {
                 let cmd = super::add::AddCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
             Some(Commands::Templates(args)) => {
-                let cmd = super::templates::TemplatesCommand::new(&self.project_root, args.clone());
+                let cmd = super::templates::TemplatesCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone());
                 cmd.execute(ui)
             }
             Some(Commands::Status(args)) => {
                 let cmd = super::status::StatusCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
             Some(Commands::List(args)) => {
                 let cmd = super::list::ListCommand::new(&self.project_root, args.clone())
-                    .with_trust_policy(trust_policy)
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
@@ -143,11 +140,13 @@ impl CommandDispatcher {
             }
             Some(Commands::Lint(args)) => {
                 let cmd = super::lint::LintCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
             Some(Commands::Config(args)) => {
                 let cmd = super::config::ConfigCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
@@ -165,6 +164,7 @@ impl CommandDispatcher {
             }
             Some(Commands::Snapshot(args)) => {
                 let cmd = super::snapshot::SnapshotCommand::new(&self.project_root, args.clone())
+                    .with_remote_trust(remote_trust.clone())
                     .with_config_override(config_override);
                 cmd.execute(ui)
             }
@@ -177,16 +177,25 @@ impl CommandDispatcher {
                 cmd.execute(ui)
             }
             None => {
-                // Default to run command with default args
                 let cmd = super::run::RunCommand::new(
                     &self.project_root,
                     crate::cli::args::RunArgs::default(),
                 )
-                .with_trust_policy(trust_policy)
+                .with_remote_trust(remote_trust.clone())
                 .with_config_override(config_override);
                 cmd.execute(ui)
             }
         }
+    }
+}
+
+fn trust_policy_for(trust_flag: bool, interactive: bool) -> TrustPolicy {
+    if trust_flag {
+        TrustPolicy::TrustAll
+    } else if interactive {
+        TrustPolicy::Prompt
+    } else {
+        TrustPolicy::Reject
     }
 }
 
@@ -212,5 +221,13 @@ mod tests {
     fn dispatcher_creation() {
         let dispatcher = CommandDispatcher::new(std::path::PathBuf::from("/test"));
         assert_eq!(dispatcher.project_root(), std::path::Path::new("/test"));
+    }
+
+    #[test]
+    fn trust_policy_follows_flag_then_terminal() {
+        assert_eq!(trust_policy_for(true, false), TrustPolicy::TrustAll);
+        assert_eq!(trust_policy_for(true, true), TrustPolicy::TrustAll);
+        assert_eq!(trust_policy_for(false, true), TrustPolicy::Prompt);
+        assert_eq!(trust_policy_for(false, false), TrustPolicy::Reject);
     }
 }

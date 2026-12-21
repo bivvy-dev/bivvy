@@ -7,7 +7,11 @@ description: Configuring remote template repositories
 
 Bivvy can fetch templates from remote HTTP sources, allowing teams to share template repositories and keep templates up-to-date automatically.
 
-> Bivvy currently fetches remote templates over HTTP only. Git-based fetching is not yet supported, so the source URL must point at a YAML payload served over HTTP/HTTPS.
+Bivvy supports two kinds of sources: HTTP sources, which download one YAML file, and Git sources, which copy a repository.
+
+Bivvy asks you to approve each new `template_sources:` URL before it downloads it. Pass `--trust` to approve new URLs without a question. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
+
+Bivvy refuses template sources whose URL names a cloud metadata address. It also refuses local and private addresses in template sources that come from a downloaded config. See [Addresses Bivvy refuses](../configuration/index.md#addresses-bivvy-refuses).
 
 ## HTTP Sources
 
@@ -30,20 +34,56 @@ template_sources:
 | `timeout` | Network timeout in seconds for the HTTP fetch | `30` |
 | `auth` | Authentication configuration (see below) | optional |
 
+## Git Sources
+
+A Git source copies a repository and reads every `.yml` and `.yaml` file in it as a template. Bivvy treats a URL as a Git source when it starts with `git@`, `ssh://`, or `git://`, or ends in `.git`. Set `type: git` to use Git for any other URL.
+
+```yaml
+template_sources:
+  - type: git
+    url: https://github.com/myorg/bivvy-templates.git
+    ref: main
+    path: templates/
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `type` | `git` or `http` | detected from `url` |
+| `url` | Repository address. It must start with `https://`, `ssh://`, `git://`, or `git@`, and use forward slashes (`/`), not backslashes (`\`). | required |
+| `ref` | Branch or tag to use | the repository's default branch |
+| `path` | Folder inside the repository to read templates from | the whole repository |
+| `priority` | Same as for HTTP sources | `100` |
+
+Git sources need `git` installed. They use your usual git sign-in, such as SSH keys, and ignore `auth`. Bivvy fetches the latest commit each time it loads templates from the source. Bivvy checks the source's address before it copies the repository, and git does not follow redirects.
+
+For an `https://` source named by a downloaded config, git 2.37 and later connect only to the address Bivvy checked. For `ssh://`, `git@` and `git://` sources named by a downloaded config, and for `https://` sources on older git, git looks up the host again on its own. A server that changes its answer between the two lookups could still send git to a local or private address. A proxy is a server that makes connections for you, set with a variable such as `HTTPS_PROXY`. When a proxy is set, the proxy looks up the host name again, so Bivvy's check and git's address pinning cannot stop a server that changes its answer. With a proxy set, Bivvy refuses a host named by a downloaded config if Bivvy cannot look up that host itself. Use `https://` sources, keep git up to date, and approve only remote configs you trust. See [Addresses Bivvy refuses](../configuration/index.md#addresses-bivvy-refuses).
+
 ## Freshness and Offline Behavior
 
-On every run, Bivvy asks the server whether each remote template file has changed since the last download and downloads it again only if it has. There is no time-based cache expiry that can leave a repository on an outdated file:
+On every run, Bivvy asks the server whether each HTTP template file has changed since the last download and downloads it again only if it has. There is no time-based cache expiry that can leave a repository on an outdated file:
 
 - If the file has not changed, Bivvy reuses its local copy without downloading it again.
 - If the file has changed, Bivvy downloads the new version and uses it on that same run.
 - If the server cannot be reached and a local copy exists, Bivvy uses the local copy and prints a warning that it may be out of date.
 - If the server cannot be reached and no local copy exists, resolving a template from that source fails with an error.
+- If the server answers with an error, such as 401, 403, 404, or 500, the source's templates are not available, even when a local copy exists.
+- Files larger than 10 MB are refused.
 
-GitHub file API URLs (`https://api.github.com/repos/<owner>/<repo>/contents/<path>`) return the file's contents directly.
+If a source fails and a step uses a template Bivvy cannot find, Bivvy stops with `Unknown template '<name>'. Remote template source error(s): ...`, followed by the reason each failed source gave.
+
+GitHub file API URLs (`https://api.github.com/repos/<owner>/<repo>/contents/<path>`) return the file's contents directly. GitHub Enterprise Server URLs work too: `https://<your-host>/api/v3/repos/<owner>/<repo>/contents/<path>`. To use a specific branch or tag, add `?ref=<branch-or-tag>` to the URL.
 
 ## Authentication
 
-Use `auth` for private sources that require a token. The token is read from the named environment variable at runtime so secrets stay out of config files, cache files, logs, and errors. Authentication requires `https://` URLs and is refused over plain HTTP.
+Use `auth` for private sources that require a token. The token is read from the named environment variable at runtime so secrets stay out of config files, cache files, logs, and errors. Authentication requires `https://` URLs and is refused over plain HTTP. If the variable is not set or is empty, the command fails.
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `type` | `bearer` or `header` | `bearer` |
+| `token_env` | Name of the environment variable that holds the token | required |
+| `header` | Header name to send the token in (only for `type: header`) | `X-Auth-Token` |
+
+To set up a GitHub token, see [Sign in to a private GitHub repository](../configuration/index.md#sign-in-to-a-private-github-repository).
 
 ### Bearer tokens
 
@@ -107,3 +147,4 @@ steps:
 
 - [Templates overview](./index.md)
 - [Cache management](../commands/cache.md)
+- [Remote configs and scripts](../configuration/index.md#extends)

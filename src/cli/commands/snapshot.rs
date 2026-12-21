@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use crate::checks::{change, Check};
 use crate::config::{
-    load_config, load_for_run, load_included_workflow_files, load_project_config, resolve_workflow,
+    load_config, load_for_run_with_trust_and_warnings, load_included_workflow_files,
+    load_project_config, resolve_workflow, BivvyConfig, ExtendsResolver, RemoteTrust,
 };
 use crate::error::{BivvyError, Result};
 use crate::snapshots::{SnapshotKey, SnapshotStore};
@@ -67,6 +68,7 @@ pub struct SnapshotCommand {
     project_root: PathBuf,
     args: SnapshotArgs,
     config_override: Option<PathBuf>,
+    remote_trust: RemoteTrust,
 }
 
 impl SnapshotCommand {
@@ -76,6 +78,7 @@ impl SnapshotCommand {
             project_root: project_root.to_path_buf(),
             args,
             config_override: None,
+            remote_trust: RemoteTrust::default(),
         }
     }
 
@@ -83,6 +86,32 @@ impl SnapshotCommand {
     pub fn with_config_override(mut self, config_override: Option<PathBuf>) -> Self {
         self.config_override = config_override;
         self
+    }
+
+    /// Set how remote `extends:` URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
+        self
+    }
+
+    fn load_workflow_config(
+        &self,
+        workflow_name: &str,
+        ui: &mut dyn UserInterface,
+    ) -> Result<BivvyConfig> {
+        let trust = self.remote_trust.without_prompt_when(!ui.is_interactive());
+        let (config, warnings) = load_for_run_with_trust_and_warnings(
+            &self.project_root,
+            workflow_name,
+            &ExtendsResolver::default(),
+            trust.policy(),
+            trust.store_path(),
+            ui,
+        )?;
+        for warning in &warnings {
+            ui.warning(warning);
+        }
+        Ok(config)
     }
 }
 
@@ -129,7 +158,6 @@ impl Command for SnapshotCommand {
                 &mut event_bus,
             )?
         } else {
-            // No subcommand and no slug — show help equivalent
             ui.error(
                 "Missing snapshot name. Usage: bivvy snapshot <slug>, bivvy snapshot list, or bivvy snapshot delete <slug>",
             );
@@ -157,11 +185,6 @@ impl SnapshotCommand {
         let project_id = ProjectId::from_path(&self.project_root)?;
         let mut store = SnapshotStore::load_for_project(&project_id);
 
-        // Load only what's needed for this snapshot. With --workflow we use
-        // the run-style loader so steps bundled in the named workflow file
-        // (and its transitively included workflow files) are visible.
-        // Without --workflow, load the project config plus any included
-        // split workflow files referenced by it.
         let config = if let Some(ref override_path) = self.config_override {
             match load_config(&self.project_root, Some(override_path)) {
                 Ok(c) => c,
@@ -172,7 +195,7 @@ impl SnapshotCommand {
                 Err(e) => return Err(e),
             }
         } else if let Some(ref workflow_name) = workflow_filter {
-            match load_for_run(&self.project_root, workflow_name) {
+            match self.load_workflow_config(workflow_name, ui) {
                 Ok(c) => c,
                 Err(BivvyError::ConfigNotFound { .. }) => {
                     ui.error("No configuration found. Run 'bivvy init' first.");
@@ -194,7 +217,6 @@ impl SnapshotCommand {
             }
         };
 
-        // Determine which steps to capture
         let step_names: Vec<String> = if let Some(ref step_name) = step_filter {
             if !config.steps.contains_key(step_name) {
                 ui.error(&format!("Unknown step: {}", step_name));
@@ -237,7 +259,6 @@ impl SnapshotCommand {
                 continue;
             };
 
-            // Find change checks on this step
             let checks = collect_change_checks(step_config);
             for check in &checks {
                 let Check::Change {
@@ -258,7 +279,6 @@ impl SnapshotCommand {
                     _ => SnapshotKey::project(step_name.as_str(), &config_hash),
                 };
 
-                // Hash the target
                 match change::hash_target(target, kind, &self.project_root) {
                     Ok(hash) => {
                         store.capture_named(&key, slug, hash.clone(), target.clone());
@@ -347,7 +367,6 @@ impl SnapshotCommand {
 fn collect_change_checks(step: &crate::config::StepConfig) -> Vec<Check> {
     let mut checks = Vec::new();
 
-    // New check fields
     if let Some(ref check) = step.execution.check {
         collect_change_checks_recursive(check, &mut checks);
     }
@@ -494,5 +513,48 @@ workflows:
         let mut store = SnapshotStore::load_for_project(&project_id);
         let wf_key = SnapshotKey::workflow("migrate", "ci", precond.config_hash());
         assert!(store.get_baseline(&wf_key, "approved").is_some());
+    }
+
+    #[test]
+    fn snapshot_workflow_refuses_untrusted_extends_without_downloading() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: Base\n");
+        });
+        let url = server.url("/base.yml");
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".bivvy")).unwrap();
+        std::fs::write(
+            temp.path().join(".bivvy/config.yml"),
+            format!("app_name: Test\nextends:\n  - url: {url}\n"),
+        )
+        .unwrap();
+        let trust_dir = tempfile::TempDir::new().unwrap();
+        let trust = crate::config::RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let cmd = SnapshotCommand::new(
+            temp.path(),
+            SnapshotArgs {
+                action: None,
+                slug: Some("baseline".to_string()),
+                step: None,
+                workflow: Some("default".to_string()),
+            },
+        )
+        .with_remote_trust(trust);
+        let mut ui = crate::ui::MockUI::new();
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(
+            matches!(result, Err(BivvyError::UntrustedUrl { url: ref refused, .. }) if *refused == url),
+            "expected UntrustedUrl for {url}"
+        );
+        mock.assert_calls(0);
     }
 }

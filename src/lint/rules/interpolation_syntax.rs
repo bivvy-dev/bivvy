@@ -286,6 +286,7 @@ fn looks_like_env_var(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connect_guard::UrlSource;
     use crate::config::schema::{
         ExecutionConfig, SecretConfig, StepConfig, VarDefinition, WorkflowConfig,
     };
@@ -416,7 +417,6 @@ mod tests {
     #[test]
     fn ignores_escaped_dollar_brace() {
         let rule = InterpolationSyntaxErrorRule;
-        // `$${...}` is a literal — not an interpolation.
         let config = config_with_command("echo $${literal}");
         let diags = rule.check(&config);
         assert!(diags.is_empty(), "got {:?}", diags);
@@ -475,6 +475,7 @@ mod tests {
                 url: "https://api.github.com/repos/org/repo/contents/scripts/gate.sh".to_string(),
                 auth: None,
                 executable: true,
+                origin: UrlSource::UserConfig,
             },
         );
 

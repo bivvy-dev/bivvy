@@ -62,6 +62,8 @@ Templates are loaded from multiple sources in priority order:
 
 Local and remote templates that aren't in the built-in manifest appear under a **custom** category.
 
+Bivvy asks you to approve each new `extends:` and `template_sources:` URL before it downloads it. When no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
+
 ## Categories
 
 Bivvy ships with templates organized in these 23 categories:

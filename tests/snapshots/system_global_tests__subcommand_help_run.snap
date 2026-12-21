@@ -20,7 +20,7 @@ Options:
       --debug                          Enable debug logging
       --resume                         Resume an interrupted run
       --save-preferences               Save prompt answers for future runs
-      --trust                          Trust remote config and script URLs without prompting
+      --trust                          Trust remote config, script, and template source URLs without prompting
       --dry-run                        Preview commands without executing
       --non-interactive                Use defaults, no prompts
   -e, --env <ENV>                      Target environment (e.g., development, ci, staging)

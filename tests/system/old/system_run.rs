@@ -516,16 +516,11 @@ fn run_unknown_workflow_fails() {
 
 #[test]
 fn run_invalid_yaml_fails() {
-    // Malformed YAML: unterminated string followed by structurally invalid
-    // content. This should produce a parse error on stderr and a non-zero
-    // exit code.
     let bad_config = "app_name: \"unterminated\nsteps:\n  - not_a_map\n";
     let temp = setup_project(bad_config);
     let home = isolated_home();
     let (_stdout, stderr, code) = run_bivvy_isolated(&["run"], temp.path(), home.path());
 
-    // We don't hard-code the exact wording (it comes from marked_yaml), but
-    // we verify the shape: non-zero exit and non-empty stderr.
     assert_ne!(code, Some(0), "Invalid YAML should not exit 0");
     let normalized = normalize_for_snapshot(&stderr, temp.path());
     assert!(

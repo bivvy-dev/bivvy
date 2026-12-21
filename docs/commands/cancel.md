@@ -5,7 +5,7 @@ description: Stop an active locked run in the current worktree
 
 # bivvy cancel
 
-Stops an active locked run in the current worktree, terminates its process tree immediately, records the run as cancelled, and removes the lock.
+Stops a running step that has [`run_lock: true`](../configuration/steps.md#run-lock) in this folder, along with every program it started. Bivvy records the run as cancelled, and that run exits with code `130`.
 
 ## Cancel the active run
 
@@ -52,7 +52,7 @@ When a run is cancelled, JSON output contains:
 }
 ```
 
-When no matching run is active, JSON output sets `cancelled` to `false` and includes `reason` (`"no_active_run"`, `"workflow_mismatch"`, or `"step_mismatch"`).
+When no matching run is active, JSON output sets `cancelled` to `false` and includes `reason` (`"no_active_run"`, `"workflow_mismatch"`, or `"step_mismatch"`). When the run belongs to a different workflow or step, the JSON also includes `active_workflow`, `active_step`, and `active_pid`.
 
 ## Flags
 
@@ -66,5 +66,11 @@ When no matching run is active, JSON output sets `cancelled` to `false` and incl
 
 - Stops the running step and all of its child processes immediately.
 - Records the step and workflow run as cancelled, never as passed or failed.
-- Does not run `after` hooks, retries, or subsequent steps in the workflow.
-- Removes the worktree lock file and ignores stale locks left by crashed processes.
+- Does not retry the step or start later steps in the workflow.
+- Skips the step's `after` commands, unless the step sets `after_always: true`. Then the `after` commands run first, and `bivvy cancel` waits for them to finish. Other runs stay blocked until they do.
+- Run `bivvy cancel` a second time to stop `after` commands that hang. See [Run After Commands on Any Outcome](../configuration/steps.md#run-after-commands-on-any-outcome).
+- Removes the lock, and ignores locks left behind by runs that crashed.
+
+## Exit Code
+
+`bivvy cancel` exits with code `0` whether or not a run was stopped. Check `cancelled` in the JSON output to see what happened.

@@ -24,6 +24,7 @@ pub mod init;
 pub mod last;
 pub mod lint;
 pub mod list;
+mod remote_config;
 pub mod run;
 pub mod schema;
 pub mod snapshot;

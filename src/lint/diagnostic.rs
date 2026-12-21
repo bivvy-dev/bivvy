@@ -244,7 +244,6 @@ fn parse_missing_field(head: &str) -> Option<String> {
 }
 
 fn parse_duplicate_key(head: &str) -> Option<String> {
-    // marked_yaml / serde_yaml report duplicate keys with various phrasings.
     if let Some(rest) = head.strip_prefix("duplicate key `") {
         let end = rest.find('`')?;
         return Some(rest[..end].to_string());

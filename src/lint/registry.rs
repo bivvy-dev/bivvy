@@ -11,15 +11,16 @@ use super::rules::{
     CircularRequirementDepRule, CustomEnvironmentShadowsBuiltinRule, DeadEnvironmentRule,
     DeprecatedFieldsRule, EnvironmentCircularDependencyRule, EnvironmentDefaultWorkflowMissingRule,
     InstallTemplateMissingRule, InterpolationSyntaxErrorRule, LocalConfigOverridesSecretRule,
-    RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RequiredFieldsRule, RequiresPassedRule,
-    RerunWindowFormatRule, RunSlotsRule, SecretWithoutHandlerRule, SelfDependencyRule,
-    ServiceRequirementWithoutHintRule, StateSettingsRule, StepNameCollisionRule, TimeoutFormatRule,
-    UndefinedDependencyRule, UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule,
-    UnknownEnvironmentInStepRule, UnknownIncludedWorkflowRule, UnknownRequirementRule,
-    UnreachableEnvironmentOverrideRule, UnusedStepRule, UnusedTemplateSourceRule,
-    WorkflowCycleRule, WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule,
-    WorkflowSingularTypoRule,
+    RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RemoteSourceRule, RequiredFieldsRule,
+    RequiresPassedRule, RerunWindowFormatRule, RunSlotsRule, SecretWithoutHandlerRule,
+    SelfDependencyRule, ServiceRequirementWithoutHintRule, StateSettingsRule,
+    StepNameCollisionRule, TimeoutFormatRule, UndefinedDependencyRule, UndefinedWorkflowForceRule,
+    UnknownEnvironmentInOnlyRule, UnknownEnvironmentInStepRule, UnknownIncludedWorkflowRule,
+    UnknownRequirementRule, UnreachableEnvironmentOverrideRule, UnusedStepRule,
+    UnusedTemplateSourceRule, WorkflowCycleRule, WorkflowReferencesTemplateNotStepRule,
+    WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
 };
+use crate::config::RemoteSourceProblem;
 use crate::requirements::registry::RequirementRegistry;
 
 /// Registry of all available lint rules.
@@ -78,9 +79,10 @@ impl RuleRegistry {
         registry.register(Box::new(StateSettingsRule));
         registry.register(Box::new(RequiresPassedRule));
         registry.register(Box::new(TimeoutFormatRule));
+        for problem in RemoteSourceProblem::ALL {
+            registry.register(Box::new(RemoteSourceRule::new(problem)));
+        }
 
-        // Requirement rules (registered with default RequirementRegistry;
-        // the lint command re-registers with config-aware custom requirements)
         registry.register(Box::new(UnknownRequirementRule::new(
             RequirementRegistry::new(),
         )));
@@ -192,6 +194,20 @@ mod tests {
     }
 
     #[test]
+    fn registry_with_builtins_registers_remote_source_rules() {
+        let registry = RuleRegistry::with_builtins();
+        for id in [
+            "invalid-script",
+            "invalid-extends-url",
+            "insecure-auth-url",
+            "invalid-auth",
+        ] {
+            let rule = registry.get(&RuleId::new(id)).expect(id);
+            assert_eq!(rule.default_severity(), Severity::Error);
+        }
+    }
+
+    #[test]
     fn registry_default_is_empty() {
         let registry = RuleRegistry::default();
         assert!(registry.is_empty());
@@ -201,9 +217,7 @@ mod tests {
     fn registry_with_builtins_has_rules() {
         let registry = RuleRegistry::with_builtins();
         assert!(!registry.is_empty());
-        // Should have at least 20 built-in rules
         assert!(registry.len() >= 20);
-        // Verify some specific rules are registered
         assert!(registry.get(&RuleId::new("app-name-format")).is_some());
         assert!(registry.get(&RuleId::new("timeout-format")).is_some());
         assert!(registry.get(&RuleId::new("required-fields")).is_some());
@@ -225,7 +239,6 @@ mod tests {
         assert!(registry
             .get(&RuleId::new("custom-environment-shadows-builtin"))
             .is_some());
-        // Requirement rules
         assert!(registry.get(&RuleId::new("unknown-requirement")).is_some());
         assert!(registry
             .get(&RuleId::new("circular-requirement-dep"))

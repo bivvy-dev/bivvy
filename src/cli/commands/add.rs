@@ -8,19 +8,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::AddArgs;
-use crate::config::{load_config, load_merged_config, load_project_config};
+use crate::config::{load_config, load_project_config, RemoteTrust};
 use crate::error::{BivvyError, Result};
 use crate::registry::resolver::Registry;
 use crate::registry::template::Template;
 use crate::ui::{hints, UserInterface};
 
 use super::dispatcher::{Command, CommandResult};
+use super::remote_config::load_merged_config_trusted;
 
 /// The add command implementation.
 pub struct AddCommand {
     project_root: PathBuf,
     args: AddArgs,
     config_override: Option<PathBuf>,
+    remote_trust: RemoteTrust,
 }
 
 impl AddCommand {
@@ -30,12 +32,19 @@ impl AddCommand {
             project_root: project_root.to_path_buf(),
             args,
             config_override: None,
+            remote_trust: RemoteTrust::default(),
         }
     }
 
     /// Set an override config path.
     pub fn with_config_override(mut self, config_override: Option<PathBuf>) -> Self {
         self.config_override = config_override;
+        self
+    }
+
+    /// Set how remote URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
         self
     }
 
@@ -56,7 +65,6 @@ impl AddCommand {
     fn format_step_block(step_name: &str, template_name: &str, template: &Template) -> String {
         let mut block = format!("  {}:\n    template: {}\n", step_name, template_name);
 
-        // Show command as comment
         if let Some(ref cmd) = template.step.command {
             block.push_str(&format!("    # command: {}\n", cmd));
         }
@@ -77,7 +85,6 @@ impl AddCommand {
         for line in lines.iter() {
             let trimmed = line.trim();
 
-            // Detect the `steps:` top-level key
             if trimmed == "steps:" && !line.starts_with(' ') && !line.starts_with('#') {
                 found_steps = true;
                 in_steps_section = true;
@@ -86,15 +93,12 @@ impl AddCommand {
             }
 
             if in_steps_section {
-                // We're inside the steps section. A new top-level key
-                // (non-indented, non-empty, non-comment) ends it.
                 let is_top_level_key = !trimmed.is_empty()
                     && !trimmed.starts_with('#')
                     && !line.starts_with(' ')
                     && !line.starts_with('\t');
 
                 if is_top_level_key {
-                    // Insert right before this line
                     insert_index = Some(result_lines.len());
                     in_steps_section = false;
                 }
@@ -109,23 +113,17 @@ impl AddCommand {
             });
         }
 
-        // If we never left the steps section, append at the end
         let idx = insert_index.unwrap_or(result_lines.len());
 
-        // Ensure there's a blank line before the new step block
-        // when inserting at the boundary
         let step_block_with_newline = if idx < result_lines.len() {
-            // Inserting before a top-level key — add trailing newline
             format!("{}\n", step_block)
         } else {
-            // Appending at end
             format!("\n{}", step_block)
         };
 
         result_lines.insert(idx, step_block_with_newline.trim_end().to_string());
 
         let mut output = result_lines.join("\n");
-        // Ensure file ends with newline
         if !output.ends_with('\n') {
             output.push('\n');
         }
@@ -141,7 +139,6 @@ impl AddCommand {
     ) -> Result<String> {
         let lines: Vec<&str> = content.lines().collect();
 
-        // Find the target steps line
         let target = Self::find_workflow_steps_line(&lines, workflow_name);
 
         if let Some((line_idx, prefix, current_steps)) = target {
@@ -154,7 +151,6 @@ impl AddCommand {
             }
             Ok(output)
         } else {
-            // Workflow not found — return content unchanged
             Ok(content.to_string())
         }
     }
@@ -166,7 +162,6 @@ impl AddCommand {
         lines: &[&str],
         workflow_name: &str,
     ) -> Option<(usize, String, String)> {
-        // Find `workflows:` top-level key
         let workflows_idx = lines.iter().enumerate().find_map(|(i, line)| {
             let trimmed = line.trim();
             if trimmed == "workflows:" && !line.starts_with(' ') && !line.starts_with('#') {
@@ -176,7 +171,6 @@ impl AddCommand {
             }
         })?;
 
-        // Find the specific workflow by name
         let workflow_pattern = format!("{}:", workflow_name);
         let mut workflow_idx = None;
         for (i, line) in lines.iter().enumerate().skip(workflows_idx + 1) {
@@ -185,7 +179,6 @@ impl AddCommand {
                 workflow_idx = Some(i);
                 break;
             }
-            // Stop at next top-level key
             if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && !line.starts_with(' ')
@@ -198,7 +191,6 @@ impl AddCommand {
         let workflow_idx = workflow_idx?;
         let workflow_indent = lines[workflow_idx].len() - lines[workflow_idx].trim_start().len();
 
-        // Find the `steps:` line under this workflow
         for (i, line) in lines.iter().enumerate().skip(workflow_idx + 1) {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -207,7 +199,6 @@ impl AddCommand {
 
             let current_indent = line.len() - trimmed.len();
 
-            // Stop if we hit a sibling or parent-level key
             if current_indent <= workflow_indent {
                 break;
             }
@@ -238,7 +229,6 @@ impl AddCommand {
             if let Some(pos) = new_steps.iter().position(|s| s == after_step) {
                 new_steps.insert(pos + 1, new_step.to_string());
             } else {
-                // --after target not found, append
                 new_steps.push(new_step.to_string());
             }
         } else {
@@ -253,7 +243,6 @@ impl Command for AddCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
         let config_path = self.project_root.join(".bivvy/config.yml");
 
-        // Validate config exists
         if !config_path.exists() {
             ui.error("No configuration found. Run 'bivvy init' first.");
             return Ok(CommandResult::failure(2));
@@ -261,36 +250,27 @@ impl Command for AddCommand {
 
         let template_name = &self.args.template;
 
-        // Load merged config first so we can honor `template_sources` when
-        // resolving the template the user is asking for.
+        let trust = self.remote_trust.without_prompt_when(!ui.is_interactive());
         let config = if let Some(ref override_path) = self.config_override {
             load_config(&self.project_root, Some(override_path))?
         } else {
-            load_merged_config(&self.project_root)?
+            load_merged_config_trusted(&self.project_root, &trust, ui, true)?
         };
 
-        let registry = if config.template_sources.is_empty() {
-            Registry::new(Some(&self.project_root))?
-        } else {
-            Registry::with_remote_sources(Some(&self.project_root), &config.template_sources)?
-        };
+        let registry =
+            Registry::for_config(&self.project_root, &config.template_sources, &trust, ui)?;
         for warning in registry.warnings() {
             ui.warning(warning);
         }
 
         let (template, _) = registry.resolve(template_name)?;
 
-        // Determine step name
         let step_name = self
             .args
             .step_name
             .as_deref()
             .unwrap_or(template_name.as_str());
 
-        // Validate step doesn't already exist. We re-read the project-only
-        // config here to detect collisions in `.bivvy/config.yml` itself
-        // (rather than steps inherited from extends/user/local files, which
-        // are merged but not actually written).
         let project_config = if let Some(ref override_path) = self.config_override {
             load_config(&self.project_root, Some(override_path))?
         } else {
@@ -304,16 +284,12 @@ impl Command for AddCommand {
             return Ok(CommandResult::failure(1));
         }
 
-        // Read the raw config file
         let content = fs::read_to_string(&config_path)?;
 
-        // Format the new step block
         let step_block = Self::format_step_block(step_name, template_name, template);
 
-        // Insert the step into the config
         let mut new_content = Self::insert_step_into_config(&content, &step_block)?;
 
-        // Add to workflow unless --no-workflow
         if !self.args.no_workflow {
             let workflow = self.args.workflow.as_deref().unwrap_or("default");
 
@@ -325,7 +301,6 @@ impl Command for AddCommand {
             )?;
         }
 
-        // Write the updated config
         fs::write(&config_path, &new_content)?;
 
         ui.success(&format!(
@@ -511,7 +486,6 @@ workflows:
         assert!(result.success);
         let new_config = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
         assert!(new_config.contains("  bundle-install:\n    template: bundle-install\n"));
-        // Workflow should NOT be updated
         assert!(new_config.contains("steps: [hello]"));
     }
 
@@ -570,8 +544,6 @@ workflows:
         assert!(new_config.contains("# A custom comment"));
     }
 
-    // --- Unit tests for helper functions ---
-
     #[test]
     fn format_step_block_basic() {
         let loader = BuiltinLoader::new().unwrap();
@@ -600,7 +572,6 @@ workflows:
 
         let result = AddCommand::insert_step_into_config(config, step_block).unwrap();
 
-        // Step should appear before workflows
         let steps_pos = result.find("  world:").unwrap();
         let workflows_pos = result.find("workflows:").unwrap();
         assert!(steps_pos < workflows_pos);
@@ -714,11 +685,19 @@ workflows:
             template: "company-bootstrap".to_string(),
             ..Default::default()
         };
-        let cmd = AddCommand::new(temp.path(), args);
+        let trust_dir = TempDir::new().unwrap();
+        let trust_path = trust_dir.path().join("trusted_urls.yml");
+        let cmd = AddCommand::new(temp.path(), args).with_remote_trust(RemoteTrust::new(
+            crate::config::TrustPolicy::TrustAll,
+            trust_path.clone(),
+        ));
         let mut ui = MockUI::new();
 
         let result = cmd.execute(&mut ui).unwrap();
 
+        assert!(crate::config::TrustStore::load(&trust_path)
+            .unwrap()
+            .is_trusted(&server.url("/templates.yml")));
         assert!(
             result.success,
             "add should succeed against a remote source; messages: {:?}",
@@ -729,5 +708,39 @@ workflows:
             new_config.contains("  company-bootstrap:\n    template: company-bootstrap\n"),
             "step block missing from updated config:\n{new_config}"
         );
+    }
+
+    #[test]
+    fn add_refuses_untrusted_remote_source_without_fetching() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("name: never-fetched\n");
+        });
+        let url = server.url("/templates.yml");
+        let temp = setup_project(&format!(
+            "app_name: Test\ntemplate_sources:\n  - url: \"{url}\"\nsteps:\n  hello:\n    command: git status\n"
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let args = AddArgs {
+            template: "company-bootstrap".to_string(),
+            ..Default::default()
+        };
+        let cmd = AddCommand::new(temp.path(), args).with_remote_trust(RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        ));
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(
+            matches!(result, Err(BivvyError::UntrustedUrl { ref kind, .. }) if kind == "template source")
+        );
+        mock.assert_calls(0);
+        let unchanged = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
+        assert!(!unchanged.contains("company-bootstrap"));
     }
 }

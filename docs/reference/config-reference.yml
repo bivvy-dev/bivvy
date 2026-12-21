@@ -3,13 +3,13 @@
 # ============================================================================
 #
 # This file documents every configurable field in .bivvy/config.yml.
-# Copy sections you need — most fields are optional with sensible defaults.
+# Copy sections you need - most fields are optional with sensible defaults.
 #
 # File locations (merged in order, later overrides earlier):
 #   1. Remote base configs (from `extends:`)
 #   2. User global config (~/.bivvy/config.yml)
 #   3. Project config (.bivvy/config.yml)
-#   4. Local overrides (.bivvy/config.local.yml) — gitignored
+#   4. Local overrides (.bivvy/config.local.yml) - gitignored
 #
 # Variable interpolation: use ${VAR} syntax anywhere.
 #   Priority (highest to lowest):
@@ -17,7 +17,8 @@
 #     2. Saved preferences from previous runs
 #     3. User-defined variables (vars:)
 #     4. Environment variables (${HOME}, ${RAILS_ENV}, etc.)
-#     5. Built-in variables (${project_name}, ${project_root}, ${bivvy_version})
+#     5. Built-in variables (${project_name}, ${project_root}, ${bivvy_version},
+#        ${scripts_dir})
 #   Escape: $${NOT_INTERPOLATED} outputs literal ${NOT_INTERPOLATED}
 #
 # ============================================================================
@@ -32,7 +33,7 @@ app_name: "MyApp"
 
 
 # --------------------------------------------------------------------------
-# Settings — global defaults for all workflows
+# Settings - global defaults for all workflows
 # --------------------------------------------------------------------------
 settings:
 
@@ -40,12 +41,7 @@ settings:
   # Default: false
   logging: false
 
-  # Log file path (relative to project root)
-  # Only used when logging: true
-  # Type: path (optional)
-  log_path: "logs/bivvy.log"
-
-  # Global environment variables — available to all steps
+  # Global environment variables - available to all steps
   # Type: map of string → string
   env:
     RAILS_ENV: development
@@ -62,11 +58,12 @@ settings:
     - CUSTOM_API_KEY
     - MY_SECRET_HEADER
 
-  # Enable parallel step execution
+  # Start steps that don't depend on each other at the same time
   # Default: false
   parallel: false
 
   # Maximum concurrent steps when parallel: true
+  # Values below 1 are treated as 1
   # Default: 4
   max_parallel: 4
 
@@ -79,11 +76,11 @@ settings:
   # Type: string (optional)
   # default_environment: staging
 
-  # Custom environments — detection rules, default workflows, provided reqs
+  # Custom environments - detection rules, default workflows, provided reqs
   # Type: map (optional)
   # environments:
   #   staging:
-  #     # Auto-detection rules — any match triggers this environment
+  #     # Auto-detection rules - any match triggers this environment
   #     detect:
   #       - env: DEPLOY_ENV
   #         value: staging       # Optional: omit to match on presence
@@ -99,8 +96,49 @@ settings:
   #     provided_requirements:
   #       - docker
 
+  # Machine-wide run slots and resource checks, shared by every project.
+  # Usually set once in ~/.bivvy/config.yml.
+  # Type: map (optional)
+  # run_slots:
+  #   # Total slots shared by all bivvy runs on this machine (at least 1)
+  #   budget: 4
+  #   # How long a step waits for slots or a delayed check.
+  #   # 0 fails right away; "none" waits until ready. Default: unlimited
+  #   wait_timeout: "5m"
+  #   # Free disk space needed before a step starts
+  #   disk:
+  #     min_free: "10GiB"
+  #     path: "."
+  #     action: refuse       # refuse | delay
+  #   # Highest 1-minute system load allowed before a step starts
+  #   load:
+  #     max: 8.0
+  #     action: delay        # refuse | delay
+
+  # Where step state is kept and what decides whether a recorded result matches.
+  # mode: folder keeps state per project folder; mode: tree shares results
+  # across every worktree of a git repository.
+  # Type: map (optional)
+  # state:
+  #   mode: tree             # folder | tree
+  #   # Branch whose clean passing runs become each step's baseline
+  #   baseline_branch: main
+  #   # Most recorded results kept for each step
+  #   max_entries: 500
+  #   key:
+  #     platform: true       # include the OS and CPU type
+  #     settings: true       # include the step's command, hooks, env, and input_files
+  #     environment: false   # include the active Bivvy environment name
+  #     workflow: false      # include the workflow name
+  #     # Environment variables whose values are included
+  #     env:
+  #       - RUSTFLAGS
+  #     # Commands whose output is included
+  #     commands:
+  #       - "rustc --version"
+
   # Default values for step behavior flags.
-  # Step-level settings override these; workflow step_overrides override step-level.
+  # Step-level settings override these; workflow overrides override step-level.
   # Type: map (optional)
   defaults:
 
@@ -125,19 +163,43 @@ settings:
     # Default: "4h"
     rerun_window: "4h"
 
+    # Default time limit for every step
+    # Accepts: seconds, or "500ms", "30s", "5m", "1h", "1d"; 0, "none", or "off" turns it off
+    # Default: none
+    # timeout: "30m"
+
+    # Stop a step that prints nothing for this long
+    # Accepts: same values as timeout
+    # Default: none
+    # no_output_timeout: "5m"
+
+    # Run step `after` commands even when a step fails, stops in a
+    # `before` command, or is cancelled
+    # Default: false
+    after_always: false
+
+    # Machine-wide run slots each step uses (needs settings.run_slots.budget)
+    # Accepts: a whole number, 0 (uses no slots), or "all"
+    # Default: 1
+    slot_weight: 1
+
+    # Skip a step when it already passed on the same files (tree mode)
+    # Default: true when settings.state.mode is tree, false otherwise
+    # reuse_recorded_result: true
+
 
 # --------------------------------------------------------------------------
-# Vars — user-defined variables for interpolation
+# Vars - user-defined variables for interpolation
 # --------------------------------------------------------------------------
 # Define reusable values available via ${var_name} in any command.
 # Static vars are plain strings; computed vars run a shell command at
 # workflow start and use the trimmed stdout.
 # Type: map (optional)
 vars:
-  # Static variable — plain string value
+  # Static variable - plain string value
   app_name: "myapp"
 
-  # Computed variable — shell command whose stdout becomes the value
+  # Computed variable - shell command whose stdout becomes the value
   version:
     command: "grep '^version' Cargo.toml | head -1 | cut -d'\"' -f2"
 
@@ -146,12 +208,12 @@ vars:
 
 
 # --------------------------------------------------------------------------
-# Extends — inherit from remote base configs
+# Extends - inherit from remote base configs
 # --------------------------------------------------------------------------
 # Fetched and merged before local config. Useful for org-wide defaults.
 # Type: list (optional)
 # --------------------------------------------------------------------------
-# Requirements — custom system-level prerequisites
+# Requirements - custom system-level prerequisites
 # --------------------------------------------------------------------------
 # Define requirements not in the built-in registry.
 # Type: map (optional)
@@ -186,14 +248,14 @@ scripts:
 
 
 # --------------------------------------------------------------------------
-# Template Sources — remote template registries
+# Template Sources - remote template registries
 # --------------------------------------------------------------------------
 # Additional template sources beyond the built-in registry. Bivvy supports
 # two kinds: HTTP (a single YAML file or list of templates) and Git (clone a
 # repository and walk a templates directory).
 # Type: list (optional)
 template_sources:
-  # Example 1 — HTTP source (auto-detected from URL).
+  # Example 1 - HTTP source (auto-detected from URL).
   - url: https://api.github.com/repos/myorg/bivvy-config/contents/templates/steps.yml
     # Priority: lower number = higher priority
     # Default: 100
@@ -210,7 +272,7 @@ template_sources:
       # Custom header name (only for type: header)
       # header: X-Custom-Auth
 
-  # Example 2 — Git source. Auto-detected from `git@`/`ssh://`/`git://`
+  # Example 2 - Git source. Auto-detected from `git@`/`ssh://`/`git://`
   # URLs and from URLs ending in `.git`. Use `type: git` to force.
   - type: git
     url: https://github.com/myorg/bivvy-templates.git
@@ -223,7 +285,7 @@ template_sources:
 
 
 # --------------------------------------------------------------------------
-# Secrets — external secret providers
+# Secrets - external secret providers
 # --------------------------------------------------------------------------
 # Fetch secrets from external sources (Vault, 1Password, etc.)
 # The command stdout becomes the secret value.
@@ -236,7 +298,7 @@ secrets:
 
 
 # --------------------------------------------------------------------------
-# Steps — the building blocks
+# Steps - the building blocks
 # --------------------------------------------------------------------------
 # Each step is a named task. Steps can be defined inline or reference
 # a template from the registry.
@@ -244,10 +306,14 @@ secrets:
 # At minimum, a step needs either `command:` or `template:`.
 steps:
 
+  # === Minimal step ===
+  check_node:
+    command: "node --version"
+
   # === Inline step (all fields shown) ===
   install_deps:
     # Display title (shown in TUI and logs)
-    # Type: string (optional — defaults to step key)
+    # Type: string (optional - defaults to step key)
     title: "Install dependencies"
 
     # Human-readable description
@@ -293,14 +359,14 @@ steps:
     # Default: true
     skippable: true
 
-    # Step must run — cannot be skipped
+    # Step must run - cannot be skipped
     # Default: false
     required: false
 
     # Whether this step auto-runs when the pipeline says it needs to run.
     # Omit to use the global default (settings.defaults.auto_run).
     # Set to false to prompt "Run <step>?" before executing.
-    # Type: bool (optional — omit to use global default)
+    # Type: bool (optional - omit to use global default)
     # auto_run: true
 
     # Ask before re-running a step that's already complete
@@ -314,6 +380,42 @@ steps:
     # Number of retry attempts on failure
     # Default: 0
     retry: 0
+
+    # Only one step with run_lock: true can run at a time in this worktree, across all runs
+    # Default: false
+    run_lock: false
+
+    # Machine-wide run slots this step uses (needs settings.run_slots.budget)
+    # Accepts: a whole number, 0 (uses no slots), or "all"
+    # `weight` is another name for slot_weight
+    # Default: 1 (or settings.defaults.slot_weight)
+    slot_weight: 1
+
+    # Stop the step if it runs longer than this
+    # Accepts: seconds, or "500ms", "30s", "5m", "1h", "1d"; 0, "none", or "off" turns it off
+    # Type: int or string (optional, inherits settings.defaults.timeout)
+    # timeout: "30m"
+
+    # Stop the step if it prints nothing for this long
+    # Type: int or string (optional, inherits settings.defaults.no_output_timeout)
+    # no_output_timeout: "5m"
+
+    # --- Recorded Results (settings.state.mode: tree) ---
+    # Files that decide whether an earlier pass still counts.
+    # Use ! to exclude files. Alias: input_globs
+    # Type: list of patterns (optional)
+    # input_files:
+    #   - "package.json"
+    #   - "package-lock.json"
+
+    # Steps that must have passed on the current files before this one runs
+    # Type: list of step names, or { steps: [...], hard: false }
+    # requires_passed:
+    #   - check_node
+
+    # Skip this step when it already passed on the same files
+    # Type: bool (optional, inherits settings.defaults.reuse_recorded_result)
+    # reuse_recorded_result: true
 
     # --- Environment ---
     # Step-specific environment variables (merged with global settings.env)
@@ -329,7 +431,7 @@ steps:
     # Default: false
     env_file_optional: false
 
-    # Required environment variables — step fails if any are missing
+    # Required environment variables - step fails if any are missing
     # Type: list of variable names
     required_env:
       - NODE_AUTH_TOKEN
@@ -352,8 +454,6 @@ steps:
     output:
       # Output mode: verbose | quiet | silent
       default: verbose
-      # Enable logging for this step (overrides settings.logging)
-      logging: true
 
     # --- Security ---
     # Mark step as handling sensitive data
@@ -371,9 +471,13 @@ steps:
     before:
       - "echo 'Starting install...'"
 
-    # Commands to run after the step succeeds
+    # Commands to run after the step succeeds (or after any outcome when after_always: true)
     after:
       - "echo 'Install complete!'"
+
+    # Run `after` commands whatever the step's outcome
+    # Type: bool (optional, inherits workflow or global default)
+    # after_always: true
 
     # --- Requirements ---
     # System-level prerequisites that must be available before running
@@ -392,11 +496,12 @@ steps:
 
     # --- Per-Environment Overrides ---
     # Override step fields for specific environments
-    # Only specified fields override the base — everything else inherits
+    # Only specified fields override the base - everything else inherits
     # Type: map of environment name → overrides
     # environments:
     #   ci:
     #     command: "npm ci"
+    #     after_always: true
     #     env:
     #       NODE_ENV: test
     #       CI: "true"
@@ -421,7 +526,7 @@ steps:
 
 
 # --------------------------------------------------------------------------
-# Check Types — detailed examples
+# Check Types - detailed examples
 # --------------------------------------------------------------------------
 # These go inside a step's `checks:` list.
 #
@@ -464,7 +569,7 @@ steps:
 
 
 # --------------------------------------------------------------------------
-# Workflows — orchestrate step execution
+# Workflows - orchestrate step execution
 # --------------------------------------------------------------------------
 # Named sequences of steps. `default` runs when you type `bivvy` with
 # no arguments. Run others with `bivvy run <workflow-name>`.
@@ -490,14 +595,25 @@ workflows:
         # Default: false
         skip_prompt: false
         # Override the step's `required` flag
-        # Type: bool (optional — omit to use step default)
+        # Type: bool (optional - omit to use step default)
         required: true
         # Override the step's `auto_run` flag
-        # Type: bool (optional — omit to use step default)
+        # Type: bool (optional - omit to use step default)
         # auto_run: true
         # Override the step's `prompt_on_rerun` flag
-        # Type: bool (optional — omit to use step default)
+        # Type: bool (optional - omit to use step default)
         prompt_on_rerun: false
+        # Other fields you can override for this workflow
+        # (each is optional - omit to use the step's value):
+        # rerun_window: "0"
+        # run_lock: true
+        # timeout: "10m"
+        # no_output_timeout: "2m"
+        # after_always: true
+        # slot_weight: 2
+        # input_files: ["package.json"]
+        # requires_passed: [check_node]
+        # reuse_recorded_result: false
 
     # Override auto_run for all steps in this workflow.
     # Individual step overrides take precedence.
@@ -509,6 +625,8 @@ workflows:
       # Force non-interactive mode for this workflow
       # Default: false
       non_interactive: false
+      # Default after_always for steps in this workflow
+      # after_always: true
 
     # Workflow-level environment variables (merged with settings.env)
     env:
@@ -528,7 +646,7 @@ workflows:
 
 
 # --------------------------------------------------------------------------
-# Prompt Types — detailed examples
+# Prompt Types - detailed examples
 # --------------------------------------------------------------------------
 # These go inside a step's `prompts:` list.
 #

@@ -55,6 +55,8 @@ bivvy status --active --json
 
 `bivvy status` uses the same workflow resolution and configuration merge chain as `bivvy run`.
 
+Bivvy asks you to approve each new `extends:` URL before it downloads it. With `--json`, or when no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
+
 - **No workflow argument**: shows the active environment's default workflow (`default` unless overridden by `settings.environments.<env>.default_workflow`), with steps listed in workflow order. When other workflows exist in the project, they appear in an `Other workflows:` summary line.
 - **Named `<workflow>` or `-w <workflow>`**: shows that workflow's steps in workflow order, including any portable steps bundled inside `.bivvy/workflows/<workflow>.yml`.
 
@@ -78,6 +80,15 @@ bivvy status --active --json
 
 The `Last activity` line appears once at least one step has run or passed its satisfaction check. It reflects the most recent activity across runs, including runs where steps were already satisfied or where a run stopped before finishing.
 
+While a step with `run_lock: true` is running, an `Active run:` line appears under `Environment:`:
+
+```
+  Environment: development (default)
+  Active run: ◆ step 'test-suite' in workflow 'commit-check' (pid 12345, tree 4b825dc642cb)
+```
+
+With `settings.state.mode: tree`, every worktree of a repository shares one status. Each step shows its most recent result from any worktree, not a check of your current files. Run `bivvy run` to check the current files.
+
 When targeting a workflow that includes other workflows (`bivvy status commit-gate`),
 `Steps:` renders the nested workflow hierarchy with per-step status indicators:
 
@@ -91,6 +102,8 @@ When targeting a workflow that includes other workflows (`bivvy status commit-ga
       ◌ test-cli
     ◌ lint
 ```
+
+If an included workflow is missing or forms a loop, its line ends with `(unknown)` or `(cycle)`. Run `bivvy lint` to see the details.
 
 When running `bivvy status` without a workflow argument on a configuration
 where any workflow includes other workflows, an additional `Workflows:`
@@ -200,7 +213,7 @@ bivvy status --json
 The top-level keys are `app_name`, `environment`, `active_run`, `steps`, and optionally `last_activity`, `workflow`, `workflows`, and `requirements`. `steps` lists the steps in the active workflow in workflow order. `active_run` is `null`
 when idle, or an object with `pid`, `workflow`, `step`, `tree`, `started_at`, and
 `worktree` while a locked step is running. Per-step `last_run` and `duration_ms`
-are only emitted on steps that have recorded state (`duration_ms` is omitted when a step was satisfied by its check without running its command).
+are only emitted on steps that have recorded state (`duration_ms` is omitted when a step was satisfied by its check or reused a recorded result without running its command). A step whose last run failed also includes an `error` string with the reason, such as `"Command timed out after 30m"`.
 
 When targeting a workflow (`bivvy status <workflow> --json`), a top-level
 `workflow` object is included with `name` and nested `steps` entries (where
@@ -217,7 +230,17 @@ Step statuses in JSON are: `"success"`, `"failed"`, `"cancelled"`, `"pending"`, 
 
 ## Checking for an Active Run
 
-Use `--active` with `--json` when a hook or script needs to check whether a locked run is active in the current worktree without loading project configuration.
+Use `--active` when a hook or script needs to check whether a step with [`run_lock: true`](../configuration/steps.md#run-lock) is running in the current worktree. It does not load the project configuration.
+
+```bash
+bivvy status --active
+```
+
+Bivvy prints one line, such as `Active run: step 'test-suite' in workflow 'commit-check' (pid 12345, tree 4b825dc642cb)` or `No active run.`
+
+Add `-w <workflow>` or `--step <step>` to check for one workflow or step only. If the running step does not match, Bivvy reports no active run.
+
+Add `--json` to get the result as JSON:
 
 ```bash
 bivvy status --active --json

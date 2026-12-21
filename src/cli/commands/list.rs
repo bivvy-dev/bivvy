@@ -11,8 +11,8 @@ use crate::cli::args::ListArgs;
 use crate::config::{
     build_workflow_tree, load_config, load_merged_config_with_trust_and_warnings,
     load_project_config, load_single_step_file, load_single_workflow_file,
-    resolve_extends_with_trust_and_warnings, BivvyConfig, Discovery, ExtendsResolver, TrustPolicy,
-    TrustStore, WorkflowStepEntry, WorkflowTreeItem, WorkflowTreeNode,
+    resolve_extends_with_trust_and_warnings, BivvyConfig, Discovery, ExtendsResolver, RemoteTrust,
+    WorkflowStepEntry, WorkflowTreeItem, WorkflowTreeNode,
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
@@ -183,7 +183,7 @@ fn render_workflow_tree(
 pub struct ListCommand {
     project_root: PathBuf,
     args: ListArgs,
-    trust_policy: TrustPolicy,
+    remote_trust: RemoteTrust,
     config_override: Option<PathBuf>,
 }
 
@@ -193,14 +193,14 @@ impl ListCommand {
         Self {
             project_root: project_root.to_path_buf(),
             args,
-            trust_policy: TrustPolicy::Prompt,
+            remote_trust: RemoteTrust::default(),
             config_override: None,
         }
     }
 
-    /// Set the trust policy for remote `extends:` URLs.
-    pub fn with_trust_policy(mut self, policy: TrustPolicy) -> Self {
-        self.trust_policy = policy;
+    /// Set how remote `extends:` URLs that are not yet trusted are handled.
+    pub fn with_remote_trust(mut self, remote_trust: RemoteTrust) -> Self {
+        self.remote_trust = remote_trust;
         self
     }
 
@@ -231,14 +231,6 @@ impl ListCommand {
         ResolvedEnvironment::resolve_from_config(self.args.env.as_deref(), &config.settings)
     }
 
-    fn effective_trust_policy(&self, ui: &dyn UserInterface) -> TrustPolicy {
-        if (self.args.json || !ui.is_interactive()) && self.trust_policy == TrustPolicy::Prompt {
-            TrustPolicy::Reject
-        } else {
-            self.trust_policy
-        }
-    }
-
     /// Build the configuration view to display.
     ///
     /// The selection rules:
@@ -247,8 +239,11 @@ impl ListCommand {
     /// * Otherwise -> project config + discovery (names from filename
     ///   stems, headers parsed for workflow descriptions).
     fn build_view(&self, ui: &mut dyn UserInterface) -> Result<(BivvyConfig, Vec<String>)> {
-        let trust_policy = self.effective_trust_policy(ui);
-        let trust_store_path = TrustStore::default_path();
+        let trust = self
+            .remote_trust
+            .without_prompt_when(self.args.json || !ui.is_interactive());
+        let trust_policy = trust.policy();
+        let trust_store_path = trust.store_path();
         let resolver = ExtendsResolver::default();
 
         if self.config_override.is_some() {
@@ -258,7 +253,7 @@ impl ListCommand {
                     loaded,
                     &resolver,
                     trust_policy,
-                    &trust_store_path,
+                    trust_store_path,
                     ui,
                 );
             }
@@ -269,7 +264,7 @@ impl ListCommand {
                 &self.project_root,
                 &resolver,
                 trust_policy,
-                &trust_store_path,
+                trust_store_path,
                 ui,
             );
         }
@@ -290,7 +285,7 @@ impl ListCommand {
                 &self.project_root,
                 &resolver,
                 trust_policy,
-                &trust_store_path,
+                trust_store_path,
                 ui,
             )?;
             cfg = merged;
@@ -498,7 +493,6 @@ impl Command for ListCommand {
             return Ok(CommandResult::success());
         }
 
-        // Show environment info
         ui.message(&format!(
             "  {} {} ({})\n",
             theme.key.apply_to("Environment:"),
@@ -506,11 +500,9 @@ impl Command for ListCommand {
             theme.dim.apply_to(resolved_env.source.to_string()),
         ));
 
-        // Show steps
         if !self.args.workflows_only {
             ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
             for (name, step) in &config.steps {
-                // Check if step is skipped by only_environments
                 let skipped = !step.scoping.only_environments.is_empty()
                     && !step.scoping.only_environments.iter().any(|e| e == env_name);
 
@@ -523,7 +515,6 @@ impl Command for ListCommand {
                     continue;
                 }
 
-                // First line: step name with template/command detail
                 let detail = if let Some(ref template) = step.template {
                     format!(
                         " {}",
@@ -540,14 +531,12 @@ impl Command for ListCommand {
                 };
                 ui.message(&format!("    {}{}", theme.highlight.apply_to(name), detail));
 
-                // Description or title
                 if let Some(ref desc) = step.description {
                     ui.message(&format!("      {}", theme.dim.apply_to(desc)));
                 } else if let Some(ref title) = step.title {
                     ui.message(&format!("      {}", theme.dim.apply_to(title)));
                 }
 
-                // Dependency tree
                 if !step.depends_on.is_empty() {
                     ui.message(&format!(
                         "      {} {}",
@@ -562,7 +551,6 @@ impl Command for ListCommand {
             }
         }
 
-        // Show workflows
         if !self.args.steps_only {
             ui.message(&format!("  {}", theme.key.apply_to("Workflows:")));
             let mut workflow_names: Vec<&String> = config
@@ -850,7 +838,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should show dependency arrow for build
         assert!(ui
             .messages()
             .iter()
@@ -876,8 +863,6 @@ workflows:
         cmd.execute(&mut ui).unwrap();
 
         assert!(ui.messages().iter().any(|m| m.contains("Environment:")));
-        // The resolved name depends on where the test runs:
-        // "ci" in CI (auto-detected), "development" locally (fallback)
         let has_env_name = ui
             .messages()
             .iter()
@@ -934,12 +919,10 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // dev_only should show as skipped in ci
         assert!(ui
             .messages()
             .iter()
             .any(|m| m.contains("dev_only") && m.contains("skipped")));
-        // always_run should show normally (no only_environments = runs in all)
         assert!(ui
             .messages()
             .iter()
@@ -969,7 +952,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // ci_step should show normally, not skipped
         assert!(ui
             .messages()
             .iter()
@@ -1002,7 +984,6 @@ workflows:
 
         cmd.execute(&mut ui).unwrap();
 
-        // Should show workflow steps with arrow separators
         assert!(ui.messages().iter().any(|m| m.contains("→")));
     }
 
@@ -1127,8 +1108,6 @@ workflows:
 
     #[test]
     fn list_default_does_not_fail_on_broken_sibling_workflow() {
-        // The discovery default uses light header parsing — a broken sibling
-        // workflow file should not crash the listing.
         let temp = setup_project("app_name: Test\n");
         let workflows_dir = temp.path().join(".bivvy").join("workflows");
         fs::create_dir_all(&workflows_dir).unwrap();
@@ -1192,7 +1171,6 @@ workflow:
 
     #[test]
     fn list_all_uses_full_merge() {
-        // --all loads via load_merged_config (legacy path).
         let temp = setup_project(
             r#"
 app_name: Test
@@ -1308,5 +1286,35 @@ workflows:
 
         let common = workflows.iter().find(|w| w["name"] == "common").unwrap();
         assert!(common.get("includes").is_none());
+    }
+
+    #[test]
+    fn list_refuses_untrusted_extends_without_downloading() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body("app_name: Base\n");
+        });
+        let url = server.url("/base.yml");
+        let temp = setup_project(&format!(
+            "app_name: Test\nextends:\n  - url: {url}\nsteps:\n  hello:\n    command: git status\nworkflows:\n  default:\n    steps: [hello]\n"
+        ));
+        let trust_dir = TempDir::new().unwrap();
+        let trust = crate::config::RemoteTrust::new(
+            crate::config::TrustPolicy::Reject,
+            trust_dir.path().join("trusted_urls.yml"),
+        );
+        let cmd = ListCommand::new(temp.path(), ListArgs::default()).with_remote_trust(trust);
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui);
+
+        assert!(
+            matches!(result, Err(BivvyError::UntrustedUrl { url: ref refused, .. }) if *refused == url),
+            "expected UntrustedUrl for {url}"
+        );
+        mock.assert_calls(0);
     }
 }

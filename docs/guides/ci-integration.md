@@ -92,6 +92,40 @@ auto-detected CI, pass `--non-interactive`. (An older `--ci` flag exists
 for backwards compatibility but is deprecated and hidden -- prefer
 `--non-interactive --env ci`.)
 
+To read the results in a script, ask for a JSON report on stdout:
+
+```yaml
+- name: Setup environment
+  run: bivvy run --env ci --json > bivvy-run.json
+```
+
+See [JSON Output](../commands/run.md#json-output) for the fields in the report.
+
+### Remote configs and scripts
+
+If your config uses `extends:`, `scripts:`, or `template_sources:` URLs, CI
+cannot answer the question that approves a new URL, so the command stops with
+exit code `2`. Add `--trust` to approve the URLs without asking:
+
+```yaml
+- name: Setup environment
+  run: bivvy run --env ci --trust
+```
+
+Other commands that download these URLs need `--trust` in CI too, such as
+`bivvy status`, `bivvy lint`, `bivvy templates`, and `bivvy add`. This
+step checks your config and approves its template sources:
+
+```yaml
+- name: Lint Bivvy config
+  run: bivvy lint --trust
+```
+
+See [Approve remote URLs](../configuration/index.md#approve-remote-urls) for
+how approval works. For a private repository, set the token variable named
+in `token_env` from your CI system's secret store. See
+[Sign in to a private GitHub repository](../configuration/index.md#sign-in-to-a-private-github-repository).
+
 ### Provided requirements
 
 CI pipelines typically manage services (databases, caches) outside of
@@ -144,3 +178,8 @@ The lint command returns:
 - `2` - Configuration loading error
 
 Use `--strict` to treat warnings as errors.
+
+For `bivvy run`, exit code `1` means a step failed, `6` means a step was
+blocked (for example, an unmet requirement or no free run slot), and `130`
+means the run was interrupted or cancelled. See
+[Exit Codes](../commands/run.md#exit-codes) for the full list.

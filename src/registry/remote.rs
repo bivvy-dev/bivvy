@@ -10,16 +10,33 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use super::fetch::git::reject_backslashes;
 use super::fetch::{GitFetcher, HttpFetchError, HttpFetcher};
 use super::template::Template;
 use crate::cache::CacheStore;
+use crate::config::address_refusal::AddressRefusal;
+use crate::config::connect_guard::{check_written_url, PinnedGitAddress};
 use crate::config::remote::{resolve_auth_config, validate_auth_https_url};
 use crate::config::schema::{TemplateSource as TemplateSourceConfig, TemplateSourceKind};
 
 enum SourceLoadError {
     AuthConfig(anyhow::Error),
+    Untrusted(anyhow::Error),
+    RefusedAddress(AddressRefusal),
     Fetch(anyhow::Error),
 }
+
+impl From<HttpFetchError> for SourceLoadError {
+    fn from(error: HttpFetchError) -> Self {
+        match error {
+            HttpFetchError::RefusedAddress(refusal) => Self::RefusedAddress(refusal),
+            other => Self::Fetch(other.into()),
+        }
+    }
+}
+
+/// Approves a template source URL before it is fetched.
+pub type TrustCheck<'a> = dyn FnMut(&str) -> Result<()> + 'a;
 
 struct LoadedSource {
     templates: Vec<Template>,
@@ -42,13 +59,25 @@ impl RemoteLoader {
     /// (plain HTTP with auth or missing token environment variable) fail
     /// immediately; unreachable remotes fall back to a cached copy with a
     /// warning, or record an error when no cached copy exists.
+    ///
+    /// `trust_check` runs for each source URL after its auth settings are
+    /// checked and before anything is fetched. An error from it stops
+    /// loading right away.
     pub fn new(
         sources: &[TemplateSourceConfig],
         http_fetcher: &HttpFetcher,
         git_fetcher: &GitFetcher,
         cache: &CacheStore,
+        trust_check: &mut TrustCheck<'_>,
     ) -> Result<Self> {
-        Self::new_with_env(sources, http_fetcher, git_fetcher, cache, &HashMap::new())
+        Self::new_with_env(
+            sources,
+            http_fetcher,
+            git_fetcher,
+            cache,
+            &HashMap::new(),
+            trust_check,
+        )
     }
 
     pub(crate) fn new_with_env(
@@ -57,6 +86,7 @@ impl RemoteLoader {
         git_fetcher: &GitFetcher,
         cache: &CacheStore,
         env_vars: &HashMap<String, String>,
+        trust_check: &mut TrustCheck<'_>,
     ) -> Result<Self> {
         let mut templates = HashMap::new();
         let mut warnings = Vec::new();
@@ -64,18 +94,20 @@ impl RemoteLoader {
 
         let mut ordered: Vec<&TemplateSourceConfig> = sources.iter().collect();
         ordered.sort_by_key(|s| s.priority);
+        for source in &ordered {
+            check_source_url(source)?;
+        }
 
         for source in ordered {
             let result = match source.effective_kind() {
                 TemplateSourceKind::Http => {
-                    Self::load_http_source(source, http_fetcher, cache, env_vars)
+                    Self::load_http_source(source, http_fetcher, cache, env_vars, trust_check)
                 }
-                TemplateSourceKind::Git => Self::load_git_source(source, git_fetcher)
+                TemplateSourceKind::Git => Self::load_git_source(source, git_fetcher, trust_check)
                     .map(|loaded| LoadedSource {
                         templates: loaded,
                         warning: None,
-                    })
-                    .map_err(SourceLoadError::Fetch),
+                    }),
             };
 
             match result {
@@ -89,8 +121,11 @@ impl RemoteLoader {
                         templates.entry(key).or_insert((template, source.priority));
                     }
                 }
-                Err(SourceLoadError::AuthConfig(e)) => {
+                Err(SourceLoadError::AuthConfig(e)) | Err(SourceLoadError::Untrusted(e)) => {
                     return Err(e);
+                }
+                Err(SourceLoadError::RefusedAddress(refusal)) => {
+                    return Err(refusal.into());
                 }
                 Err(SourceLoadError::Fetch(e)) => {
                     let msg = e.to_string();
@@ -131,6 +166,7 @@ impl RemoteLoader {
         fetcher: &HttpFetcher,
         cache: &CacheStore,
         env_vars: &HashMap<String, String>,
+        trust_check: &mut TrustCheck<'_>,
     ) -> std::result::Result<LoadedSource, SourceLoadError> {
         let auth_header = match &source.auth {
             Some(auth_cfg) => {
@@ -143,6 +179,7 @@ impl RemoteLoader {
             }
             None => None,
         };
+        trust_check(&source.url).map_err(SourceLoadError::Untrusted)?;
 
         let token_env_hint = source.auth.as_ref().map(|a| a.token_env.as_str());
         let source_id = format!("http:{}", source.url);
@@ -162,26 +199,28 @@ impl RemoteLoader {
             .filter(|_| cached_content.is_some());
 
         let timeout = Some(Duration::from_secs(source.timeout));
-        match fetcher.fetch_with_options(
+        match fetcher.fetch_with_options_from(
             &source.url,
             cached_etag,
             auth_header.as_ref(),
             token_env_hint,
             timeout,
+            &source.origin,
         ) {
             Ok(None) => {
                 let content = match cached_content {
                     Some(c) => c,
                     None => {
                         let fresh = fetcher
-                            .fetch_with_options(
+                            .fetch_with_options_from(
                                 &source.url,
                                 None,
                                 auth_header.as_ref(),
                                 token_env_hint,
                                 timeout,
+                                &source.origin,
                             )
-                            .map_err(|e| SourceLoadError::Fetch(e.into()))?
+                            .map_err(SourceLoadError::from)?
                             .ok_or_else(|| {
                                 SourceLoadError::Fetch(anyhow!(
                                     "Unexpected 304 Not Modified fetching {}",
@@ -233,7 +272,7 @@ impl RemoteLoader {
                     )))
                 }
             }
-            Err(err) => Err(SourceLoadError::Fetch(err.into())),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -252,9 +291,23 @@ impl RemoteLoader {
     fn load_git_source(
         source: &TemplateSourceConfig,
         fetcher: &GitFetcher,
+        trust_check: &mut TrustCheck<'_>,
+    ) -> std::result::Result<Vec<Template>, SourceLoadError> {
+        trust_check(&source.url).map_err(SourceLoadError::Untrusted)?;
+        let pinned_address = fetcher
+            .check_source_address(&source.url, &source.origin)
+            .map_err(|refusal| SourceLoadError::RefusedAddress(refusal.into()))?;
+        Self::clone_git_templates(source, fetcher, pinned_address.as_ref())
+            .map_err(SourceLoadError::Fetch)
+    }
+
+    fn clone_git_templates(
+        source: &TemplateSourceConfig,
+        fetcher: &GitFetcher,
+        pinned_address: Option<&PinnedGitAddress>,
     ) -> Result<Vec<Template>> {
         let result = fetcher
-            .fetch_unchecked(&source.url, source.git_ref.as_deref())
+            .fetch_checked_source(&source.url, source.git_ref.as_deref(), pinned_address)
             .with_context(|| format!("Failed to clone git source: {}", source.url))?;
 
         let walk_root = match &source.path {
@@ -377,9 +430,18 @@ impl RemoteLoader {
     }
 }
 
+fn check_source_url(source: &TemplateSourceConfig) -> Result<()> {
+    if source.effective_kind() == TemplateSourceKind::Git {
+        reject_backslashes(&source.url)?;
+    }
+    check_written_url(&source.url, &source.origin).map_err(AddressRefusal::from)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::connect_guard::UrlSource;
     use crate::config::schema::{AuthConfig, AuthType};
     use crate::registry::fetch::git::create_bare_repo_with_templates;
     use crate::registry::fetch::HttpFetcher;
@@ -388,6 +450,14 @@ mod tests {
     use tempfile::TempDir;
 
     static GIT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn accept_all(_url: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn refuse_all(url: &str) -> Result<()> {
+        Err(anyhow!("Untrusted remote template source URL: {url}"))
+    }
 
     #[test]
     fn empty_loader_has_no_templates() {
@@ -450,6 +520,7 @@ step:
             timeout: 30,
             cache: None,
             auth: None,
+            origin: UrlSource::UserConfig,
         }
     }
 
@@ -495,6 +566,7 @@ step:
             &git,
             &cache,
             &env_vars,
+            &mut accept_all,
         )
         .unwrap();
         assert_eq!(
@@ -523,6 +595,7 @@ step:
             &git,
             &cache,
             &env_vars,
+            &mut accept_all,
         )
         .unwrap();
         assert_eq!(
@@ -555,6 +628,7 @@ step:
             &git,
             &cache,
             &env_vars,
+            &mut accept_all,
         )
         .unwrap();
         assert_eq!(
@@ -572,7 +646,8 @@ step:
             then.status(304);
         });
         let loader4 =
-            RemoteLoader::new_with_env(&[source], &http, &git, &cache, &env_vars).unwrap();
+            RemoteLoader::new_with_env(&[source], &http, &git, &cache, &env_vars, &mut accept_all)
+                .unwrap();
         assert_eq!(
             loader4.get("shared-lint").unwrap().step.command.as_deref(),
             Some("lint-v2")
@@ -594,7 +669,14 @@ step:
         let git = GitFetcher::new(temp.path().join("clones"));
 
         let source = make_source(url, TemplateSourceKind::Http);
-        let first = RemoteLoader::new(std::slice::from_ref(&source), &http, &git, &cache).unwrap();
+        let first = RemoteLoader::new(
+            std::slice::from_ref(&source),
+            &http,
+            &git,
+            &cache,
+            &mut accept_all,
+        )
+        .unwrap();
         assert!(first.has("cached-step"));
         assert!(first.warnings().is_empty());
         handle.join().unwrap();
@@ -607,7 +689,7 @@ step:
             .unwrap();
         assert_eq!(removed, 0);
 
-        let second = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        let second = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap();
         assert!(second.has("cached-step"));
         assert_eq!(second.warnings().len(), 1);
         assert!(second.warnings()[0].contains("out of date"));
@@ -628,7 +710,7 @@ step:
             format!("http://127.0.0.1:{port}/missing-steps.yml"),
             TemplateSourceKind::Http,
         );
-        let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        let loader = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap();
         assert_eq!(loader.source_errors().len(), 1);
         assert!(loader.source_errors()[0].contains("Could not reach"));
         assert!(loader.source_errors()[0].contains("no cached copy"));
@@ -653,7 +735,7 @@ step:
             header: None,
         });
 
-        let err = RemoteLoader::new(&[source], &http, &git, &cache).unwrap_err();
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
         assert!(err.to_string().contains("insecure HTTP"));
         mock.assert_calls(0);
     }
@@ -678,7 +760,7 @@ step:
             header: None,
         });
 
-        let err = RemoteLoader::new(&[source], &http, &git, &cache).unwrap_err();
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains(missing_env), "got: {msg}");
         assert!(msg.contains("not set or empty"), "got: {msg}");
@@ -707,7 +789,7 @@ step:
             TemplateSourceKind::Git,
         )];
 
-        let loader = RemoteLoader::new(&sources, &http, &git, &cache).unwrap();
+        let loader = RemoteLoader::new(&sources, &http, &git, &cache, &mut accept_all).unwrap();
         let template = loader
             .get("git-tool")
             .expect("git-tool template should be loaded from the git source");
@@ -749,7 +831,7 @@ step:
         let mut source = make_source(bare.to_string_lossy().to_string(), TemplateSourceKind::Git);
         source.path = Some("templates".to_string());
 
-        let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        let loader = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap();
         assert!(loader.has("included-tool"));
         assert!(!loader.has("excluded-tool"));
     }
@@ -777,7 +859,7 @@ step:
 
         let source = make_source(bare.to_string_lossy().to_string(), TemplateSourceKind::Git);
 
-        let loader = RemoteLoader::new(&[source], &http, &git, &cache).unwrap();
+        let loader = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap();
         assert!(loader.has("nested-tool"));
     }
 
@@ -808,7 +890,321 @@ step:
             TemplateSourceKind::Git,
         )];
 
-        let loader = RemoteLoader::new(&sources, &http, &git, &cache).unwrap();
+        let loader = RemoteLoader::new(&sources, &http, &git, &cache, &mut accept_all).unwrap();
         assert!(loader.has("ok-tool"));
+    }
+
+    #[test]
+    fn untrusted_http_source_stops_before_any_request() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("name: nope\n");
+        });
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = server.url("/templates.yml");
+        let source = make_source(url.clone(), TemplateSourceKind::Http);
+        let mut checked = Vec::new();
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut |u: &str| {
+            checked.push(u.to_string());
+            refuse_all(u)
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Untrusted remote template source URL: {url}")
+        );
+        assert_eq!(checked, vec![url]);
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn untrusted_git_source_stops_before_cloning() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let clones = temp.path().join("clones");
+        let git = GitFetcher::new(clones.clone());
+        let source = make_source(
+            "https://example.com/org/templates.git".to_string(),
+            TemplateSourceKind::Git,
+        );
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut refuse_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Untrusted remote template source URL: https://example.com/org/templates.git"
+        );
+        assert!(!clones.exists());
+    }
+
+    #[test]
+    fn auth_problem_is_reported_before_trust_check() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let mut source = make_source(
+            "http://example.com/private.yml".to_string(),
+            TemplateSourceKind::Http,
+        );
+        source.auth = Some(AuthConfig {
+            auth_type: AuthType::Bearer,
+            token_env: "GITHUB_TOKEN".to_string(),
+            header: None,
+        });
+        let mut trust_checked = false;
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut |u: &str| {
+            trust_checked = true;
+            refuse_all(u)
+        })
+        .unwrap_err();
+
+        assert!(err.to_string().contains("insecure HTTP"), "got: {err}");
+        assert!(!trust_checked);
+    }
+
+    #[test]
+    fn refused_redirect_stops_loading_before_the_target_is_requested() {
+        let server = MockServer::start();
+        let template_yaml =
+            "name: internal\ndescription: x\ncategory: tools\nstep:\n  command: git status\n";
+        let target = server.mock(|when, then| {
+            when.method(GET).path("/internal.yml");
+            then.status(200).body(template_yaml);
+        });
+        let mut first_download = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200)
+                .header("ETag", "\"v1\"")
+                .body(template_yaml);
+        });
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::with_timeout(Duration::from_secs(5))
+            .with_hosts_resolved_for_tests(&["templates.example"], *server.address());
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let origin = format!("http://templates.example:{}/templates.yml", server.port());
+        let source = make_source(origin.clone(), TemplateSourceKind::Http);
+        let seeded = RemoteLoader::new(
+            std::slice::from_ref(&source),
+            &http,
+            &git,
+            &cache,
+            &mut accept_all,
+        )
+        .unwrap();
+        assert!(seeded.has("internal"));
+        first_download.delete();
+        server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(302)
+                .header("Location", server.url("/internal.yml"));
+        });
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
+
+        let target_url = server.url("/internal.yml");
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to follow redirect from {origin} to {target_url}: a public URL must not redirect to localhost or private network addresses. Ask the owner of {origin} to remove the redirect, or write {target_url} in your own config if you trust it")
+        );
+        target.assert_calls(0);
+    }
+
+    #[test]
+    fn refused_connection_stops_loading_instead_of_recording_a_source_error() {
+        let server = MockServer::start();
+        let metadata = server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body("name: x");
+        });
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::with_timeout(Duration::from_secs(5)).with_host_resolving_for_tests(
+            "templates.example",
+            *server.address(),
+            "fd00:ec2::254".parse().unwrap(),
+        );
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("http://templates.example:{}/templates.yml", server.port());
+        let source = make_source(url.clone(), TemplateSourceKind::Http);
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to templates.example for {url}: templates.example resolves to the cloud metadata address fd00:ec2::254. Use a different URL")
+        );
+        metadata.assert_calls(0);
+    }
+
+    const DOWNLOADED_CONFIG_URL: &str = "https://configs.example/base.yml";
+
+    fn named_by_downloaded_config(mut source: TemplateSourceConfig) -> TemplateSourceConfig {
+        source.origin = UrlSource::DownloadedConfig {
+            config_url: DOWNLOADED_CONFIG_URL.to_string(),
+        };
+        source
+    }
+
+    fn served_templates(server: &MockServer) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(GET).path("/templates.yml");
+            then.status(200).body(
+                "name: internal\ndescription: Internal\ncategory: shared\nstep:\n  command: git --version\n",
+            );
+        })
+    }
+
+    fn http_with_internal_host(server: &MockServer) -> HttpFetcher {
+        HttpFetcher::with_timeout(Duration::from_secs(5)).with_host_resolving_for_tests(
+            "internal.example",
+            *server.address(),
+            std::net::IpAddr::from([127, 0, 0, 1]),
+        )
+    }
+
+    #[test]
+    fn http_source_on_loopback_named_by_downloaded_config_is_refused_before_trust_check() {
+        let server = MockServer::start();
+        let mock = served_templates(&server);
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::with_timeout(Duration::from_secs(5));
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = server.url("/templates.yml");
+        let source = named_by_downloaded_config(make_source(url.clone(), TemplateSourceKind::Http));
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut refuse_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to 127.0.0.1 for {url}: the URL comes from remote config {DOWNLOADED_CONFIG_URL}, and 127.0.0.1 resolves to the local or private network address 127.0.0.1. Write {url} in your own config if you trust it")
+        );
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn http_source_named_by_downloaded_config_resolving_to_loopback_is_refused_before_connecting() {
+        let server = MockServer::start();
+        let mock = served_templates(&server);
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = http_with_internal_host(&server);
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("http://internal.example:{}/templates.yml", server.port());
+        let source = named_by_downloaded_config(make_source(url.clone(), TemplateSourceKind::Http));
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to internal.example for {url}: the URL comes from remote config {DOWNLOADED_CONFIG_URL}, and internal.example resolves to the local or private network address 127.0.0.1. Write {url} in your own config if you trust it")
+        );
+        mock.assert_calls(0);
+    }
+
+    #[test]
+    fn http_source_in_users_config_resolving_to_loopback_is_loaded() {
+        let server = MockServer::start();
+        let mock = served_templates(&server);
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = http_with_internal_host(&server);
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = format!("http://internal.example:{}/templates.yml", server.port());
+        let source = make_source(url, TemplateSourceKind::Http);
+
+        let loader = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap();
+
+        assert!(loader.has("internal"));
+        mock.assert_calls(1);
+    }
+
+    #[test]
+    fn git_source_on_loopback_named_by_downloaded_config_is_refused_before_trust_check() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"));
+        let url = "ssh://git@127.0.0.1/org/templates.git".to_string();
+        let source = named_by_downloaded_config(make_source(url.clone(), TemplateSourceKind::Git));
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut refuse_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to 127.0.0.1 for ssh://127.0.0.1/org/templates.git: the URL comes from remote config {DOWNLOADED_CONFIG_URL}, and 127.0.0.1 resolves to the local or private network address 127.0.0.1. Write ssh://127.0.0.1/org/templates.git in your own config if you trust it")
+        );
+        assert!(!temp.path().join("clones").exists());
+    }
+
+    fn git_with_internal_host(temp: &TempDir, resolves_to: [u8; 4]) -> GitFetcher {
+        GitFetcher::new(temp.path().join("clones"))
+            .with_host_resolving_for_tests("internal.example", std::net::IpAddr::from(resolves_to))
+    }
+
+    #[test]
+    fn git_source_named_by_downloaded_config_resolving_to_loopback_is_refused_before_cloning() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = git_with_internal_host(&temp, [127, 0, 0, 1]);
+        let url = "https://internal.example/org/templates.git".to_string();
+        let source = named_by_downloaded_config(make_source(url.clone(), TemplateSourceKind::Git));
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to connect to internal.example for {url}: the URL comes from remote config {DOWNLOADED_CONFIG_URL}, and internal.example resolves to the local or private network address 127.0.0.1. Write {url} in your own config if you trust it")
+        );
+        assert!(!temp.path().join("clones").exists());
+    }
+
+    #[test]
+    fn git_source_in_users_config_resolving_to_loopback_reaches_the_trust_check() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = git_with_internal_host(&temp, [127, 0, 0, 1]);
+        let url = "https://internal.example/org/templates.git".to_string();
+        let source = make_source(url.clone(), TemplateSourceKind::Git);
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut refuse_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Untrusted remote template source URL: {url}")
+        );
+        assert!(!temp.path().join("clones").exists());
+    }
+
+    #[test]
+    fn git_source_with_backslash_named_by_downloaded_config_is_refused_before_cloning() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheStore::new(temp.path().join("cache"));
+        let http = HttpFetcher::new();
+        let git = GitFetcher::new(temp.path().join("clones"))
+            .with_host_resolving_for_tests("github.com", std::net::IpAddr::from([203, 0, 113, 10]));
+        let url = "https://github.com\\@127.0.0.1/org/repo.git".to_string();
+        let source = named_by_downloaded_config(make_source(url.clone(), TemplateSourceKind::Git));
+
+        let err = RemoteLoader::new(&[source], &http, &git, &cache, &mut accept_all).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Git URL must not contain backslashes: {url}\nUse forward slashes in the URL")
+        );
+        assert!(err.is::<crate::registry::fetch::git::GitUrlWithBackslash>());
+        assert!(!temp.path().join("clones").exists());
     }
 }

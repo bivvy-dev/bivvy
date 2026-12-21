@@ -53,7 +53,6 @@ impl SchemaGenerator {
         let schema = gen.into_root_schema_for::<BivvyConfig>();
         let mut value = serde_json::to_value(schema).expect("schema serializes to JSON");
 
-        // Inject the canonical $id for remote reference.
         if let Some(obj) = value.as_object_mut() {
             obj.insert(
                 "$id".to_string(),
@@ -126,8 +125,6 @@ mod tests {
         let schema = generator.generate();
 
         let steps = &schema["properties"]["steps"];
-        // Steps is a HashMap<String, StepConfig>, so schemars generates
-        // additionalProperties pointing to the StepConfig schema.
         assert!(
             steps.get("additionalProperties").is_some()
                 || steps.get("$ref").is_some()
@@ -141,7 +138,6 @@ mod tests {
         let generator = SchemaGenerator::new();
         let schema = generator.generate();
 
-        // VarDefinition is untagged enum, so schemars generates anyOf
         let schema_str = serde_json::to_string(&schema).unwrap();
         assert!(
             schema_str.contains("VarDefinition"),
@@ -154,12 +150,8 @@ mod tests {
         let generator = SchemaGenerator::new();
         let schema = generator.generate();
 
-        // Settings uses #[serde(flatten)] on sub-structs.
-        // schemars should include all flattened fields. Check for a few key ones
-        // by looking at the full schema JSON.
         let schema_str = serde_json::to_string(&schema).unwrap();
 
-        // These are fields from flattened sub-structs that should appear somewhere
         for field in &[
             "defaults",
             "parallel",
@@ -182,7 +174,6 @@ mod tests {
         let schema = generator.generate();
 
         let schema_str = serde_json::to_string(&schema).unwrap();
-        // The Check enum (tagged with type) should be referenced
         assert!(
             schema_str.contains("Check") || schema_str.contains("check"),
             "schema should reference Check type"
@@ -194,7 +185,6 @@ mod tests {
         let generator = SchemaGenerator::new();
         let schema = generator.generate();
 
-        // Should round-trip through JSON pretty-printing
         let pretty = serde_json::to_string_pretty(&schema).unwrap();
         let _: Value = serde_json::from_str(&pretty).unwrap();
     }
@@ -275,8 +265,36 @@ mod tests {
     }
 
     #[test]
+    fn weight_alias_matches_slot_weight_in_step_level_definitions() {
+        let schema = SchemaGenerator::new().generate();
+        for definition in ["StepConfig", "StepOverride", "StepEnvironmentOverride"] {
+            let properties = &schema["$defs"][definition]["properties"];
+            assert_eq!(
+                properties["weight"]["anyOf"], properties["slot_weight"]["anyOf"],
+                "{definition} should accept `weight` with the same types as `slot_weight`"
+            );
+            assert_eq!(
+                properties["weight"]["description"],
+                Value::String("Another name for `slot_weight`.".to_string())
+            );
+            assert_eq!(
+                schema["$defs"][definition]["additionalProperties"],
+                Value::Bool(false),
+                "{definition} should still reject unknown fields"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_settings_has_no_weight_alias() {
+        let schema = SchemaGenerator::new().generate();
+        let properties = &schema["$defs"]["DefaultsSettings"]["properties"];
+        assert!(properties["slot_weight"].is_object());
+        assert!(properties.get("weight").is_none());
+    }
+
+    #[test]
     fn deserialize_rejects_unknown_root_field() {
-        // `dark_mode` is not a known top-level field; deserialization should fail.
         let yaml = r#"
 app_name: "demo"
 dark_mode: true

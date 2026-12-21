@@ -80,19 +80,20 @@ workflows:
     steps: [brew, ruby, node, db]
 ```
 
-- **State tracking** — only re-runs what's needed
-- **Watch files** — detects when dependencies change
-- **Error recovery** — retry, fix, skip, or drop to shell
-- **Template registry** — reusable, shareable step definitions
-- **Remote sources** — central team templates via HTTP or Git
-- **Secret masking** — sensitive values hidden in output
-- **Multiple output formats** — human, JSON, SARIF for lint
+- **State tracking** - only re-runs what's needed
+- **Watch files** - detects when dependencies change
+- **Error recovery** - retry, fix, skip, or drop to shell
+- **Template registry** - reusable, shareable step definitions
+- **Remote sources** - central team templates via HTTP or Git
+- **Secret masking** - sensitive values hidden in output
+- **Multiple output formats** - human, JSON, SARIF for lint
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | `bivvy` / `bivvy run` | Run setup workflow |
+| `bivvy cancel` | Stop a running locked step |
 | `bivvy init` | Initialize configuration |
 | `bivvy add <template>` | Add a template step to configuration |
 | `bivvy status` | Show current status |
@@ -109,11 +110,11 @@ workflows:
 
 ## Documentation
 
-- [Why Bivvy?](docs/why-bivvy.md)
+- [Why Bivvy?](docs/index.md)
 - [Configuration](docs/configuration/index.md)
 - [Templates](docs/templates/index.md)
 - [CLI Reference](docs/commands/index.md)
-- [Guides](docs/SUMMARY.md)
+- [Guides](docs/guides/)
 
 ## Screenshots
 <img width="463" height="302" alt="Screenshot 2026-04-30 at 8 12 04 PM" src="https://github.com/user-attachments/assets/467fcee9-7503-4785-a9d9-57f0839cf991" />

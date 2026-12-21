@@ -35,7 +35,10 @@
 //! 5. Split-file workflows (`.bivvy/workflows/*.yml`)
 //! 6. Local overrides (`.bivvy/config.local.yml`)
 
+pub mod address_refusal;
+pub mod connect_guard;
 pub mod discovery;
+pub mod entry_origin;
 pub mod env_file;
 pub mod env_layer;
 pub mod environment;
@@ -43,7 +46,10 @@ pub mod extends;
 pub mod interpolation;
 pub mod loader;
 pub mod merger;
+pub mod redirect_guard;
 pub mod remote;
+pub mod remote_sources;
+pub mod remote_trust;
 pub mod run_slots;
 pub mod schema;
 pub mod scripts;
@@ -53,7 +59,6 @@ pub mod validator;
 pub mod vars;
 pub mod workflow_resolver;
 
-// Schema re-exports
 pub use run_slots::{
     parse_wait_timeout, ByteSize, DiskFloorConfig, LoadLimitConfig, ResourceLimitAction,
     RunSlotsSettings, SlotWeight, SlotWeightKeyword,
@@ -75,7 +80,6 @@ pub use state::{
     StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
 };
 
-// Workflow resolution re-exports
 pub use workflow_resolver::{
     any_workflow_has_includes, build_workflow_tree, collect_reachable_step_names,
     find_workflow_cycles, resolve_workflow, ResolvedWorkflow, ResolvedWorkflowStep,
@@ -84,38 +88,32 @@ pub use workflow_resolver::{
 
 pub use discovery::{discover_all_workflow_names, Discovery, WorkflowHeader};
 
-// Check type re-exports (new check system)
 pub use crate::checks::{
     BaselineConfig, ChangeKind, Check, CheckOutcome, CheckResult as NewCheckResult, OnChange,
     PresenceKind, SatisfactionCondition, SizeLimit, SnapshotScope, ValidationMode,
 };
 
-// Vars re-exports
 pub use vars::evaluate_vars;
 
 pub use loader::{
     ensure_global_config, find_project_root, load_config, load_config_file, load_config_value,
-    load_for_run, load_for_run_with_resolver, load_for_run_with_trust,
+    load_for_run, load_for_run_unresolved, load_for_run_with_trust,
     load_for_run_with_trust_and_warnings, load_included_workflow_files, load_merged_config,
-    load_merged_config_with_resolver, load_merged_config_with_trust,
+    load_merged_config_unresolved, load_merged_config_with_trust,
     load_merged_config_with_trust_and_warnings, load_project_config, load_single_step_file,
     load_single_workflow_file, parse_config, parse_workflow_file_value,
-    resolve_extends_with_trust_and_warnings, verify_remote_url_trust, ConfigPaths,
+    resolve_extends_with_trust_and_warnings, ConfigPaths,
 };
 
-// Merger re-exports
 pub use merger::{deep_merge, merge_configs};
 
-// Validator re-exports
 pub use validator::{validate, validate_config, ValidationError};
 
-// Interpolation re-exports
 pub use interpolation::{
     extract_variables, has_interpolation, parse_interpolation, resolve_string,
     resolve_string_with_default, InterpolationContext, Segment,
 };
 
-// Environment re-exports
 pub use environment::{
     is_secret, load_env_file, load_env_file_optional, load_system_env, merge_env, SECRET_PATTERNS,
 };
@@ -125,22 +123,21 @@ pub use remote::{
     sanitize_secret, AuthHeader, FetchResult, FetchStatus, RemoteFetcher,
 };
 
-pub use scripts::{
-    validate_script_configs, validate_script_key, MaterializedScripts, ScriptResolver,
-};
+pub use address_refusal::AddressRefusal;
+pub use connect_guard::ConnectRefusal;
+pub use redirect_guard::RedirectRefusal;
+pub use remote_sources::{collect_remote_source_issues, RemoteSourceIssue, RemoteSourceProblem};
+pub use scripts::{validate_script_key, MaterializedScripts, ScriptResolver};
 
-// Extends re-exports
 pub use extends::{validate_extends, ExtendsResolver};
 
-// Trust re-exports
+pub use remote_trust::{RemoteTrust, RemoteUrlKind, TrustSession};
 pub use trust::{TrustPolicy, TrustStore};
 
-// Env layer re-exports
 pub use env_layer::{
     build_yaml_env_stack, build_yaml_env_stack_for_chain, EnvLayer, EnvLayerStack,
 };
 
-// Env file re-exports
 pub use env_file::EnvFileParser;
 
 #[cfg(test)]

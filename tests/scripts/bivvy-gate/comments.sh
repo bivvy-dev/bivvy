@@ -67,7 +67,28 @@ test_rustdoc() {
   expect_output "the four-slash comment is named" "src/lib.rs:.*four slashes"
 }
 
+test_documentation() {
+  new_repo documentation
+  mkdir -p docs/reference config
+  printf 'settings:\n  # Machine-wide run slots\n  parallel: true\n' > docs/reference/x.yml
+  git add docs/reference/x.yml
+  COMMIT_MESSAGE=x expect_status "comments in a staged file under docs/ are skipped" pass comments
+  printf 'settings:\n  # a note\n  parallel: true\n' > config/x.yml
+  git add config/x.yml
+  COMMIT_MESSAGE=x expect_status "comments in a staged YAML file outside docs/ fail" fail comments
+  expect_output "the finding names the YAML file outside docs/" "config/x.yml:2: .*# a note"
+  reset_repo
+  printf 'settings:\n  # a note\n' > notdocs.yml
+  mkdir -p src/docs
+  printf 'pub fn h() {} // nested\n' > src/docs/mod.rs
+  git add notdocs.yml src/docs/mod.rs
+  COMMIT_MESSAGE=x expect_status "only the top-level docs/ folder is skipped" fail comments
+  expect_output "a docs folder below the top level is still checked" "src/docs/mod.rs:1:"
+  expect_output "a file whose name starts with docs is still checked" "notdocs.yml:2:"
+}
+
 test_comments
+test_documentation
 test_multiline_strings
 test_rustdoc
 finish

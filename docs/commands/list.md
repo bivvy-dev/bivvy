@@ -94,8 +94,10 @@ When using `--env ci`, steps restricted to other environments are shown as skipp
 `bivvy list` defaults to a fast **discovery-based** view of your configuration:
 
 - Step names come from `.bivvy/config.yml` plus the filename stems under `.bivvy/steps/`.
-- Workflow names come from `.bivvy/config.yml` plus the filenames under `.bivvy/workflows/`. Each workflow file's `description` and step list are read from a lightweight header — the file is not fully parsed against the schema.
-- `~/.bivvy/`, remote `extends:` URLs, and `.bivvy/config.local.yml` are not loaded.
+- Workflow names come from `.bivvy/config.yml` plus the filenames under `.bivvy/workflows/`. Bivvy reads only each workflow file's `description` and step list, and does not check the rest of the file.
+- `~/.bivvy/` and `.bivvy/config.local.yml` are not loaded.
+
+If `.bivvy/config.yml` has an `extends:` list, Bivvy loads the full merged configuration instead, as with `--all`. That includes the remote configs, `~/.bivvy/`, and `.bivvy/config.local.yml`. You approve each new remote URL the first time, as with `bivvy run`. With `--json`, or when no one can answer the question, an unapproved URL stops the command with exit code `2`. Answering "no" also stops it with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
 
 Pass `--all` to opt into the full merged view: every file the loader can find is parsed and merged together, exactly like `bivvy run` sees it. Use this when you want to inspect the final merged result, including overrides from `config.local.yml` or user-global config.
 
@@ -128,6 +130,8 @@ Each workflow shows:
       │   └── test-cli
       └── lint
 ```
+
+If an included workflow is missing or forms a loop, its line ends with `(unknown)` or `(cycle)`. In `--json` output, that entry has `"unknown": true` or `"cycle": true`. Run `bivvy lint` to see the details.
 
 ### JSON Output
 

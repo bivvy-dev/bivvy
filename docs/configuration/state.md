@@ -7,7 +7,7 @@ Bivvy tracks execution state to enable smart re-runs, skip completed steps, and 
 When you run Bivvy, it:
 
 1. Identifies your project using a hash of the path and git remote
-2. Loads any existing state from `~/.bivvy/projects/{hash}/`
+2. Loads any existing state from `~/.bivvy/projects/{hash}/` (or `~/.bivvy/repos/{hash}/` in tree mode)
 3. Tracks which steps run, skip, or fail
 4. Saves per-step state after each workflow execution
 5. Appends a structured event log of the run to `~/.bivvy/logs/`
@@ -23,7 +23,9 @@ This produces a stable hash used as the state directory name, ensuring state per
 
 ## Shared Baselines and Worktree Diffs (`mode: tree`)
 
-If you work across many git worktrees of the same repository, per-folder state treats every worktree as a brand new project. Enable tree-keyed state to share step baselines and passing results across all worktrees of a repository:
+If you work across many git worktrees of the same repository, per-folder state treats every worktree as a brand new project. A worktree is an extra checkout of the same repository in another folder.
+
+To share step results across every worktree of a repository, set `settings.state.mode` to `tree`:
 
 ```yaml
 settings:
@@ -50,14 +52,24 @@ steps:
 
 When `settings.state.mode` is `tree`:
 
-1. **Shared baseline:** Each clean passing run on `baseline_branch` (default `main`) records that tree as the shared baseline for the repository, step, platform, and settings hash.
-2. **Per-worktree diff:** In any worktree of the repository, Bivvy compares the current tree against the shared baseline. If no changed file matches the step's `input_files` globs, the step counts as passed without running.
-3. **Changed inputs:** If the diff touches any configured `input_files` glob (or if no `input_files` are configured and any file differs), the step runs and records its outcome for that exact tree.
-4. **Exact-tree and matching-input reuse:** If a worktree matches an exact tree that already passed, or matches the exact input fingerprint of an earlier pass for that step's `input_files`, Bivvy reuses the pass without re-running when `reuse_recorded_result` is enabled (the default in `tree` mode).
+1. **Shared baseline:** Each clean passing run on `baseline_branch` (default `main`) records your files at that point as the shared baseline for the step. A baseline is kept separately for each platform and for each version of the step's settings (its command, hooks, YAML environment variables, `env_file` path, `requires_sudo`, and `input_files`).
+2. **Per-worktree comparison:** In any worktree of the repository, Bivvy compares your current files against the shared baseline. If no changed file matches the step's `input_files` patterns, the step counts as passed without running.
+3. **Changed inputs:** If a changed file matches the step's `input_files` (or if no `input_files` are configured and any file differs), the step runs and records its outcome for exactly those files.
+4. **Reusing earlier passes:** If an earlier run passed on exactly the same files, or on the same contents in the step's `input_files`, Bivvy reuses the pass without re-running when `reuse_recorded_result` is enabled (the default in `tree` mode).
 5. **Failures never pass:** Failed runs are recorded as failures, never treated as passes, and never update the shared baseline.
 6. **Cross-run gates:** Steps with `requires_passed` verify each named prerequisite against these recorded results on every run, including `--only`, and refuse to run until every required step has passed on its current inputs.
 
-State for tree-mode repositories is stored once per repository under `~/.bivvy/repos/{repo_hash}/` instead of creating a separate folder under `~/.bivvy/projects/` for each worktree. Repositories that do not opt in keep using per-folder state under `~/.bivvy/projects/`. When an existing repository opts in, Bivvy migrates its prior `state.yml` and `preferences.yml` into `~/.bivvy/repos/{repo_hash}/` without deleting the original files.
+### What counts as your files
+
+Bivvy looks at every file in your working copy, including uncommitted and untracked files. Files ignored by `.gitignore` never count, so changing them never makes a step run again.
+
+A run is "clean on the baseline branch" when you have no uncommitted or untracked changes and you are on `baseline_branch`. A detached checkout also counts when it is at the same commit as your local `baseline_branch`, or at `origin/<baseline_branch>` when there is no local branch with that name, as in most CI systems.
+
+### Where tree mode stores state
+
+State for tree-mode repositories is stored once per repository under `~/.bivvy/repos/{repo_hash}/` instead of creating a separate folder under `~/.bivvy/projects/` for each worktree. Repositories that do not opt in keep using per-folder state under `~/.bivvy/projects/`.
+
+The first time you run in tree mode, Bivvy copies `state.yml` and `preferences.yml` from the worktree you run in. The original files are kept.
 
 ## Step State
 
@@ -147,6 +159,9 @@ template_sources:
 | Project Index | `~/.bivvy/projects/index.yml` |
 | Run event logs | `~/.bivvy/logs/*.jsonl` |
 | Change-detection snapshots | `~/.bivvy/projects/{hash}/snapshots/` |
+| Per-step state (tree mode) | `~/.bivvy/repos/{hash}/state.yml` |
+| Preferences (tree mode) | `~/.bivvy/repos/{hash}/preferences.yml` |
+| Recorded results (tree mode) | `~/.bivvy/repos/{hash}/results.json` |
 
 ## Log Retention and Pruning
 
@@ -218,14 +233,16 @@ re-evaluated from scratch on the next run:
 bivvy run --fresh
 ```
 
-Note that `--fresh` resets state but does not bypass `check:` blocks —
-if a check still passes, the step is still skipped. To also bypass
+Note that `--fresh` resets state but does not bypass `check:` blocks.
+If a check still passes, the step is still skipped. To also bypass
 checks and force every step in the workflow to run, combine `--fresh`
 with `--force-all`:
 
 ```bash
 bivvy run --fresh --force-all
 ```
+
+With `settings.state.mode: tree`, `--fresh` also ignores recorded results, so every step without a passing `check` runs again and records its new result. `requires_passed` still applies.
 
 To force only specific steps to re-run regardless of their checks:
 
