@@ -1,0 +1,33 @@
+---
+source: tests/system/system_config_tests.rs
+expression: body
+---
+app_name: MultiWorkflow
+settings:
+  auto_update: true
+steps:
+  build:
+    command: rustc --version
+  deploy:
+    command: git --version
+    depends_on:
+    - test
+  test:
+    command: cargo fmt --version
+    depends_on:
+    - build
+workflows:
+  default:
+    steps:
+    - build
+    - test
+  quick:
+    description: Quick check
+    steps:
+    - build
+  release:
+    description: Full release pipeline
+    steps:
+    - build
+    - test
+    - deploy

@@ -9,20 +9,14 @@
 //! spawned binary will read from.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use assert_cmd::cargo::cargo_bin;
 use bivvy::cache::CacheStore;
 use expectrl::Session;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use system::helpers::*;
 use tempfile::TempDir;
-
-// ─────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────
 
 /// Compute the cache directory that a child `bivvy` process will use when
 /// spawned with the given `HOME` and `XDG_CACHE_HOME` set to `home`.
@@ -30,12 +24,6 @@ use tempfile::TempDir;
 /// This mirrors `bivvy::cache::default_cache_dir()` on both macOS and
 /// Linux so tests can seed entries the binary will actually read.
 fn isolated_cache_dir(home: &Path) -> PathBuf {
-    // On macOS `dirs::cache_dir()` returns `$HOME/Library/Caches`; on Linux
-    // it reads `$XDG_CACHE_HOME` first, falling back to `$HOME/.cache`.
-    // We set both env vars in `spawn_cache_isolated`, and since
-    // `XDG_CACHE_HOME` takes precedence on Linux, we use it as the base
-    // there.  On macOS `XDG_CACHE_HOME` is ignored, so we use
-    // `Library/Caches` directly.
     #[cfg(target_os = "macos")]
     {
         home.join("Library")
@@ -67,10 +55,7 @@ fn spawn_cache_isolated(args: &[&str], home: &Path) -> Session {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     cmd.env("HOME", home);
-    // On Linux, `dirs::cache_dir()` honours XDG_CACHE_HOME first. Point it
-    // directly at the temp home so Linux tests are as isolated as macOS.
     cmd.env("XDG_CACHE_HOME", home);
-    // Clear anything that could leak the real user's cache.
     cmd.env_remove("XDG_DATA_HOME");
     let mut session = Session::spawn(cmd).expect("Failed to spawn bivvy");
     session.set_expect_timeout(Some(Duration::from_secs(30)));
@@ -97,10 +82,6 @@ fn run_cache_isolated(args: &[&str], home: &Path) -> (String, String, i32) {
     (stdout, stderr, code)
 }
 
-// =====================================================================
-// HAPPY PATH — cache stats (empty)
-// =====================================================================
-
 /// `cache stats` on an empty isolated cache prints the header, every
 /// documented field with zero values, a location line, and exits 0.
 #[test]
@@ -108,7 +89,6 @@ fn cache_stats_empty_shows_all_fields_and_exits_zero() {
     let home = TempDir::new().unwrap();
     let mut s = spawn_cache_isolated(&["cache", "stats"], home.path());
 
-    // Full strings as emitted by `show_stats` in src/cli/commands/cache.rs.
     s.expect("Cache Statistics:").unwrap();
     s.expect("  Total entries: 0").unwrap();
     s.expect("  Fresh: 0").unwrap();
@@ -119,17 +99,12 @@ fn cache_stats_empty_shows_all_fields_and_exits_zero() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HAPPY PATH — cache stats (seeded)
-// =====================================================================
-
 /// `cache stats` on a cache seeded with one fresh and one expired entry
 /// reports both correctly, reports the combined byte total, and exits 0.
 #[test]
 fn cache_stats_with_fresh_and_expired_entries() {
     let home = TempDir::new().unwrap();
 
-    // Seed: one fresh (TTL 3600), one expired (TTL 0).
     let store = isolated_store(home.path());
     store
         .store("http:https://example.com", "rust-fresh", "12345", 3600)
@@ -144,16 +119,11 @@ fn cache_stats_with_fresh_and_expired_entries() {
     s.expect("  Total entries: 2").unwrap();
     s.expect("  Fresh: 1").unwrap();
     s.expect("  Expired: 1").unwrap();
-    // 5 + 3 = 8 bytes.
     s.expect("  Total size: 8 bytes").unwrap();
     s.expect("  Location: ").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HAPPY PATH — cache list (empty)
-// =====================================================================
 
 /// `cache list` on an empty cache prints the empty message and exits 0.
 #[test]
@@ -199,10 +169,6 @@ fn cache_list_verbose_and_json_empty_exits_zero() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HAPPY PATH — cache list (seeded)
-// =====================================================================
-
 /// `cache list` on a seeded cache prints one entry-count header line per
 /// template and the fresh/expired status for each.
 #[test]
@@ -218,14 +184,19 @@ fn cache_list_shows_seeded_entries_with_status() {
 
     let mut s = spawn_cache_isolated(&["cache", "list"], home.path());
 
-    s.expect("2 cached entries:").unwrap();
-    // Full non-verbose line format from src/cli/commands/cache.rs:
-    //     "  {template_name} [{status}] {ttl}"
-    // cargo-setup was seeded with 3600 s TTL so it is fresh; git-hooks with
-    // 0 s TTL so it is expired and its ttl_str is literally "expired".
-    s.expect("  cargo-setup [fresh] ").unwrap();
-    s.expect("  git-hooks [expired] expired").unwrap();
-    s.expect(expectrl::Eof).unwrap();
+    let text = read_to_eof(&mut s);
+    assert!(
+        text.contains("2 cached entries:"),
+        "Expected count header, got:\n{text}"
+    );
+    assert!(
+        text.contains("  cargo-setup [fresh] "),
+        "Expected fresh cargo-setup entry, got:\n{text}"
+    );
+    assert!(
+        text.contains("  git-hooks [expired] expired"),
+        "Expected expired git-hooks entry, got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -242,12 +213,8 @@ fn cache_list_verbose_shows_all_fields_for_seeded_entry() {
     let mut s = spawn_cache_isolated(&["cache", "list", "--verbose"], home.path());
 
     s.expect("1 cached entries:").unwrap();
-    // Verbose format from src/cli/commands/cache.rs:
-    //     "  {template_name} ({source_id})"
-    //     "    Status: {status}"
-    //     "    TTL: {ttl_str}"
-    //     "    Size: {size_bytes} bytes"
-    s.expect("  rust-toolchain (http:https://example.com)").unwrap();
+    s.expect("  rust-toolchain (http:https://example.com)")
+        .unwrap();
     s.expect("    Status: fresh").unwrap();
     s.expect("    TTL: ").unwrap();
     s.expect("    Size: 5 bytes").unwrap();
@@ -269,15 +236,13 @@ fn cache_list_json_output_is_parseable_and_correct() {
         .store("http:https://example.com", "beta", "bbbbb", 3600)
         .unwrap();
 
-    // Use non-PTY capture so we get clean stdout for JSON parsing.
-    let (stdout, _stderr, code) =
-        run_cache_isolated(&["cache", "list", "--json"], home.path());
+    let (stdout, _stderr, code) = run_cache_isolated(&["cache", "list", "--json"], home.path());
     assert_eq!(code, 0, "cache list --json should exit 0, stdout: {stdout}");
 
-    // Locate the JSON array in stdout (ui.message prefixes may add no
-    // content but trailing newline is fine).
     let start = stdout.find('[').expect("JSON array not found in stdout");
-    let end = stdout.rfind(']').expect("JSON array end not found in stdout");
+    let end = stdout
+        .rfind(']')
+        .expect("JSON array end not found in stdout");
     let json_slice = &stdout[start..=end];
     let parsed: serde_json::Value =
         serde_json::from_str(json_slice).expect("list --json must emit valid JSON");
@@ -285,14 +250,15 @@ fn cache_list_json_output_is_parseable_and_correct() {
     let arr = parsed.as_array().expect("JSON root must be an array");
     assert_eq!(arr.len(), 2, "expected exactly 2 entries");
 
-    // Every entry must carry these documented fields.
     for entry in arr {
         assert!(entry.get("source_id").is_some(), "missing source_id");
-        assert!(entry.get("template_name").is_some(), "missing template_name");
+        assert!(
+            entry.get("template_name").is_some(),
+            "missing template_name"
+        );
         assert!(entry.get("metadata").is_some(), "missing metadata block");
     }
 
-    // Template names must match what we seeded.
     let names: Vec<&str> = arr
         .iter()
         .map(|e| e["template_name"].as_str().unwrap())
@@ -300,10 +266,6 @@ fn cache_list_json_output_is_parseable_and_correct() {
     assert!(names.contains(&"alpha"));
     assert!(names.contains(&"beta"));
 }
-
-// =====================================================================
-// HAPPY PATH — cache clear
-// =====================================================================
 
 /// `cache clear --expired` on an empty cache reports 0 cleared entries
 /// and exits 0.
@@ -335,7 +297,6 @@ fn cache_clear_expired_removes_only_expired() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect directly through the seeded store.
     let remaining = store.list().unwrap();
     assert_eq!(remaining.len(), 1, "only fresh entry should remain");
     assert_eq!(remaining[0].template_name, "keep-me");
@@ -387,7 +348,6 @@ fn cache_clear_force_wipes_seeded_cache() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Side effect: store should be empty.
     let remaining = store.list().unwrap();
     assert!(
         remaining.is_empty(),
@@ -395,23 +355,17 @@ fn cache_clear_force_wipes_seeded_cache() {
     );
 }
 
-// =====================================================================
-// HAPPY PATH — sequential / multi-phase
-// =====================================================================
-
 /// After clearing expired on an empty cache, stats still report zero.
 /// This verifies both phases independently (clear, then stats).
 #[test]
 fn cache_stats_after_clear_expired_shows_zero() {
     let home = TempDir::new().unwrap();
 
-    // Phase 1: clear --expired
     let mut s = spawn_cache_isolated(&["cache", "clear", "--expired"], home.path());
     s.expect("Cleared 0 expired entries").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Phase 2: stats should still show zeros
     let mut s = spawn_cache_isolated(&["cache", "stats"], home.path());
     s.expect("Cache Statistics:").unwrap();
     s.expect("  Total entries: 0").unwrap();
@@ -436,7 +390,6 @@ fn cache_full_lifecycle_on_seeded_cache() {
         .store("http:https://example.com", "lifecycle-b", "yyyy", 3600)
         .unwrap();
 
-    // 1. Stats: 2 entries, 6 bytes
     let mut s = spawn_cache_isolated(&["cache", "stats"], home.path());
     s.expect("Cache Statistics:").unwrap();
     s.expect("  Total entries: 2").unwrap();
@@ -447,37 +400,24 @@ fn cache_full_lifecycle_on_seeded_cache() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // 2. Force clear
     let mut s = spawn_cache_isolated(&["cache", "clear", "--force"], home.path());
     s.expect("Cleared 2 entries").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // 3. List should report empty
     let mut s = spawn_cache_isolated(&["cache", "list"], home.path());
     s.expect("Cache is empty").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // 4. Side effect verified via the store.
     assert!(store.list().unwrap().is_empty());
 }
-
-// =====================================================================
-// HELP — snapshot-based regression protection
-// =====================================================================
-//
-// `system_global_tests.rs` already snapshots `bivvy cache --help`.  Here
-// we cover each subcommand's help independently so renaming a flag or
-// changing a description is caught.  NOTE: these snapshots are written
-// but not generated by this audit — run `cargo insta test` to accept.
 
 /// Snapshot of `bivvy cache list --help`.
 #[test]
 fn cache_list_help_snapshot() {
     let home = TempDir::new().unwrap();
-    let (stdout, _stderr, code) =
-        run_cache_isolated(&["cache", "list", "--help"], home.path());
+    let (stdout, _stderr, code) = run_cache_isolated(&["cache", "list", "--help"], home.path());
     assert_eq!(code, 0, "cache list --help should exit 0");
     insta::assert_snapshot!("cache_list_help", stdout);
 }
@@ -486,8 +426,7 @@ fn cache_list_help_snapshot() {
 #[test]
 fn cache_clear_help_snapshot() {
     let home = TempDir::new().unwrap();
-    let (stdout, _stderr, code) =
-        run_cache_isolated(&["cache", "clear", "--help"], home.path());
+    let (stdout, _stderr, code) = run_cache_isolated(&["cache", "clear", "--help"], home.path());
     assert_eq!(code, 0, "cache clear --help should exit 0");
     insta::assert_snapshot!("cache_clear_help", stdout);
 }
@@ -496,15 +435,10 @@ fn cache_clear_help_snapshot() {
 #[test]
 fn cache_stats_help_snapshot() {
     let home = TempDir::new().unwrap();
-    let (stdout, _stderr, code) =
-        run_cache_isolated(&["cache", "stats", "--help"], home.path());
+    let (stdout, _stderr, code) = run_cache_isolated(&["cache", "stats", "--help"], home.path());
     assert_eq!(code, 0, "cache stats --help should exit 0");
     insta::assert_snapshot!("cache_stats_help", stdout);
 }
-
-// =====================================================================
-// SAD PATH — error conditions
-// =====================================================================
 
 /// `bivvy cache` with no subcommand is an arg-parsing error: clap
 /// prints a Usage message to stderr and exits with code 2.  The full
@@ -549,8 +483,7 @@ fn cache_unknown_subcommand_is_usage_error_with_exit_2() {
 #[test]
 fn cache_list_unknown_flag_is_usage_error_with_exit_2() {
     let home = TempDir::new().unwrap();
-    let (stdout, stderr, code) =
-        run_cache_isolated(&["cache", "list", "--nope"], home.path());
+    let (stdout, stderr, code) = run_cache_isolated(&["cache", "list", "--nope"], home.path());
 
     assert_eq!(
         code, 2,
@@ -561,4 +494,46 @@ fn cache_list_unknown_flag_is_usage_error_with_exit_2() {
         "clap usage errors should write to stderr only, got stdout: {stdout}"
     );
     insta::assert_snapshot!("cache_list_unknown_flag_stderr", stderr);
+}
+
+/// Bare `cache clear` on a populated cache prompts and declining cancels without clearing.
+#[test]
+fn cache_clear_bare_populated_decline_cancels() {
+    let home = TempDir::new().unwrap();
+    let store = isolated_store(home.path());
+    store
+        .store("http:https://example.com", "one", "x", 3600)
+        .unwrap();
+    store
+        .store("http:https://example.com", "two", "y", 3600)
+        .unwrap();
+
+    let mut s = spawn_cache_isolated(&["cache", "clear"], home.path());
+    wait_and_answer(&s, "Clear 2 cached entries?", KEY_N, "Decline clear prompt");
+    wait_for(&s, "Cancelled", "Should print Cancelled after declining");
+    s.expect(expectrl::Eof).unwrap();
+    assert_exit_code(&s, 0);
+
+    assert_eq!(store.list().unwrap().len(), 2);
+}
+
+/// Bare `cache clear` on a populated cache prompts and accepting clears all entries.
+#[test]
+fn cache_clear_bare_populated_accept_clears() {
+    let home = TempDir::new().unwrap();
+    let store = isolated_store(home.path());
+    store
+        .store("http:https://example.com", "one", "x", 3600)
+        .unwrap();
+    store
+        .store("http:https://example.com", "two", "y", 3600)
+        .unwrap();
+
+    let mut s = spawn_cache_isolated(&["cache", "clear"], home.path());
+    wait_and_answer(&s, "Clear 2 cached entries?", KEY_Y, "Accept clear prompt");
+    wait_for(&s, "Cleared 2 entries", "Should print Cleared 2 entries");
+    s.expect(expectrl::Eof).unwrap();
+    assert_exit_code(&s, 0);
+
+    assert!(store.list().unwrap().is_empty());
 }

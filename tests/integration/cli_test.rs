@@ -1,6 +1,4 @@
 //! Integration tests for CLI argument parsing.
-// The cargo_bin function is marked deprecated in favor of cargo_bin! macro,
-// but both work correctly. Suppressing until assert_cmd stabilizes the new API.
 #![allow(deprecated)]
 
 use assert_cmd::cargo::cargo_bin;
@@ -36,7 +34,9 @@ fn cli_no_args_runs_default() -> Result<(), Box<dyn std::error::Error>> {
     cmd.current_dir(temp.path());
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Setup complete!"));
+        .stdout(predicate::str::contains("default workflow"))
+        .stdout(predicate::str::contains("hello"))
+        .stdout(predicate::str::contains("1 run · 0 skipped"));
     Ok(())
 }
 
@@ -80,7 +80,9 @@ fn cli_run_accepts_workflow_flag() -> Result<(), Box<dyn std::error::Error>> {
     cmd.args(["run", "--workflow", "custom", "--dry-run"]);
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Setup complete!"));
+        .stdout(predicate::str::contains("custom workflow"))
+        .stdout(predicate::str::contains("dry-run mode"))
+        .stdout(predicate::str::contains("1 run · 0 skipped"));
     Ok(())
 }
 
@@ -154,7 +156,8 @@ fn cli_lint_validates_config() -> Result<(), Box<dyn std::error::Error>> {
     cmd.arg("lint");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Configuration is valid!"));
+        .stdout(predicate::str::contains("Steps:      1 defined"))
+        .stdout(predicate::str::contains("Errors:     0"));
     Ok(())
 }
 
@@ -183,8 +186,6 @@ fn cli_debug_enables_logging() -> Result<(), Box<dyn std::error::Error>> {
     cmd.assert().success();
     Ok(())
 }
-
-// --- Environment integration tests ---
 
 const ENV_CONFIG: &str = r#"
 app_name: EnvTest
@@ -220,7 +221,6 @@ workflows:
 
 #[test]
 fn cli_run_env_flag_filters_only_environments() -> Result<(), Box<dyn std::error::Error>> {
-    // With --env development, ci_only should be skipped and dev_only should run
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -234,7 +234,6 @@ fn cli_run_env_flag_filters_only_environments() -> Result<(), Box<dyn std::error
 
 #[test]
 fn cli_run_env_ci_skips_dev_only_steps() -> Result<(), Box<dyn std::error::Error>> {
-    // With --env ci, dev_only should be skipped and ci_only should run
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -248,8 +247,6 @@ fn cli_run_env_ci_skips_dev_only_steps() -> Result<(), Box<dyn std::error::Error
 
 #[test]
 fn cli_run_env_staging_uses_default_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    // With --env staging, the staging default_workflow should be used
-    // (staging workflow has: [always, with_env_override])
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -262,7 +259,6 @@ fn cli_run_env_staging_uses_default_workflow() -> Result<(), Box<dyn std::error:
 
 #[test]
 fn cli_run_env_explicit_workflow_overrides_default() -> Result<(), Box<dyn std::error::Error>> {
-    // --workflow default should override the staging environment's default_workflow
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -275,7 +271,6 @@ fn cli_run_env_explicit_workflow_overrides_default() -> Result<(), Box<dyn std::
 
 #[test]
 fn cli_run_env_unknown_warns() -> Result<(), Box<dyn std::error::Error>> {
-    // Using an unknown environment should produce a warning
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -312,7 +307,6 @@ fn cli_list_with_env_flag() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn cli_dry_run_with_env_shows_filtered_steps() -> Result<(), Box<dyn std::error::Error>> {
-    // In dry-run + --env ci, dev_only should appear as skipped
     let temp = setup_project(ENV_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
@@ -322,8 +316,6 @@ fn cli_dry_run_with_env_shows_filtered_steps() -> Result<(), Box<dyn std::error:
         .stdout(predicate::str::contains("ci_only"));
     Ok(())
 }
-
-// --- Templates command tests ---
 
 #[test]
 fn cli_templates_lists_available() -> Result<(), Box<dyn std::error::Error>> {
@@ -362,9 +354,7 @@ fn cli_templates_filter_by_category_excludes_others() -> Result<(), Box<dyn std:
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
 
-    // Ruby templates should be present
     assert!(stdout.contains("bundle-install"));
-    // Non-ruby templates should be absent
     assert!(!stdout.contains("yarn-install"));
     assert!(!stdout.contains("cargo-build"));
     assert!(!stdout.contains("pip"));
@@ -392,8 +382,6 @@ fn cli_templates_help() -> Result<(), Box<dyn std::error::Error>> {
         .stdout(predicate::str::contains("available templates"));
     Ok(())
 }
-
-// --- Add command tests ---
 
 #[test]
 fn cli_add_appends_step() -> Result<(), Box<dyn std::error::Error>> {
@@ -437,7 +425,6 @@ fn cli_add_no_workflow() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = fs::read_to_string(temp.path().join(".bivvy/config.yml"))?;
     assert!(config.contains("template: bundle-install"));
-    // Workflow should not include bundle-install
     assert!(!config.contains("steps: [hello, bundle-install]"));
     Ok(())
 }
@@ -472,7 +459,6 @@ fn cli_add_fails_for_duplicate_step() -> Result<(), Box<dyn std::error::Error>> 
     cmd.args(["add", "bundle-install"]);
     cmd.assert().success();
 
-    // Adding again should fail
     let mut cmd2 = Command::new(cargo_bin("bivvy"));
     cmd2.current_dir(temp.path());
     cmd2.args(["add", "bundle-install"]);
@@ -502,7 +488,6 @@ workflows:
     cmd.assert().success();
 
     let new_config = fs::read_to_string(temp.path().join(".bivvy/config.yml"))?;
-    // bundle-install should appear between install and build in the workflow
     assert!(new_config.contains("steps: [install, bundle-install, build]"));
     Ok(())
 }
@@ -527,9 +512,7 @@ workflows:
     cmd.assert().success();
 
     let new_config = fs::read_to_string(temp.path().join(".bivvy/config.yml"))?;
-    // bundle-install should be added to the ci workflow
     assert!(new_config.contains("steps: [hello, bundle-install]"));
-    // The default workflow should remain unchanged
     assert!(new_config.contains("steps: [hello]\n"));
     Ok(())
 }

@@ -1,0 +1,15 @@
+---
+source: tests/system/system_list_tests.rs
+expression: text
+---
+  Environment: staging (--env flag)
+
+  Steps:
+    prod_only (skipped in staging)
+    setup — cargo --version
+      Setup
+    staging_only — git log --oneline -1
+      Staging deploy
+
+  Workflows:
+    default: setup → staging_only → prod_only

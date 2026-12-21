@@ -183,6 +183,10 @@ fn set_auto_update(ui: &mut dyn OutputWriter, enabled: bool) -> Result<CommandRe
         serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
     };
 
+    if value.is_null() {
+        value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+
     let mapping = value.as_mapping_mut().ok_or_else(|| {
         crate::error::BivvyError::Other(anyhow::anyhow!("System config is not a YAML mapping"))
     })?;

@@ -1031,3 +1031,36 @@ fn update_command_suppresses_trailing_notice_and_background_spawn() {
         "background update should not have been spawned after `bivvy update --check`"
     );
 }
+
+#[test]
+fn update_enable_auto_update_handles_null_system_config() {
+    for initial_yaml in ["# Default Bivvy global configuration\n", "~\n", ""] {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let config_dir = home.path().join(".bivvy");
+        fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.yml");
+        fs::write(&config_path, initial_yaml).unwrap();
+
+        let output = update_cmd(&bivvy_binary_path(), project.path(), home.path())
+            .args(["update", "--enable-auto-update"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+
+        let text = combined_output(&output);
+        assert!(
+            text.contains("Automatic background updates enabled."),
+            "initial {initial_yaml:?} got:\n{text}"
+        );
+
+        let updated = fs::read_to_string(&config_path).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed["settings"]["auto_update"].as_bool(),
+            Some(true),
+            "initial {initial_yaml:?} wrote:\n{updated}"
+        );
+    }
+}

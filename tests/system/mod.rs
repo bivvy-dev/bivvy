@@ -1,10 +1,26 @@
-//! Shared test helpers for system-level PTY tests.
-//!
-//! Import this module from any `tests/system_*_tests.rs` file with:
-//! ```ignore
-//! mod system;
-//! use system::helpers::*;
-//! ```
+//! PTY-based system tests for bivvy CLI commands.
 
 #[allow(dead_code)]
 pub mod helpers;
+
+mod system_add_tests;
+mod system_cache_tests;
+mod system_change_detection_tests;
+mod system_command_tests;
+mod system_completions_tests;
+mod system_config_features;
+mod system_config_tests;
+mod system_feedback_tests;
+mod system_global_tests;
+mod system_history_tests;
+mod system_init_tests;
+mod system_last_tests;
+mod system_lint_tests;
+mod system_list_tests;
+mod system_run_flags;
+mod system_run_realistic;
+mod system_run_tests;
+mod system_snapshot_tests;
+mod system_status_tests;
+mod system_templates_tests;
+mod system_update_tests;

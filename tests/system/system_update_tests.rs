@@ -4,13 +4,7 @@
 //! display, and error handling.
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
-
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
+use super::helpers::*;
 
 /// Bare `update` command shows version or checking message.
 #[test]
@@ -19,8 +13,12 @@ fn update_bare_command() {
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("version") || text.contains("Version") || text.contains("update")
-            || text.contains("Update") || text.contains("Checking") || text.contains("bivvy"),
+        text.contains("version")
+            || text.contains("Version")
+            || text.contains("update")
+            || text.contains("Update")
+            || text.contains("Checking")
+            || text.contains("bivvy"),
         "Bare update should show version or update info, got: {}",
         &text[..text.len().min(300)]
     );
@@ -33,8 +31,11 @@ fn update_check_flag() {
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("version") || text.contains("Version") || text.contains("up to date")
-            || text.contains("bivvy") || text.contains("Checking"),
+        text.contains("version")
+            || text.contains("Version")
+            || text.contains("up to date")
+            || text.contains("bivvy")
+            || text.contains("Checking"),
         "Check should show version info, got: {}",
         &text[..text.len().min(300)]
     );
@@ -43,29 +44,35 @@ fn update_check_flag() {
 /// Auto-update enable flag is accepted.
 #[test]
 fn update_enable_auto_update() {
-    let mut s = spawn_bivvy_global(&["update", "--enable-auto-update"]);
+    let home = tempfile::TempDir::new().unwrap();
+    let mut s = spawn_bivvy_with_home(&["update", "--enable-auto-update"], home.path());
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("auto-update") || text.contains("enabled") || text.contains("Auto")
-            || text.contains("update"),
-        "Enable auto-update should be accepted, got: {}",
+        text.contains("Automatic background updates enabled."),
+        "Enable auto-update should confirm enabling, got: {}",
         &text[..text.len().min(300)]
     );
+    assert_exit_code(&s, 0);
+    let config = std::fs::read_to_string(home.path().join(".bivvy/config.yml")).unwrap();
+    assert!(config.contains("auto_update: true"));
 }
 
 /// Auto-update disable flag is accepted.
 #[test]
 fn update_disable_auto_update() {
-    let mut s = spawn_bivvy_global(&["update", "--disable-auto-update"]);
+    let home = tempfile::TempDir::new().unwrap();
+    let mut s = spawn_bivvy_with_home(&["update", "--disable-auto-update"], home.path());
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("auto-update") || text.contains("disabled") || text.contains("Auto")
-            || text.contains("update"),
-        "Disable auto-update should be accepted, got: {}",
+        text.contains("Automatic background updates disabled."),
+        "Disable auto-update should confirm disabling, got: {}",
         &text[..text.len().min(300)]
     );
+    assert_exit_code(&s, 0);
+    let config = std::fs::read_to_string(home.path().join(".bivvy/config.yml")).unwrap();
+    assert!(config.contains("auto_update: false"));
 }
 
 /// CI environment skips interactive update.
@@ -74,10 +81,13 @@ fn update_ci_environment_skips() {
     let mut s = spawn_bivvy_global(&["update"]);
 
     let text = read_to_eof(&mut s);
-    // In CI, update should still work (may skip interactive parts)
     assert!(
-        text.contains("version") || text.contains("Version") || text.contains("update")
-            || text.contains("Update") || text.contains("Checking") || text.contains("bivvy"),
+        text.contains("version")
+            || text.contains("Version")
+            || text.contains("update")
+            || text.contains("Update")
+            || text.contains("Checking")
+            || text.contains("bivvy"),
         "Update in CI should show version or update info, got: {}",
         &text[..text.len().min(300)]
     );
@@ -89,17 +99,12 @@ fn update_shows_version_info() {
     let mut s = spawn_bivvy_global(&["update", "--check"]);
 
     let text = read_to_eof(&mut s);
-    // Should contain version-like info
     assert!(
         text.contains('.') || text.contains("version") || text.contains("bivvy"),
         "Should show version info, got: {}",
         &text[..text.len().min(300)]
     );
 }
-
-// =====================================================================
-// HELP
-// =====================================================================
 
 /// --help shows all expected flags.
 #[test]
@@ -108,7 +113,8 @@ fn update_help() {
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("Check for and install updates") || text.contains("update")
+        text.contains("Check for and install updates")
+            || text.contains("update")
             || text.contains("Update"),
         "Help should mention update, got: {}",
         &text[..text.len().min(300)]
@@ -130,10 +136,6 @@ fn update_help() {
     );
 }
 
-// =====================================================================
-// EXIT CODES
-// =====================================================================
-
 /// --help exits with code 0.
 #[test]
 fn update_help_exit_code_zero() {
@@ -148,10 +150,6 @@ fn update_help_exit_code_zero() {
     assert!(status.success(), "Help should exit with code 0");
 }
 
-// =====================================================================
-// SAD PATH
-// =====================================================================
-
 /// Unknown flags are rejected.
 #[test]
 fn update_unknown_flag() {
@@ -159,7 +157,9 @@ fn update_unknown_flag() {
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("error") || text.contains("unexpected") || text.contains("unrecognized")
+        text.contains("error")
+            || text.contains("unexpected")
+            || text.contains("unrecognized")
             || text.contains("frobnicate"),
         "Unknown flag should show error, got: {}",
         &text[..text.len().min(300)]

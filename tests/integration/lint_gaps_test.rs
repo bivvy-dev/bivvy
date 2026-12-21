@@ -18,8 +18,6 @@ fn setup_project(config: &str) -> TempDir {
     temp
 }
 
-// --- No config ---
-
 #[test]
 fn lint_no_config_fails() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -31,8 +29,6 @@ fn lint_no_config_fails() -> Result<(), Box<dyn std::error::Error>> {
         .stderr(predicate::str::contains("No configuration found"));
     Ok(())
 }
-
-// --- Invalid YAML ---
 
 #[test]
 fn lint_bad_yaml_fails() -> Result<(), Box<dyn std::error::Error>> {
@@ -50,8 +46,6 @@ fn lint_bad_yaml_fails() -> Result<(), Box<dyn std::error::Error>> {
     cmd.assert().failure();
     Ok(())
 }
-
-// --- Circular dependency detection ---
 
 #[test]
 fn lint_circular_dependency_fails() -> Result<(), Box<dyn std::error::Error>> {
@@ -72,15 +66,11 @@ workflows:
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
     cmd.arg("lint");
-    cmd.assert().failure().stderr(
-        predicate::str::contains("circular")
-            .or(predicate::str::contains("Circular"))
-            .or(predicate::str::contains("error")),
-    );
+    cmd.assert().failure().stdout(predicate::str::contains(
+        "error[circular-dependency]: Circular dependency detected",
+    ));
     Ok(())
 }
-
-// --- Self-dependency ---
 
 #[test]
 fn lint_self_dependency_fails() -> Result<(), Box<dyn std::error::Error>> {
@@ -102,8 +92,6 @@ workflows:
     Ok(())
 }
 
-// --- Undefined dependency ---
-
 #[test]
 fn lint_undefined_dependency_fails() -> Result<(), Box<dyn std::error::Error>> {
     let config = r#"
@@ -123,8 +111,6 @@ workflows:
     cmd.assert().failure();
     Ok(())
 }
-
-// --- Valid config passes ---
 
 #[test]
 fn lint_valid_config_succeeds() -> Result<(), Box<dyn std::error::Error>> {
@@ -146,11 +132,10 @@ workflows:
     cmd.arg("lint");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Configuration is valid!"));
+        .stdout(predicate::str::contains("Steps:      2 defined"))
+        .stdout(predicate::str::contains("Errors:     0"));
     Ok(())
 }
-
-// --- Format flags ---
 
 #[test]
 fn lint_json_format_outputs_json() -> Result<(), Box<dyn std::error::Error>> {
@@ -190,11 +175,8 @@ workflows:
     Ok(())
 }
 
-// --- Strict mode ---
-
 #[test]
 fn lint_strict_mode_fails_on_warnings() -> Result<(), Box<dyn std::error::Error>> {
-    // app_name with spaces produces a warning
     let config = r#"
 app_name: My App With Spaces
 steps:
@@ -231,8 +213,6 @@ workflows:
     Ok(())
 }
 
-// --- JSON format with errors shows structured output ---
-
 #[test]
 fn lint_json_format_with_errors() -> Result<(), Box<dyn std::error::Error>> {
     let config = r#"
@@ -256,8 +236,6 @@ workflows:
     Ok(())
 }
 
-// --- Undefined template reference ---
-
 #[test]
 fn lint_undefined_template_reference() -> Result<(), Box<dyn std::error::Error>> {
     let config = r#"
@@ -273,12 +251,9 @@ workflows:
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
     cmd.arg("lint");
-    // An undefined template should produce an error or warning
     cmd.assert().failure();
     Ok(())
 }
-
-// --- Multiple steps, some valid, some invalid ---
 
 #[test]
 fn lint_mixed_valid_and_invalid_steps() -> Result<(), Box<dyn std::error::Error>> {

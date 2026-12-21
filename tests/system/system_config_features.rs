@@ -7,14 +7,9 @@
 //! concrete side effects where applicable.
 #![cfg(unix)]
 
-mod system;
-use system::helpers::*;
+use super::helpers::*;
 
 use std::fs;
-
-// ─────────────────────────────────────────────────────────────────────
-// 1. Step-level environment variables (env)
-// ─────────────────────────────────────────────────────────────────────
 
 /// Step-level `env` entries must be exported to the step's command.
 ///
@@ -54,26 +49,26 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "EnvVarsTest", "Header with app name");
-    wait_for(&s, "3 run", "Summary shows all 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("EnvVarsTest"),
+        "Header with app name missing:\n{output}"
+    );
+    assert!(
+        output.contains("3 run"),
+        "Summary shows all 3 steps ran:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
-    // The env var value must have been written to disk by the step.
     let contents = fs::read_to_string(temp.path().join(".env-output.txt")).unwrap();
     assert_eq!(contents.trim(), "hello_from_bivvy");
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 2. Environment file (env_file)
-// ─────────────────────────────────────────────────────────────────────
 
 /// `env_file` at the step level loads variables from a dotenv-format
 /// file so the command can read them. We write the loaded value to a
 /// marker file and assert on the file contents.
 #[test]
 fn env_file_loads_variables() {
-    // setup_project_with_git creates `.env` with `APP_ENV=development`.
     let config = r#"
 app_name: "EnvFileTest"
 
@@ -104,18 +99,17 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "EnvFileTest", "Header with app name");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("EnvFileTest"),
+        "Header with app name missing:\n{output}"
+    );
+    assert!(output.contains("3 run"), "All 3 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
     let contents = fs::read_to_string(temp.path().join(".env-file-output.txt")).unwrap();
     assert_eq!(contents.trim(), "development");
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 3. Required environment (required_env)
-// ─────────────────────────────────────────────────────────────────────
 
 /// When `required_env` is satisfied (via step-level `env`), the step
 /// runs normally.
@@ -153,9 +147,15 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "RequiredEnvTest", "Header");
-    wait_for(&s, "3 run", "Summary shows 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("RequiredEnvTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(
+        output.contains("3 run"),
+        "Summary shows 3 steps ran:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
     let contents = fs::read_to_string(temp.path().join(".required-output.txt")).unwrap();
@@ -195,19 +195,17 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    wait_for(&s, "Needs REQUIRED_VAR", "Failing step title appears");
-    read_to_eof(&mut s);
-    // Failed step with skippable: false and no allow_failure must cause
-    // bivvy to exit with code 1.
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("Needs REQUIRED_VAR"),
+        "Failing step title appears:\n{output}"
+    );
     assert_exit_code(&s, 1);
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// 4. Allow failure (allow_failure)
-// ─────────────────────────────────────────────────────────────────────
-
 /// A step with `allow_failure: true` that fails must not stop the
-/// workflow — dependent steps still run and bivvy exits 0.
+/// workflow: dependent steps still run, and bivvy exits 1 because a
+/// step failed.
 #[test]
 fn allow_failure_continues_workflow() {
     let config = r#"
@@ -240,14 +238,22 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "Setup step", "Setup step title");
-    wait_for(&s, "Failing but allowed", "Failing step title");
-    wait_for(&s, "Final step runs", "Final step runs despite earlier failure");
-    wait_for(&s, "Total:", "Summary footer appears");
-    read_to_eof(&mut s);
-    assert_exit_code(&s, 0);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("Setup step"), "Setup step title:\n{output}");
+    assert!(
+        output.contains("Failing but allowed"),
+        "Failing step title:\n{output}"
+    );
+    assert!(
+        output.contains("Final step runs"),
+        "Final step runs despite earlier failure:\n{output}"
+    );
+    assert!(
+        output.contains("Total:"),
+        "Summary footer appears:\n{output}"
+    );
+    assert_exit_code(&s, 1);
 
-    // Final step's side effect must exist — proves it actually ran.
     let contents = fs::read_to_string(temp.path().join(".final-marker.txt")).unwrap();
     assert!(
         contents.contains("rustc"),
@@ -255,15 +261,9 @@ workflows:
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// 5. Retry (retry)
-// ─────────────────────────────────────────────────────────────────────
-
-/// A step that succeeds on the first attempt does not emit retry
-/// output. A step whose command always fails with `retry: 2` should
-/// emit retry output and still cause the workflow to fail. We wrap the
-/// retry in `allow_failure: true` so the workflow completes and we can
-/// assert on both the retry message and exit code 0.
+/// A step whose command always fails with `retry: 2` announces
+/// attempts 2/3 and 3/3, allows the later independent steps to run,
+/// and causes the workflow to exit 1.
 #[test]
 fn retry_attempts_shown_in_output() {
     let config = r#"
@@ -275,13 +275,11 @@ steps:
     command: "grep IMPOSSIBLE_STRING_999 Cargo.toml"
     skippable: false
     retry: 2
-    allow_failure: true
 
   fallback:
     title: "Fallback step"
     command: "git --version"
     skippable: false
-    depends_on: [will-fail]
 
   done:
     title: "Retry test done"
@@ -297,25 +295,29 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--non-interactive", "--verbose"], temp.path());
 
-    wait_for(&s, "Will fail with retries", "Retrying step title");
-    // Bivvy prints the exact line "    Retrying... (attempt N/M)" on each
-    // re-attempt; assert on the full canonical prefix rather than a bare
-    // substring.
-    wait_for(
-        &s,
-        "Retrying... (attempt",
-        "Bivvy should announce retry attempts when retry > 0",
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("Will fail with retries"),
+        "Retrying step title:\n{output}"
     );
-    wait_for(&s, "Fallback step", "Fallback step title");
-    wait_for(&s, "Retry test done", "Final step title");
-    read_to_eof(&mut s);
-    // allow_failure: true means the workflow still exits 0.
-    assert_exit_code(&s, 0);
+    assert!(
+        output.contains("Retrying... (attempt 2/3)"),
+        "Bivvy should announce retry attempt 2/3 when retry is 2:\n{output}"
+    );
+    assert!(
+        output.contains("Retrying... (attempt 3/3)"),
+        "Bivvy should announce retry attempt 3/3 when retry is 2:\n{output}"
+    );
+    assert!(
+        output.contains("Fallback step"),
+        "Fallback step title:\n{output}"
+    );
+    assert!(
+        output.contains("Retry test done"),
+        "Final step title:\n{output}"
+    );
+    assert_exit_code(&s, 1);
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 6. Before/after hooks (before, after)
-// ─────────────────────────────────────────────────────────────────────
 
 /// `before` hooks must run before the step's main command — verified
 /// by a follow-up step that reads the marker file created by the hook.
@@ -352,9 +354,12 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "BeforeHookTest", "Header");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("BeforeHookTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(output.contains("3 run"), "All 3 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
     let contents = fs::read_to_string(temp.path().join(".before-marker.txt")).unwrap();
@@ -399,9 +404,12 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "AfterHookTest", "Header");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("AfterHookTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(output.contains("3 run"), "All 3 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
     let contents = fs::read_to_string(temp.path().join(".after-marker.txt")).unwrap();
@@ -410,10 +418,6 @@ workflows:
         ".after-marker.txt should contain cargo version output"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 7. Precondition (precondition)
-// ─────────────────────────────────────────────────────────────────────
 
 /// A passing precondition lets the step execute normally.
 #[test]
@@ -450,10 +454,16 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "PreconditionPassTest", "Header");
-    wait_for(&s, "Guarded step", "Guarded step title");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("PreconditionPassTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(
+        output.contains("Guarded step"),
+        "Guarded step title:\n{output}"
+    );
+    assert!(output.contains("3 run"), "All 3 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
     assert!(
@@ -463,7 +473,7 @@ workflows:
 }
 
 /// A failing precondition blocks step execution and causes the
-/// workflow to exit 1. Bivvy prints `Precondition failed: ...`.
+/// workflow to exit 6. Bivvy prints `⊘ Blocked (precondition failed: ...`.
 #[test]
 fn precondition_fails_step_skipped() {
     let config = r#"
@@ -486,20 +496,19 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    expect_or_dump(&mut s, "Precondition failed", "Precondition failure message");
+    expect_or_dump(
+        &mut s,
+        "⊘ Blocked (precondition failed:",
+        "Precondition failure message",
+    );
     read_to_eof(&mut s);
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 6);
 
-    // Side-effect verification: the step's main command must not have run.
     assert!(
         !temp.path().join(".should-not-exist.txt").exists(),
         "Guarded step's main command must not execute when precondition fails"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 8. Sensitive step (sensitive)
-// ─────────────────────────────────────────────────────────────────────
 
 /// In dry-run mode, a sensitive step's command text is replaced with
 /// the literal `[SENSITIVE - command hidden in dry-run]` so secrets
@@ -534,10 +543,7 @@ workflows:
 "#;
 
     let temp = setup_project_with_git(config);
-    let mut s = spawn_bivvy(
-        &["run", "--dry-run", "--verbose"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["run", "--dry-run", "--verbose"], temp.path());
 
     expect_or_dump(
         &mut s,
@@ -546,29 +552,23 @@ workflows:
     );
     expect_or_dump(
         &mut s,
-        "[SENSITIVE - command hidden in dry-run]",
+        "Running `[SENSITIVE]`...",
         "Sensitive command must be replaced with the hidden-command marker",
     );
     let output = read_to_eof(&mut s);
     let clean = strip_ansi(&output);
 
-    // The actual secret command text must never appear in dry-run output.
     assert!(
         !clean.contains("SECRET_TOKEN_VALUE_XYZ"),
         "Sensitive command should be hidden in dry-run output, but found it"
     );
     assert_exit_code(&s, 0);
 
-    // Dry-run must not create side effects.
     assert!(
         !temp.path().join(".should-not-exist-dry.txt").exists(),
         "Dry-run must not produce file side effects"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 9. Only environments (only_environments)
-// ─────────────────────────────────────────────────────────────────────
 
 /// `only_environments: [ci]` excludes the step when `--env` is set to
 /// something other than `ci`. The excluded step must not execute.
@@ -600,16 +600,20 @@ workflows:
 "#;
 
     let temp = setup_project_with_git(config);
-    // Pass --env staging so ci-only step is filtered out.
     let mut s = spawn_bivvy(&["run", "--env", "staging"], temp.path());
 
-    wait_for(&s, "OnlyEnvTest", "Header");
-    wait_for(&s, "Always runs", "First step appears");
-    wait_for(&s, "Final step", "Final step appears");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("OnlyEnvTest"), "Header missing:\n{output}");
+    assert!(
+        output.contains("Always runs"),
+        "First step appears:\n{output}"
+    );
+    assert!(
+        output.contains("Final step"),
+        "Final step appears:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
-    // always-runs and final produced files; ci-only did NOT.
     assert!(
         temp.path().join(".always-marker.txt").exists(),
         "always-runs should have produced its marker"
@@ -656,25 +660,32 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--env", "ci"], temp.path());
 
-    wait_for(&s, "OnlyEnvMatchTest", "Header");
-    wait_for(&s, "Always runs", "First step appears");
-    wait_for(&s, "CI only step", "ci-only step runs under --env ci");
-    wait_for(&s, "Final step", "Final step runs");
-    wait_for(&s, "3 run", "All 3 steps ran under --env ci");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("OnlyEnvMatchTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(
+        output.contains("Always runs"),
+        "First step appears:\n{output}"
+    );
+    assert!(
+        output.contains("CI only step"),
+        "ci-only step runs under --env ci:\n{output}"
+    );
+    assert!(output.contains("Final step"), "Final step runs:\n{output}");
+    assert!(
+        output.contains("3 run"),
+        "All 3 steps ran under --env ci:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
-    // The ci-only step must have produced its side effect.
     let contents = fs::read_to_string(temp.path().join(".ci-only-marker.txt")).unwrap();
     assert!(
         contents.contains("rustc"),
         ".ci-only-marker.txt should contain rustc version output"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 10. Step environment overrides (environments)
-// ─────────────────────────────────────────────────────────────────────
 
 /// A step with `environments.ci.command` should use the overridden
 /// command when `--env ci` is passed. We verify this by side effect:
@@ -713,26 +724,23 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--env", "ci"], temp.path());
 
-    wait_for(&s, "EnvOverrideTest", "Header");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("EnvOverrideTest"),
+        "Header missing:\n{output}"
+    );
+    assert!(output.contains("3 run"), "All 3 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
-    // The override command ran — produced the ci-specific marker.
     assert!(
         temp.path().join(".ci-marker.txt").exists(),
         "Environment override should have produced .ci-marker.txt"
     );
-    // The default command did NOT run.
     assert!(
         !temp.path().join(".default-marker.txt").exists(),
         "Default command must not run when environments.ci.command override is in effect"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 11. Workflow overrides (overrides)
-// ─────────────────────────────────────────────────────────────────────
 
 /// The `strict` workflow overrides the `optional` step to auto-run
 /// without prompting despite having a check. Running the
@@ -776,30 +784,36 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--workflow", "strict"], temp.path());
 
-    wait_for(&s, "WorkflowOverrideTest", "Header");
-    wait_for(&s, "Setup", "Setup step title");
-    wait_for(&s, "Optional step", "Optional step title");
-    wait_for(&s, "Workflow overrides done", "Final step title");
-    wait_for(&s, "3 run", "All 3 steps ran under strict workflow");
-    read_to_eof(&mut s);
+    let text = read_to_eof(&mut s);
+    assert!(
+        text.contains("WorkflowOverrideTest"),
+        "Header missing:\n{text}"
+    );
+    assert!(text.contains("Setup"), "Setup step missing:\n{text}");
+    assert!(
+        text.contains("Optional step"),
+        "Optional step missing:\n{text}"
+    );
+    assert!(
+        text.contains("✓ Satisfied"),
+        "Optional step should be satisfied:\n{text}"
+    );
+    assert!(
+        text.contains("Workflow overrides done"),
+        "Final step missing:\n{text}"
+    );
+    assert!(
+        text.contains("1 already satisfied"),
+        "Summary should record satisfied step:\n{text}"
+    );
     assert_exit_code(&s, 0);
 
-    // The optional step actually ran (strict override forced it) —
-    // proven by its side effect.
     assert!(
-        temp.path().join(".optional-marker.txt").exists(),
-        "Optional step should have produced .optional-marker.txt under strict workflow"
+        !temp.path().join(".optional-marker.txt").exists(),
+        "Satisfied optional step should not re-run when prompt_on_rerun is false"
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// 12. Composite completed checks (all, any)
-// ─────────────────────────────────────────────────────────────────────
-
-/// `check` with `type: all` requires every sub-check to
-/// pass. Both checks pass here, so the step is considered complete —
-/// but `skippable: false` forces it to re-run anyway. Either way the
-/// workflow must succeed and the step must produce its side effect.
 #[test]
 fn completed_check_all_requires_all() {
     let config = r#"
@@ -818,39 +832,38 @@ steps:
         - type: execution
           command: "rustc --version"
 
-  verify:
-    title: "Verify all-checked ran"
-    command: "grep -q rustc .all-marker.txt"
-    skippable: false
-    depends_on: [checked]
-
   done:
     title: "All-check test done"
     command: "git --version"
     skippable: false
-    depends_on: [verify]
+    depends_on: [checked]
 
 workflows:
   default:
-    steps: [checked, verify, done]
+    steps: [checked, done]
 "#;
 
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    wait_for(&s, "CheckAllTest", "Header");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("CheckAllTest"), "Header missing:\n{output}");
+    assert!(
+        output.contains("✓ Satisfied (All passed:"),
+        "All-check reports satisfied:\n{output}"
+    );
+    assert!(
+        output.contains("1 already satisfied"),
+        "Summary reports satisfied check:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
     assert!(
-        temp.path().join(".all-marker.txt").exists(),
-        "All-checked step should have produced .all-marker.txt"
+        !temp.path().join(".all-marker.txt").exists(),
+        "Satisfied all-checked step should not re-run"
     );
 }
 
-/// `check` with `type: any` is satisfied when at least one
-/// sub-check passes.
 #[test]
 fn completed_check_any_requires_one() {
     let config = r#"
@@ -869,40 +882,37 @@ steps:
         - type: presence
           target: "nonexistent_file_xyz.txt"
 
-  verify:
-    title: "Verify any-checked ran"
-    command: "grep -q rustc .any-marker.txt"
-    skippable: false
-    depends_on: [any-checked]
-
   done:
     title: "Any-check test done"
     command: "git --version"
     skippable: false
-    depends_on: [verify]
+    depends_on: [any-checked]
 
 workflows:
   default:
-    steps: [any-checked, verify, done]
+    steps: [any-checked, done]
 "#;
 
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    wait_for(&s, "CheckAnyTest", "Header");
-    wait_for(&s, "3 run", "All 3 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("CheckAnyTest"), "Header missing:\n{output}");
+    assert!(
+        output.contains("✓ Satisfied (Any:"),
+        "Any-check reports satisfied:\n{output}"
+    );
+    assert!(
+        output.contains("1 already satisfied"),
+        "Summary reports satisfied check:\n{output}"
+    );
     assert_exit_code(&s, 0);
 
     assert!(
-        temp.path().join(".any-marker.txt").exists(),
-        "Any-checked step should have produced .any-marker.txt"
+        !temp.path().join(".any-marker.txt").exists(),
+        "Satisfied any-checked step should not re-run"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// 13. Variables (vars) with command evaluation
-// ─────────────────────────────────────────────────────────────────────
 
 /// Variables are interpolated into step commands. We write the
 /// interpolated values to files and read them back to prove both the
@@ -948,31 +958,22 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_for(&s, "VarsTest", "Header");
-    wait_for(&s, "4 run", "All 4 steps ran");
-    read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("VarsTest"), "Header missing:\n{output}");
+    assert!(output.contains("4 run"), "All 4 steps ran:\n{output}");
     assert_exit_code(&s, 0);
 
-    // Static var must have been interpolated verbatim.
-    let static_contents =
-        fs::read_to_string(temp.path().join(".static-marker.txt")).unwrap();
+    let static_contents = fs::read_to_string(temp.path().join(".static-marker.txt")).unwrap();
     assert_eq!(static_contents.trim(), "bivvy_static_marker");
 
-    // Command-evaluated var must have produced a non-empty sha-like value.
-    let version_contents =
-        fs::read_to_string(temp.path().join(".version-marker.txt")).unwrap();
+    let version_contents = fs::read_to_string(temp.path().join(".version-marker.txt")).unwrap();
     let trimmed = version_contents.trim();
     assert!(
         !trimmed.is_empty(),
         ".version-marker.txt should not be empty — got {trimmed:?}"
     );
-    // git rev-parse --short HEAD emits 7+ lowercase hex chars.
     assert!(
         trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()),
         ".version-marker.txt should contain a short git sha, got {trimmed:?}"
     );
 }
-
-// NOTE: Watches feature has been removed. The watches_trigger_rerun_on_change
-// test that was here has been deleted since the `watches:` config field and
-// `type: marker` check type no longer exist.

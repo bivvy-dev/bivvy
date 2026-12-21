@@ -5,14 +5,8 @@
 //! JSON output structure, and error conditions.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use expectrl::WaitStatus;
-use system::helpers::*;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs
-// ─────────────────────────────────────────────────────────────────────
 
 const CONFIG: &str = r#"
 app_name: "StatusTest"
@@ -82,10 +76,6 @@ workflows:
     steps: [good, bad]
 "#;
 
-// ─────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────
-
 /// Parse JSON out of a PTY-captured output. PTY translates `\n` to `\r\n`
 /// and may include trailing whitespace, so we strip `\r` and trim before
 /// parsing.
@@ -96,10 +86,6 @@ fn parse_pty_json(text: &str) -> serde_json::Value {
         panic!("Should output valid JSON. Error: {e}\nGot:\n---\n{trimmed}\n---")
     })
 }
-
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
 
 /// Shows app name, step list, Steps: label, and Environment: label.
 #[test]
@@ -154,19 +140,16 @@ fn status_after_run_shows_completed() {
     let mut s = spawn_bivvy(&["status"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(text.contains("StatusTest"), "Should show app name");
-    // After a successful run, should show success icon ✓ for completed steps
     assert!(
         text.contains("✓"),
         "Should show ✓ completion indicator after run, got: {}",
         &text[..text.len().min(500)]
     );
-    // Docs specify the "Last run:" label should appear after a run
     assert!(
-        text.contains("Last run:"),
-        "Should show 'Last run:' label after a run, got: {}",
+        text.contains("Last activity:"),
+        "Should show 'Last activity:' label after a run, got: {}",
         &text[..text.len().min(500)]
     );
-    // After a successful run, the "all steps pending" hint should NOT appear.
     assert!(
         !text.contains("Run `bivvy run` to start setup."),
         "Should not show all-pending hint after successful run, got: {}",
@@ -185,13 +168,11 @@ fn status_shows_pending_indicator() {
     let mut s = spawn_bivvy(&["status"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Before any run, steps should show ◌ pending icon
     assert!(
         text.contains("◌"),
         "Should show ◌ pending indicator for unrun steps, got: {}",
         &text[..text.len().min(500)]
     );
-    // Before any run, the "Last run:" label should not appear.
     assert!(
         !text.contains("Last run:"),
         "Should not show 'Last run:' before any run, got: {}",
@@ -235,7 +216,6 @@ fn status_shows_default_environment_source() {
         "Should show Environment: label, got: {}",
         &text[..text.len().min(500)]
     );
-    // Docs show: "Environment: development (default)"
     assert!(
         text.contains("(default)"),
         "Should show environment source '(default)' when no --env given, got: {}",
@@ -297,12 +277,16 @@ fn status_shows_requirements_section() {
 #[test]
 fn status_after_failed_step() {
     let temp = setup_project(FAILED_STEP_CONFIG);
-    // Phase 1: run bivvy and verify it actually failed (exit code != 0).
-    // Don't use run_workflow_silently, which asserts success.
+    let home = project_test_home(temp.path());
     let bin = assert_cmd::cargo::cargo_bin("bivvy");
     let run_status = std::process::Command::new(bin)
         .args(["run", "--non-interactive"])
         .current_dir(temp.path())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -318,7 +302,6 @@ fn status_after_failed_step() {
         "Phase 1: failed bivvy run should exit with code 1"
     );
 
-    // Phase 2: bivvy status reflects the failure.
     let mut s = spawn_bivvy(&["status"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -326,13 +309,11 @@ fn status_after_failed_step() {
         "Should show app name after failure, got: {}",
         &text[..text.len().min(500)]
     );
-    // Should show ✗ failure indicator for the bad step
     assert!(
         text.contains("✗"),
         "Should show ✗ failure indicator, got: {}",
         &text[..text.len().min(500)]
     );
-    // Should show the after_failed_run hint which references the failed step.
     assert!(
         text.contains("bivvy run --only=bad"),
         "Should show hint 'bivvy run --only=bad' to re-run failed step, got: {}",
@@ -343,10 +324,6 @@ fn status_after_failed_step() {
     let status = s.get_process().wait().unwrap();
     assert_eq!(status, WaitStatus::Exited(pid, 0), "status should exit 0");
 }
-
-// =====================================================================
-// FLAGS
-// =====================================================================
 
 /// --json outputs structured JSON with documented top-level schema:
 /// `app_name`, `environment` (with `name` and `source`), and `steps` array.
@@ -413,7 +390,6 @@ fn status_json_structure() {
         .as_array()
         .expect("JSON 'steps' should be an array");
 
-    // Every step should be pending before any run.
     for step in steps {
         assert_eq!(
             step["status"], "pending",
@@ -425,7 +401,6 @@ fn status_json_structure() {
         );
     }
 
-    // Specifically, the "deps" step should be in the output.
     let names: Vec<&str> = steps
         .iter()
         .map(|s| s["name"].as_str().unwrap_or(""))
@@ -457,7 +432,6 @@ fn status_json_after_run_shows_success() {
         .as_array()
         .expect("JSON 'steps' should be an array");
 
-    // After a run, every step should be "success".
     for step in steps {
         assert_eq!(
             step["status"], "success",
@@ -465,10 +439,9 @@ fn status_json_after_run_shows_success() {
         );
     }
 
-    // Docs specify `last_run` key on the output after a run.
     assert!(
-        json.get("last_run").is_some(),
-        "JSON should include 'last_run' after a run, got: {json}"
+        json.get("last_activity").is_some(),
+        "JSON should include 'last_activity' after a run, got: {json}"
     );
 }
 
@@ -484,7 +457,6 @@ fn status_step_flag() {
         "Should show deps step info, got: {}",
         &text[..text.len().min(300)]
     );
-    // Should NOT show other steps when filtering to a single step
     assert!(
         !text.contains("lint"),
         "Should not show lint when --step deps, got: {}",
@@ -561,7 +533,6 @@ fn status_quiet_flag() {
     let mut s = spawn_bivvy(&["status", "--quiet"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Even in quiet mode, status should show the app name
     assert!(
         text.contains("StatusTest"),
         "Quiet mode should still show app name, got: {}",
@@ -627,10 +598,7 @@ fn status_json_with_step() {
         1,
         "JSON --step deps should have exactly one step"
     );
-    assert_eq!(
-        steps[0]["name"], "deps",
-        "The single step should be 'deps'"
-    );
+    assert_eq!(steps[0]["name"], "deps", "The single step should be 'deps'");
 }
 
 /// Shows skipped steps (with ⊘ icon) in wrong environment.
@@ -640,13 +608,11 @@ fn status_shows_skipped_in_wrong_env() {
     let mut s = spawn_bivvy(&["status", "--env", "production"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // setup is only for development/staging, so should be skipped in production
     assert!(
         text.contains("skipped in production"),
         "Should show 'skipped in production' for setup step, got: {}",
         &text[..text.len().min(500)]
     );
-    // deploy IS available in production
     assert!(
         text.contains("deploy"),
         "Should show deploy step, got: {}",
@@ -665,7 +631,6 @@ fn status_no_skip_when_env_matches() {
     let mut s = spawn_bivvy(&["status", "--env", "staging"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Both setup and deploy are available in staging
     assert!(
         text.contains("setup") && text.contains("deploy"),
         "Both steps should show in staging env, got: {}",
@@ -686,10 +651,7 @@ fn status_no_skip_when_env_matches() {
 #[test]
 fn status_json_shows_skipped_in_wrong_env() {
     let temp = setup_project(MULTI_ENV_CONFIG);
-    let mut s = spawn_bivvy(
-        &["status", "--json", "--env", "production"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["status", "--json", "--env", "production"], temp.path());
 
     let text = read_to_eof(&mut s);
     let pid = s.get_process().pid();
@@ -705,7 +667,6 @@ fn status_json_shows_skipped_in_wrong_env() {
         .as_array()
         .expect("JSON 'steps' should be an array");
 
-    // Find the 'setup' step — it should be skipped in production.
     let setup_step = steps
         .iter()
         .find(|st| st["name"] == "setup")
@@ -716,23 +677,17 @@ fn status_json_shows_skipped_in_wrong_env() {
     );
 }
 
-// =====================================================================
-// HELP
-// =====================================================================
-
 /// --help shows status command description and all documented flags.
 #[test]
 fn status_help() {
     let mut s = spawn_bivvy_global(&["status", "--help"]);
     let text = read_to_eof(&mut s);
 
-    // Command description from the clap derive.
     assert!(
         text.contains("Show current setup status"),
         "Help should describe status command, got: {}",
         &text[..text.len().min(500)]
     );
-    // All documented flags should appear in --help.
     assert!(
         text.contains("--json"),
         "Help should document --json flag, got: {}",
@@ -757,10 +712,6 @@ fn status_help() {
         "status --help should exit 0"
     );
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// No config file produces error with exit code 2.
 #[test]
@@ -810,10 +761,7 @@ fn status_unknown_step_fails() {
 #[test]
 fn status_json_unknown_step_fails() {
     let temp = setup_project(CONFIG);
-    let mut s = spawn_bivvy(
-        &["status", "--json", "--step", "ghost"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["status", "--json", "--step", "ghost"], temp.path());
 
     let text = read_to_eof(&mut s);
     assert!(
@@ -838,7 +786,6 @@ fn status_empty_config() {
     let mut s = spawn_bivvy(&["status"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Empty config is still valid YAML (null), bivvy uses default app name
     assert!(
         text.contains("Bivvy Setup"),
         "Should show default app name 'Bivvy Setup' for empty config, got: {}",
@@ -859,7 +806,7 @@ fn status_empty_config() {
     );
 }
 
-/// Malformed YAML config produces a parse error with exit code 1.
+/// Malformed YAML config produces a parse error with exit code 2.
 #[test]
 fn status_malformed_yaml() {
     let temp = setup_project("{{invalid yaml::");
@@ -876,7 +823,7 @@ fn status_malformed_yaml() {
     let status = s.get_process().wait().unwrap();
     assert_eq!(
         status,
-        WaitStatus::Exited(pid, 1),
-        "malformed YAML should exit 1"
+        WaitStatus::Exited(pid, 2),
+        "malformed YAML should exit 2"
     );
 }

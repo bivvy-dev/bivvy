@@ -6,13 +6,7 @@
 //! second-run behavior.
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs
-// ─────────────────────────────────────────────────────────────────────
+use super::helpers::*;
 
 /// 6-step non-interactive workflow (skippable: false).
 /// Steps with completed_checks auto-rerun.  No prompts.
@@ -100,25 +94,62 @@ steps:
   list-files:
     title: "List project files"
     command: "git ls-files"
+    confirm: true
 
   count-lines:
     title: "Count source lines"
     command: "rustc --version && cargo --version"
     depends_on: [list-files]
+    confirm: true
 
   git-log:
     title: "Recent git history"
     command: "git log --oneline -5"
     depends_on: [list-files]
+    confirm: true
 
   summary:
     title: "Project summary"
     command: "git rev-parse --show-toplevel && git log --oneline -3"
     depends_on: [count-lines, git-log]
+    confirm: true
 
 workflows:
   default:
     steps: [list-files, count-lines, git-log, summary]
+"#;
+
+const RERUN_PROMPT_CONFIG: &str = r#"
+app_name: "PromptedCheck"
+
+settings:
+  defaults:
+    output: verbose
+
+steps:
+  check-tools:
+    title: "Verify toolchain"
+    command: "rustc --version && git --version"
+    rerun_window: "1h"
+    prompt_on_rerun: true
+
+  check-repo:
+    title: "Verify git repository"
+    command: "git status --short"
+    depends_on: [check-tools]
+    rerun_window: "1h"
+    prompt_on_rerun: true
+
+  show-info:
+    title: "Show project info"
+    command: "cargo metadata --format-version 1 --no-deps"
+    depends_on: [check-repo]
+    rerun_window: "0"
+    confirm: true
+
+workflows:
+  default:
+    steps: [check-tools, check-repo, show-info]
 "#;
 
 /// 3-step workflow with skippable=true AND completed_checks.
@@ -325,10 +356,6 @@ workflows:
     steps: [guarded-fail]
 "#;
 
-// =====================================================================
-// HAPPY PATH — Non-interactive (skippable: false)
-// =====================================================================
-
 /// Full 6-step workflow completes without any prompts.
 #[test]
 fn run_full_workflow_no_prompts() {
@@ -340,8 +367,6 @@ fn run_full_workflow_no_prompts() {
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 
-    // Side-effect verification: verify-manifest reads the manifest file,
-    // so its existence proves both generate-manifest and verify-manifest ran.
     let manifest = std::fs::read_to_string(temp.path().join(".build-manifest.json"))
         .expect("generate-manifest should create side-effect file");
     assert!(
@@ -365,7 +390,6 @@ fn run_named_workflow_quick() {
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 
-    // Quick workflow excludes generate-manifest, so manifest must NOT exist.
     assert!(
         !temp.path().join(".build-manifest.json").exists(),
         "Quick workflow should not run generate-manifest"
@@ -395,19 +419,11 @@ fn run_bare_bivvy_is_default_workflow() {
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 
-    // Bare bivvy runs the default workflow, which includes generate-manifest.
     assert!(
         temp.path().join(".build-manifest.json").exists(),
         "Default workflow should create .build-manifest.json"
     );
 }
-
-// =====================================================================
-// HAPPY PATH — Interactive prompts (skippable: true, no checks)
-//
-// Each step prompts "Step title?" with y/n shortcuts.
-// Tests exercise every key that can answer these prompts.
-// =====================================================================
 
 /// Accept all 4 steps with 'y' key.
 #[test]
@@ -432,16 +448,18 @@ fn interactive_decline_all_with_n() {
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_N, "Step 1: n");
-    // Steps 2-4 depend on step 1 being skipped — they are auto-skipped.
-    // Expect 0 run since no step was accepted.
-    wait_for(&s, "0 run", "Zero steps ran after declining step 1");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("User declined"),
+        "Step 1 declined:\n{output}"
+    );
+    assert!(
+        output.contains("Skipped (dependency 'list-files' skipped)"),
+        "Dependents skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Accept step 1 with 'y', decline step 2 with 'n', decline step 3
-/// with 'n'.  Step 4 is auto-skipped because both its dependencies
-/// were user-declined.
 #[test]
 fn interactive_mixed_y_n() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
@@ -450,99 +468,134 @@ fn interactive_mixed_y_n() {
     wait_and_answer(&s, "List project files?", KEY_Y, "Step 1: accept");
     wait_and_answer(&s, "Count source lines?", KEY_N, "Step 2: skip");
     wait_and_answer(&s, "Recent git history?", KEY_N, "Step 3: skip");
-    // Step 4 (summary) depends on count-lines and git-log, both skipped → auto-skipped.
-    // Expect 1 run, 3 skipped.
-    wait_for(&s, "1 run", "One step accepted");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(
+        output.contains("○ count-lines"),
+        "Step 2 skipped:\n{output}"
+    );
+    assert!(output.contains("○ git-log"), "Step 3 skipped:\n{output}");
+    assert!(
+        output.contains("○ summary"),
+        "Step 4 auto-skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Accept step 1 with Enter (default selection on the prompt widget).
-/// The default for skippable prompts is "no", so Enter should skip.
 #[test]
 fn interactive_enter_accepts_default_no() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Enter selects the default, which for skippable steps is "no"
-    wait_and_answer(&s, "List project files?", KEY_ENTER, "Step 1: Enter (default=no)");
-    // Step 1 skipped → dependents auto-skipped. 0 steps ran.
-    wait_for(&s, "0 run", "Zero steps ran after enter defaults to no");
-    let _output = read_to_eof(&mut s);
+    wait_and_answer(
+        &s,
+        "List project files?",
+        KEY_ENTER,
+        "Step 1: Enter (default=yes)",
+    );
+    wait_and_answer(&s, "Count source lines?", KEY_ENTER, "Step 2: Enter");
+    wait_and_answer(&s, "Recent git history?", KEY_ENTER, "Step 3: Enter");
+    wait_and_answer(&s, "Project summary?", KEY_ENTER, "Step 4: Enter");
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("✓ list-files"),
+        "Step 1 ran on default Enter:\n{output}"
+    );
+    assert!(
+        output.contains("✓ summary"),
+        "Step 4 ran on default Enter:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Use space bar to confirm the current selection at step 1.
-/// Space behaves like Enter on select widgets.
 #[test]
 fn interactive_space_confirms_selection() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Space confirms whatever is highlighted (default = no)
     wait_and_answer(&s, "List project files?", KEY_SPACE, "Step 1: Space");
-    wait_for(&s, "0 run", "Zero steps ran after space confirms default-no");
-    let _output = read_to_eof(&mut s);
+    wait_and_answer(&s, "Count source lines?", KEY_SPACE, "Step 2: Space");
+    wait_and_answer(&s, "Recent git history?", KEY_SPACE, "Step 3: Space");
+    wait_and_answer(&s, "Project summary?", KEY_SPACE, "Step 4: Space");
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("✓ list-files"),
+        "Step 1 ran on Space:\n{output}"
+    );
+    assert!(
+        output.contains("✓ summary"),
+        "Step 4 ran on Space:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Use Escape to abort/decline at step 1.
-/// Escape on a select widget typically maps to "no" / cancel.
 #[test]
 fn interactive_escape_declines() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_ESC, "Step 1: Escape");
-    wait_for(&s, "0 run", "Zero steps ran after escape");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("User declined"),
+        "Escape declines step 1:\n{output}"
+    );
+    assert!(
+        output.contains("Skipped (dependency 'list-files' skipped)"),
+        "Dependents skipped after Escape:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Navigate with arrow-down then accept with Enter at step 1.
-/// Arrow down moves to "yes", Enter confirms it.
-/// Then accept all remaining steps with 'y'.
 #[test]
 fn interactive_arrow_down_then_enter() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Arrow down to move from default "no" to "yes"
-    wait_and_send_keys(&s, "List project files?", ARROW_DOWN, "Step 1: arrow down");
-    // Small delay then Enter to confirm "yes"
+    wait_and_send_keys(
+        &s,
+        "List project files?",
+        ARROW_DOWN,
+        "Step 1: arrow down to No",
+    );
     std::thread::sleep(std::time::Duration::from_millis(100));
     send_key(&s, KEY_ENTER);
 
-    // Step 1 accepted → steps 2-4 are prompted
-    wait_and_answer(&s, "Count source lines?", KEY_Y, "Step 2: accept");
-    wait_and_answer(&s, "Recent git history?", KEY_Y, "Step 3: accept");
-    wait_and_answer(&s, "Project summary?", KEY_Y, "Step 4: accept");
-
-    wait_for(&s, "4 run", "All 4 ran after arrow+enter navigation");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("User declined"),
+        "Arrow down + Enter selects No:\n{output}"
+    );
+    assert!(
+        output.contains("Skipped (dependency 'list-files' skipped)"),
+        "Dependents skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Navigate with arrow-up at step 1 to verify cycling.
-/// Arrow-up from "No" wraps to "Yes", Enter confirms it.
-/// Then accept all remaining steps with 'y'.
 #[test]
 fn interactive_arrow_up_then_enter() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Arrow up from default position wraps to "yes"
-    wait_and_send_keys(&s, "List project files?", ARROW_UP, "Step 1: arrow up");
+    wait_and_send_keys(
+        &s,
+        "List project files?",
+        ARROW_UP,
+        "Step 1: arrow up wraps to No",
+    );
     std::thread::sleep(std::time::Duration::from_millis(100));
     send_key(&s, KEY_ENTER);
 
-    // Step 1 accepted → steps 2-4 are prompted
-    wait_and_answer(&s, "Count source lines?", KEY_Y, "Step 2: accept");
-    wait_and_answer(&s, "Recent git history?", KEY_Y, "Step 3: accept");
-    wait_and_answer(&s, "Project summary?", KEY_Y, "Step 4: accept");
-
-    wait_for(&s, "4 run", "All 4 ran after arrow-up navigation");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("User declined"),
+        "Arrow up + Enter selects No:\n{output}"
+    );
+    assert!(
+        output.contains("Skipped (dependency 'list-files' skipped)"),
+        "Dependents skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -553,18 +606,14 @@ fn interactive_diverse_inputs_per_step() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Step 1: 'y' shortcut
     wait_and_answer(&s, "List project files?", KEY_Y, "Step 1: y shortcut");
 
-    // Step 2: arrow-down then enter (moves from "No" to "Yes", accepts)
     wait_and_send_keys(&s, "Count source lines?", ARROW_DOWN, "Step 2: arrow down");
     std::thread::sleep(std::time::Duration::from_millis(100));
     send_key(&s, KEY_ENTER);
 
-    // Step 3: 'n' shortcut
     wait_and_answer(&s, "Recent git history?", KEY_N, "Step 3: n shortcut");
 
-    // Step 4 (summary) depends on git-log (skipped) → auto-skipped
     wait_for(&s, "Total:", "Summary after diverse inputs");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
@@ -581,106 +630,119 @@ fn interactive_skip_middle_steps() {
     wait_and_answer(&s, "List project files?", KEY_Y, "Step 1: accept");
     wait_and_answer(&s, "Count source lines?", KEY_N, "Step 2: skip");
     wait_and_answer(&s, "Recent git history?", KEY_Y, "Step 3: accept");
-    // Step 4 depends on both steps 2 and 3.  Step 2 was skipped.
-    // Depending on skip behavior, step 4 may be auto-skipped or prompted.
     wait_for(&s, "Total:", "Summary after skipping middle");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HAPPY PATH — Completed check prompts
-//
-// Steps with completed_check that pass show "Already complete. Re-run?"
-// =====================================================================
-
 /// Skip all completed steps (answer 'n' to re-run prompts),
 /// accept the unchecked step.
 #[test]
 fn completed_check_skip_all_rerun_prompts() {
-    let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
+    let temp = setup_project_with_git(RERUN_PROMPT_CONFIG);
+    run_bivvy_silently(temp.path(), &["run", "--non-interactive"]);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_and_answer(&s, "Already complete", KEY_N, "Skip check-tools");
-    wait_and_answer(&s, "Already complete", KEY_N, "Skip check-repo");
+    wait_and_answer(&s, "Run again?", KEY_N, "Skip check-tools");
+    wait_and_answer(&s, "Run again?", KEY_N, "Skip check-repo");
     wait_and_answer(&s, "Show project info?", KEY_Y, "Accept show-info");
 
-    // Only show-info ran (the other two were skipped via re-run prompts).
-    wait_for(&s, "1 run", "Only show-info ran");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("2 already satisfied"),
+        "Both rerun-declined steps should be satisfied:\n{output}"
+    );
+    assert!(
+        output.contains("✓ show-info"),
+        "show-info should run:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Re-run all completed steps (answer 'y').
 #[test]
 fn completed_check_rerun_all() {
-    let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
+    let temp = setup_project_with_git(RERUN_PROMPT_CONFIG);
+    run_bivvy_silently(temp.path(), &["run", "--non-interactive"]);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_and_answer(&s, "Already complete", KEY_Y, "Rerun check-tools");
-    wait_and_answer(&s, "Already complete", KEY_Y, "Rerun check-repo");
+    wait_and_answer(&s, "Run again?", KEY_Y, "Rerun check-tools");
+    wait_and_answer(&s, "Run again?", KEY_Y, "Rerun check-repo");
     wait_and_answer(&s, "Show project info?", KEY_Y, "Accept show-info");
 
-    wait_for(&s, "3 run", "All 3 ran");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("3 run"), "All 3 ran:\n{output}");
+    assert!(
+        !output.contains("already satisfied"),
+        "All 3 should have re-run:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Use Enter (default=no) on completed check prompts — should skip.
 #[test]
 fn completed_check_enter_defaults_to_skip() {
-    let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
+    let temp = setup_project_with_git(RERUN_PROMPT_CONFIG);
+    run_bivvy_silently(temp.path(), &["run", "--non-interactive"]);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_and_answer(&s, "Already complete", KEY_ENTER, "Default skip check-tools");
-    wait_and_answer(&s, "Already complete", KEY_ENTER, "Default skip check-repo");
+    wait_and_answer(&s, "Run again?", KEY_ENTER, "Default skip check-tools");
+    wait_and_answer(&s, "Run again?", KEY_ENTER, "Default skip check-repo");
     wait_and_answer(&s, "Show project info?", KEY_Y, "Accept show-info");
 
-    wait_for(&s, "Total:", "Summary after enter-defaults");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("Total:"),
+        "Summary after enter-defaults:\n{output}"
+    );
+    assert!(
+        output.contains("2 already satisfied"),
+        "Enter defaults to not re-running:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Use Escape on completed check prompts — should decline re-run.
 #[test]
 fn completed_check_escape_skips() {
-    let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
+    let temp = setup_project_with_git(RERUN_PROMPT_CONFIG);
+    run_bivvy_silently(temp.path(), &["run", "--non-interactive"]);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_and_answer(&s, "Already complete", KEY_ESC, "Escape check-tools");
-    wait_and_answer(&s, "Already complete", KEY_ESC, "Escape check-repo");
+    wait_and_answer(&s, "Run again?", KEY_ESC, "Escape check-tools");
+    wait_and_answer(&s, "Run again?", KEY_ESC, "Escape check-repo");
     wait_and_answer(&s, "Show project info?", KEY_Y, "Accept show-info");
 
-    wait_for(&s, "Total:", "Summary after escape");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("Total:"), "Summary after escape:\n{output}");
+    assert!(
+        output.contains("2 already satisfied"),
+        "Escape declines rerun:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// Mix re-run and skip on completed steps.
 #[test]
 fn completed_check_mixed_rerun_and_skip() {
-    let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
+    let temp = setup_project_with_git(RERUN_PROMPT_CONFIG);
+    run_bivvy_silently(temp.path(), &["run", "--non-interactive"]);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    wait_and_answer(&s, "Already complete", KEY_Y, "Rerun check-tools");
-    wait_and_answer(&s, "Already complete", KEY_N, "Skip check-repo");
+    wait_and_answer(&s, "Run again?", KEY_Y, "Rerun check-tools");
+    wait_and_answer(&s, "Run again?", KEY_N, "Skip check-repo");
     wait_and_answer(&s, "Show project info?", KEY_Y, "Accept show-info");
 
-    wait_for(&s, "Total:", "Summary after mixed");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("Total:"), "Summary after mixed:\n{output}");
+    assert!(
+        output.contains("1 already satisfied"),
+        "One step satisfied, two ran:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// STATEFUL — Second run detects prior work
-// =====================================================================
 
 /// Two consecutive runs both complete successfully.
 #[test]
 fn second_run_completes_cleanly() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
 
-    // First run
     let mut s = spawn_bivvy(&["run"], temp.path());
     expect_or_dump(&mut s, "TestProject", "First run header");
     expect_or_dump(&mut s, "6 run", "First run summary");
@@ -689,7 +751,6 @@ fn second_run_completes_cleanly() {
 
     assert!(temp.path().join(".build-manifest.json").exists());
 
-    // Second run
     let mut s = spawn_bivvy(&["run"], temp.path());
     expect_or_dump(&mut s, "TestProject", "Second run header");
     expect_or_dump(&mut s, "6 run", "Second run summary");
@@ -702,10 +763,8 @@ fn second_run_completes_cleanly() {
 fn rerun_single_step_after_full_run() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
 
-    // Full run first
     run_workflow_silently(temp.path());
 
-    // Then run just one step
     let mut s = spawn_bivvy(&["run", "--only", "check-tools"], temp.path());
     expect_or_dump(&mut s, "TestProject", "Single-step header");
     expect_or_dump(&mut s, "1 run", "Only 1 step ran");
@@ -713,17 +772,17 @@ fn rerun_single_step_after_full_run() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// FLAGS
-// =====================================================================
-
 /// --dry-run produces no side effects.
 #[test]
 fn run_dry_run_no_side_effects() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
     let mut s = spawn_bivvy(&["run", "--dry-run"], temp.path());
 
-    expect_or_dump(&mut s, "Running in dry-run mode - no commands will be executed", "Dry-run indicator");
+    expect_or_dump(
+        &mut s,
+        "Running in dry-run mode - no commands will be executed",
+        "Dry-run indicator",
+    );
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 
@@ -759,11 +818,7 @@ fn run_quiet_flag() {
         .stderr(std::process::Stdio::null())
         .status()
         .expect("Failed to run bivvy");
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "Quiet run should exit with code 0"
-    );
+    assert_eq!(status.code(), Some(0), "Quiet run should exit with code 0");
 }
 
 /// --only filters to a single step.
@@ -795,7 +850,6 @@ fn run_force_flag_bypasses_completed_check() {
     let temp = setup_project_with_git(PROMPTED_CHECK_CONFIG);
     let mut s = spawn_bivvy(&["run", "--force", "check-tools"], temp.path());
 
-    // Force should run check-tools without "Already complete" prompt
     expect_or_dump(&mut s, "Verify toolchain", "Forced step runs");
     expect_or_dump(&mut s, "Total:", "Summary after forced run");
     let _output = read_to_eof(&mut s);
@@ -809,7 +863,11 @@ fn run_env_flag() {
     let mut s = spawn_bivvy(&["run", "--env", "ci", "--dry-run"], temp.path());
 
     expect_or_dump(&mut s, "env: ci", "Environment shown in header");
-    expect_or_dump(&mut s, "Running in dry-run mode - no commands will be executed", "Dry-run message");
+    expect_or_dump(
+        &mut s,
+        "Running in dry-run mode - no commands will be executed",
+        "Dry-run message",
+    );
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
@@ -820,7 +878,6 @@ fn run_resume_flag() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
     let mut s = spawn_bivvy(&["run", "--resume"], temp.path());
 
-    // Resume with no prior interrupted run should still complete
     expect_or_dump(&mut s, "TestProject", "Resume header");
     expect_or_dump(&mut s, "Total:", "Resume produces summary");
     let _output = read_to_eof(&mut s);
@@ -860,37 +917,23 @@ fn run_skip_behavior_flag() {
         temp.path(),
     );
 
-    // With skip_only, farewell should still run even though greet was skipped
     expect_or_dump(&mut s, "SimpleApp", "Header");
     expect_or_dump(&mut s, "Total:", "Summary after skip-behavior");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// ENV VAR OVERRIDES
-// =====================================================================
-
 /// Environment variable overrides skip the prompt entirely.
 #[test]
 fn run_env_var_overrides_prompt() {
     let temp = setup_project(CUSTOM_PROMPTS_CONFIG);
-    let mut s = spawn_bivvy_with_env(
-        &["run"],
-        temp.path(),
-        &[("TARGET", "staging")],
-    );
+    let mut s = spawn_bivvy_with_env(&["run"], temp.path(), &[("TARGET", "staging")]);
 
-    // Should NOT show "Deploy target" prompt — env var bypasses it
     expect_or_dump(&mut s, "Deploy", "Deploy step title visible");
     expect_or_dump(&mut s, "Total:", "Summary after env var override");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH — Missing config
-// =====================================================================
 
 /// Running without a config suggests `bivvy init`.
 #[test]
@@ -915,7 +958,6 @@ fn run_empty_config_fails() {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
-    // Empty config is a configuration error: exit code 2.
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -943,7 +985,6 @@ fn run_malformed_yaml_fails() {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
-    // Malformed config is a configuration error: exit code 2.
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -952,8 +993,6 @@ fn run_malformed_yaml_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let combined = format!("{stdout}{stderr}");
-    // The parse error message must mention the config file and indicate an error.
-    // Check for a concrete error signal rather than weak substring matching.
     assert!(
         combined.to_lowercase().contains("error")
             || combined.to_lowercase().contains("failed")
@@ -1051,11 +1090,10 @@ workflows:
         .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
-    // Empty command is a configuration error: exit code 2.
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "Empty command should exit with code 2 (configuration error)"
+        Some(1),
+        "Empty command should exit with code 1 (step failure)"
     );
     let combined = format!(
         "{}{}",
@@ -1076,7 +1114,6 @@ fn run_failing_step_shows_error() {
     let temp = setup_project(FAILING_STEP_CONFIG);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    // The "bad" step runs `git --no-such-flag-xyz` which exits non-zero
     expect_or_dump(&mut s, "Bad step", "Failing step title visible");
     expect_or_dump(&mut s, "failed", "Failure reported in output");
     let _output = read_to_eof(&mut s);
@@ -1095,17 +1132,17 @@ fn run_no_color_flag() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// COMBINATION FLAGS
-// =====================================================================
-
 /// --dry-run + --verbose shows detailed preview.
 #[test]
 fn run_dry_run_verbose() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
     let mut s = spawn_bivvy(&["run", "--dry-run", "--verbose"], temp.path());
 
-    expect_or_dump(&mut s, "Running in dry-run mode - no commands will be executed", "Dry-run with verbose");
+    expect_or_dump(
+        &mut s,
+        "Running in dry-run mode - no commands will be executed",
+        "Dry-run with verbose",
+    );
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
@@ -1145,13 +1182,6 @@ fn run_quiet_non_interactive() {
     );
 }
 
-// =====================================================================
-// MULTI-STEP INTERACTION MATRIX
-//
-// Each test exercises a specific keyboard input at each of 4 steps.
-// Named by the input sequence: y=yes, n=no, e=enter, s=space, esc=escape
-// =====================================================================
-
 /// y, y, y, n — accept first 3, skip last.
 #[test]
 fn interactive_seq_yyyn() {
@@ -1163,26 +1193,32 @@ fn interactive_seq_yyyn() {
     wait_and_answer(&s, "Recent git history?", KEY_Y, "Step 3: y");
     wait_and_answer(&s, "Project summary?", KEY_N, "Step 4: n");
 
-    // Steps 1-3 ran; step 4 declined.
-    wait_for(&s, "3 run", "Three steps ran (yyyn)");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(output.contains("✓ count-lines"), "Step 2 ran:\n{output}");
+    assert!(output.contains("✓ git-log"), "Step 3 ran:\n{output}");
+    assert!(output.contains("○ summary"), "Step 4 declined:\n{output}");
     assert_exit_code(&s, 0);
 }
 
-/// n, y, y, y — skip first, dependents auto-skipped.
 #[test]
 fn interactive_seq_nyyy() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_N, "Step 1: n");
-    // All steps depend (transitively) on list-files → 0 run
-    wait_for(&s, "0 run", "Zero steps ran after skip-first");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("User declined"),
+        "Step 1 declined:\n{output}"
+    );
+    assert!(
+        output.contains("Dependency skipped"),
+        "Dependents skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// y, n, y — step 4 auto-skipped because count-lines was declined.
 #[test]
 fn interactive_seq_ynyn() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
@@ -1191,55 +1227,73 @@ fn interactive_seq_ynyn() {
     wait_and_answer(&s, "List project files?", KEY_Y, "Step 1: y");
     wait_and_answer(&s, "Count source lines?", KEY_N, "Step 2: n");
     wait_and_answer(&s, "Recent git history?", KEY_Y, "Step 3: y");
-    // list-files and git-log ran; count-lines skipped; summary auto-skipped.
-    wait_for(&s, "2 run", "Two steps ran (ynyn)");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(
+        output.contains("○ count-lines"),
+        "Step 2 declined:\n{output}"
+    );
+    assert!(output.contains("✓ git-log"), "Step 3 ran:\n{output}");
+    assert!(
+        output.contains("○ summary"),
+        "Step 4 auto-skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// enter, enter, enter, enter — all defaults (no for skippable steps).
 #[test]
 fn interactive_seq_all_enter() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_ENTER, "Step 1: enter");
-    // Default=no → step 1 skipped → dependents skipped
-    wait_for(&s, "0 run", "Zero steps ran after all-enter (default=no)");
-    let _output = read_to_eof(&mut s);
+    wait_and_answer(&s, "Count source lines?", KEY_ENTER, "Step 2: enter");
+    wait_and_answer(&s, "Recent git history?", KEY_ENTER, "Step 3: enter");
+    wait_and_answer(&s, "Project summary?", KEY_ENTER, "Step 4: enter");
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(output.contains("✓ summary"), "Step 4 ran:\n{output}");
     assert_exit_code(&s, 0);
 }
 
-/// space, space, space, space — all space (confirms default=no).
 #[test]
 fn interactive_seq_all_space() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_SPACE, "Step 1: space");
-    wait_for(&s, "0 run", "Zero steps ran after all-space (default=no)");
-    let _output = read_to_eof(&mut s);
+    wait_and_answer(&s, "Count source lines?", KEY_SPACE, "Step 2: space");
+    wait_and_answer(&s, "Recent git history?", KEY_SPACE, "Step 3: space");
+    wait_and_answer(&s, "Project summary?", KEY_SPACE, "Step 4: space");
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(output.contains("✓ summary"), "Step 4 ran:\n{output}");
     assert_exit_code(&s, 0);
 }
 
-/// y, space(=no), n — step 4 auto-skipped because both deps declined.
 #[test]
 fn interactive_seq_y_space_n_enter() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
     wait_and_answer(&s, "List project files?", KEY_Y, "Step 1: y");
-    wait_and_answer(&s, "Count source lines?", KEY_SPACE, "Step 2: space (default=no)");
+    wait_and_answer(
+        &s,
+        "Count source lines?",
+        KEY_SPACE,
+        "Step 2: space (default=yes)",
+    );
     wait_and_answer(&s, "Recent git history?", KEY_N, "Step 3: n");
-    // Only list-files ran.
-    wait_for(&s, "1 run", "One step ran (y-space-n)");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(output.contains("✓ list-files"), "Step 1 ran:\n{output}");
+    assert!(output.contains("✓ count-lines"), "Step 2 ran:\n{output}");
+    assert!(output.contains("○ git-log"), "Step 3 declined:\n{output}");
+    assert!(
+        output.contains("○ summary"),
+        "Step 4 auto-skipped:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// MARKER COMPLETED CHECK
-// =====================================================================
 
 /// First run with marker completed_check runs the step.
 /// Second run should detect the marker and show "Already complete".
@@ -1259,22 +1313,14 @@ fn marker_completed_check_first_run() {
 fn marker_completed_check_second_run_detects_completion() {
     let temp = setup_project_with_git(MARKER_CHECK_CONFIG);
 
-    // First run to set the marker
     run_workflow_silently(temp.path());
 
-    // Second run — marker should detect completion; step is skippable
-    // so it prompts "Already complete. Re-run?"
     let mut s = spawn_bivvy(&["run"], temp.path());
     expect_or_dump(&mut s, "MarkerApp", "Second run header");
-    // The marker step is skippable: false, so it re-runs without prompting
     expect_or_dump(&mut s, "Total:", "Second run completes");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// ALL / ANY COMBINATORS FOR COMPLETED_CHECK
-// =====================================================================
 
 /// `all` combinator: both file_exists and command_succeeds pass.
 #[test]
@@ -1282,8 +1328,6 @@ fn all_completed_check_both_pass() {
     let temp = setup_project_with_git(ALL_CHECK_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Cargo.toml exists and rustc --version succeeds, so the all check passes.
-    // Step is skippable: false, so it runs regardless of check.
     expect_or_dump(&mut s, "AllCheckApp", "All-check header");
     expect_or_dump(&mut s, "1 run", "All-check step ran");
     let _output = read_to_eof(&mut s);
@@ -1296,7 +1340,6 @@ fn any_completed_check_one_passes() {
     let temp = setup_project_with_git(ANY_CHECK_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // nonexistent file fails but rustc --version succeeds, so any check passes.
     expect_or_dump(&mut s, "AnyCheckApp", "Any-check header");
     expect_or_dump(&mut s, "1 run", "Any-check step ran");
     let _output = read_to_eof(&mut s);
@@ -1326,14 +1369,18 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Both checks pass → "Already complete" prompt
-    wait_and_answer(&s, "Already complete", KEY_N, "Skip all-check");
-    wait_for(&s, "Total:", "Summary after skipping all-check");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("✓ Satisfied (All passed:"),
+        "Both checks pass and mark step satisfied:\n{output}"
+    );
+    assert!(
+        output.contains("1 already satisfied"),
+        "Summary shows satisfied:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-/// `any` combinator with skippable step where any check passes.
 #[test]
 fn any_completed_check_skippable_shows_already_complete() {
     let config = r#"
@@ -1356,18 +1403,18 @@ workflows:
     let temp = setup_project_with_git(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // rustc check passes → "Already complete" prompt
-    wait_and_answer(&s, "Already complete", KEY_Y, "Rerun any-check");
-    wait_for(&s, "1 run", "Summary shows 1 run");
-    let _output = read_to_eof(&mut s);
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("✓ Satisfied (Any:"),
+        "Passing any check marks step satisfied:\n{output}"
+    );
+    assert!(
+        output.contains("1 already satisfied"),
+        "Summary shows satisfied:\n{output}"
+    );
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// PRECONDITION
-// =====================================================================
-
-/// Step with a passing precondition runs normally.
 #[test]
 fn precondition_passes_step_runs() {
     let temp = setup_project_with_git(PRECONDITION_CONFIG);
@@ -1379,33 +1426,33 @@ fn precondition_passes_step_runs() {
     assert_exit_code(&s, 0);
 }
 
-/// Step with a failing precondition does not run its command.
 #[test]
 fn precondition_fails_step_blocked() {
     let temp = setup_project(FAILING_PRECONDITION_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // The step should fail because the precondition command exits non-zero
-    expect_or_dump(&mut s, "Precondition failed", "Precondition failure reported");
+    expect_or_dump(
+        &mut s,
+        "⊘ Blocked (precondition failed:",
+        "Precondition failure reported",
+    );
     let _output = read_to_eof(&mut s);
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 6);
 }
 
-/// --force does NOT bypass preconditions.
 #[test]
 fn precondition_not_bypassed_by_force() {
     let temp = setup_project(FAILING_PRECONDITION_CONFIG);
     let mut s = spawn_bivvy(&["run", "--force", "guarded-fail"], temp.path());
 
-    // Even with --force, precondition should still block the step
-    expect_or_dump(&mut s, "Precondition failed", "Precondition still enforced with --force");
+    expect_or_dump(
+        &mut s,
+        "⊘ Blocked (precondition failed:",
+        "Precondition still enforced with --force",
+    );
     let _output = read_to_eof(&mut s);
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 6);
 }
-
-// =====================================================================
-// --ci FLAG
-// =====================================================================
 
 /// --ci flag is accepted and runs non-interactively.
 #[test]
@@ -1413,8 +1460,6 @@ fn ci_flag_runs_non_interactively() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
     let mut s = spawn_bivvy(&["run", "--ci"], temp.path());
 
-    // --ci is deprecated alias for --non-interactive + --env ci
-    // It should complete without prompts
     expect_or_dump(&mut s, "TestProject", "CI flag header");
     expect_or_dump(&mut s, "6 run", "CI completes all steps without prompts");
     let _output = read_to_eof(&mut s);
@@ -1427,16 +1472,11 @@ fn ci_flag_skips_interactive_prompts() {
     let temp = setup_project_with_git(INTERACTIVE_CONFIG);
     let mut s = spawn_bivvy(&["run", "--ci"], temp.path());
 
-    // Should complete without needing interactive input
     expect_or_dump(&mut s, "InteractiveTest", "CI header");
     expect_or_dump(&mut s, "Total:", "CI completes without prompts");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// EXIT CODES
-// =====================================================================
 
 /// Successful workflow exits with code 0.
 #[test]
@@ -1511,16 +1551,8 @@ fn exit_code_dry_run_success() {
         .stderr(std::process::Stdio::null())
         .status()
         .expect("Failed to run bivvy");
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "Dry run should exit with code 0"
-    );
+    assert_eq!(status.code(), Some(0), "Dry run should exit with code 0");
 }
-
-// =====================================================================
-// SENSITIVE STEP
-// =====================================================================
 
 /// Sensitive step with --non-interactive runs but masks output.
 #[test]
@@ -1528,9 +1560,7 @@ fn sensitive_step_non_interactive() {
     let temp = setup_project(SENSITIVE_CONFIG);
     let mut s = spawn_bivvy(&["run", "--non-interactive"], temp.path());
 
-    // Normal step output should be visible
     expect_or_dump(&mut s, "Normal step", "Normal step title visible");
-    // Sensitive step should show its title
     expect_or_dump(&mut s, "Handle secrets", "Sensitive step title visible");
     expect_or_dump(&mut s, "Total:", "Summary after sensitive step");
     let _output = read_to_eof(&mut s);
@@ -1554,8 +1584,12 @@ workflows:
     let temp = setup_project(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Sensitive step should prompt "Handles sensitive data. Continue?"
-    wait_and_answer(&s, "Handles sensitive data. Continue?", KEY_Y, "Confirm sensitive step");
+    wait_and_answer(
+        &s,
+        "Handles sensitive data. Continue?",
+        KEY_Y,
+        "Confirm sensitive step",
+    );
     wait_for(&s, "Total:", "Summary after sensitive step");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
@@ -1578,28 +1612,23 @@ workflows:
     let temp = setup_project(config);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Decline the sensitive step
-    wait_and_answer(&s, "Handles sensitive data. Continue?", KEY_N, "Decline sensitive step");
+    wait_and_answer(
+        &s,
+        "Handles sensitive data. Continue?",
+        KEY_N,
+        "Decline sensitive step",
+    );
     wait_for(&s, "Total:", "Summary after declining sensitive step");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// CUSTOM PROMPTS (select/confirm/input via PTY)
-// =====================================================================
-
 /// Custom select prompt with env var override bypasses the prompt.
 #[test]
 fn custom_prompt_select_with_env_override() {
     let temp = setup_project(CUSTOM_PROMPTS_CONFIG);
-    let mut s = spawn_bivvy_with_env(
-        &["run"],
-        temp.path(),
-        &[("TARGET", "staging")],
-    );
+    let mut s = spawn_bivvy_with_env(&["run"], temp.path(), &[("TARGET", "staging")]);
 
-    // Env var should bypass the prompt and set the variable
     expect_or_dump(&mut s, "Deploy", "Deploy step title visible");
     expect_or_dump(&mut s, "Total:", "Summary after env override");
     let _output = read_to_eof(&mut s);
@@ -1612,8 +1641,6 @@ fn custom_prompt_select_first_option() {
     let temp = setup_project(CUSTOM_PROMPTS_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // The select prompt should appear with "Deploy target"
-    // Press Enter to accept default (first option = Staging)
     wait_and_answer(&s, "Deploy target", KEY_ENTER, "Select first option");
     wait_for(&s, "Total:", "Summary after selecting first option");
     let _output = read_to_eof(&mut s);
@@ -1626,7 +1653,6 @@ fn custom_prompt_select_second_option() {
     let temp = setup_project(CUSTOM_PROMPTS_CONFIG);
     let mut s = spawn_bivvy(&["run"], temp.path());
 
-    // Navigate to second option
     wait_and_send_keys(&s, "Deploy target", ARROW_DOWN, "Arrow to Production");
     std::thread::sleep(std::time::Duration::from_millis(100));
     send_key(&s, KEY_ENTER);
@@ -1636,21 +1662,15 @@ fn custom_prompt_select_second_option() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// MID-WORKFLOW OUTPUT VERIFICATION
-// =====================================================================
-
 /// Verify output appears between steps during workflow execution.
 #[test]
 fn mid_workflow_output_between_steps() {
     let temp = setup_project_with_git(REALISTIC_CONFIG);
     let mut s = spawn_bivvy(&["run", "--verbose"], temp.path());
 
-    // Verify step titles appear in order during execution
     expect_or_dump(&mut s, "TestProject", "Header first");
     expect_or_dump(&mut s, "Verify toolchain", "Step 1 title");
     expect_or_dump(&mut s, "Verify git repository", "Step 2 title");
-    // Later steps
     expect_or_dump(&mut s, "Generate build manifest", "Step 5 title");
     expect_or_dump(&mut s, "Verify build manifest", "Step 6 title");
     expect_or_dump(&mut s, "6 run", "Summary");
@@ -1666,7 +1686,11 @@ fn mid_workflow_verbose_info_shows_step_titles() {
 
     expect_or_dump(&mut s, "TestProject", "Header");
     expect_or_dump(&mut s, "Verify toolchain", "Step 1 title visible");
-    expect_or_dump(&mut s, "Gather project info", "Gather-info step title visible");
+    expect_or_dump(
+        &mut s,
+        "Gather project info",
+        "Gather-info step title visible",
+    );
     expect_or_dump(&mut s, "3 run", "Info workflow summary");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
@@ -1683,4 +1707,95 @@ fn mid_workflow_step_output_content() {
     expect_or_dump(&mut s, "Say goodbye", "Farewell step title visible");
     let _output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
+}
+
+/// Interrupting an interactive `bivvy run` prompt with Ctrl-C exits with 130 or SIGINT.
+#[test]
+fn run_interrupted_exit_code_130() {
+    let config = r#"
+app_name: "InterruptTest"
+steps:
+  deps:
+    title: "Install deps"
+    command: "rustc --version"
+    confirm: true
+workflows:
+  default:
+    steps: [deps]
+"#;
+    let temp = setup_project_with_git(config);
+    let s = spawn_bivvy(&["run"], temp.path());
+
+    wait_for(
+        &s,
+        "Install deps?",
+        "deps confirm prompt should appear before interrupt",
+    );
+    send_key(&s, KEY_CTRL_C);
+
+    use expectrl::{Signal, WaitStatus};
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let status = loop {
+        match s.get_process().status() {
+            Ok(WaitStatus::StillAlive) => {
+                if start.elapsed() > Duration::from_secs(10) {
+                    panic!("bivvy did not exit within 10s of Ctrl-C");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(other) => break other,
+            Err(e) => panic!("waitpid failed: {e}"),
+        }
+    };
+    match status {
+        WaitStatus::Exited(_, code) => {
+            assert_eq!(code, 130, "Ctrl+C should produce exit code 130, got {code}");
+        }
+        WaitStatus::Signaled(_, sig, _) => {
+            assert_eq!(
+                sig,
+                Signal::SIGINT,
+                "Expected SIGINT if signal-terminated, got {sig:?}"
+            );
+        }
+        other => panic!("Unexpected wait status: {other:?}"),
+    }
+}
+
+/// Config-defined input prompt without a default rejects empty input and re-prompts.
+#[test]
+fn custom_prompt_input_rejects_empty_without_default() {
+    let config = r#"
+app_name: "InputPromptApp"
+steps:
+  tag:
+    title: "Write tag"
+    command: "printf '%s' '${tag}' > .tag.txt"
+    skippable: false
+    prompts:
+      - key: tag
+        question: "Release tag"
+        type: input
+workflows:
+  default:
+    steps: [tag]
+"#;
+    let temp = setup_project(config);
+    let mut s = spawn_bivvy(&["run"], temp.path());
+
+    expect_or_dump(&mut s, "Release tag", "Input prompt should appear");
+    s.send_line("").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    s.send_line("v2.0.0").unwrap();
+
+    let output = read_to_eof(&mut s);
+    assert!(
+        output.contains("1 run · 0 skipped"),
+        "Step should complete after non-empty input, got:\n{output}"
+    );
+    assert_exit_code(&s, 0);
+
+    let written = std::fs::read_to_string(temp.path().join(".tag.txt")).unwrap();
+    assert_eq!(written, "v2.0.0");
 }

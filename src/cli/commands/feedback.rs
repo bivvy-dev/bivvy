@@ -189,7 +189,6 @@ fn capture_interactive(
         return Ok(1);
     }
 
-    // Ask for category first
     let category_prompt = Prompt {
         key: "feedback_category".to_string(),
         question: "What kind of feedback?".to_string(),
@@ -224,7 +223,7 @@ fn capture_interactive(
     let prompt = Prompt {
         key: "feedback_message".to_string(),
         question: "Describe your feedback:".to_string(),
-        prompt_type: PromptType::Input,
+        prompt_type: PromptType::OptionalInput,
         default: None,
     };
 
@@ -239,7 +238,6 @@ fn capture_interactive(
         return Ok(1);
     }
 
-    // Merge category into tags
     let mut all_tags = tags;
     if !category.is_empty() && category != "other" {
         all_tags.insert(0, category.clone());
@@ -249,7 +247,7 @@ fn capture_interactive(
         let tag_prompt = Prompt {
             key: "feedback_tags".to_string(),
             question: "Tags (optional, comma-separated):".to_string(),
-            prompt_type: PromptType::Input,
+            prompt_type: PromptType::OptionalInput,
             default: None,
         };
 

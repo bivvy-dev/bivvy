@@ -1,0 +1,22 @@
+---
+source: tests/system/system_feedback_tests.rs
+expression: text
+---
+Resolve a feedback entry
+
+Usage: bivvy feedback resolve [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Feedback ID
+
+Options:
+  -c, --config <CONFIG>    Path to config file (overrides default .bivvy/config.yml)
+  -n, --note <NOTE>        Resolution note
+  -p, --project <PROJECT>  Path to project root (overrides current directory)
+  -v, --verbose            Show verbose output
+  -q, --quiet              Minimal output
+      --no-color           Disable colored output
+      --debug              Enable debug logging
+      --trust              Trust remote config, script, and template source URLs without prompting
+  -h, --help               Print help
+  -V, --version            Print version

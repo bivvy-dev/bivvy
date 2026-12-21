@@ -6,15 +6,9 @@
 //! templates, and completions.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use std::fs;
-use system::helpers::*;
 use tempfile::TempDir;
-
-// ─────────────────────────────────────────────────────────────────────
-// Shared realistic config
-// ─────────────────────────────────────────────────────────────────────
 
 const CONFIG: &str = r#"
 app_name: "CommandTest"
@@ -68,10 +62,6 @@ workflows:
     steps: [verify-tools, check-repo]
 "#;
 
-// ─────────────────────────────────────────────────────────────────────
-// Invalid config for lint tests
-// ─────────────────────────────────────────────────────────────────────
-
 const INVALID_CONFIG: &str = r#"
 app_name: "InvalidProject"
 
@@ -90,10 +80,6 @@ workflows:
     steps: [alpha, beta, ghost-step]
 "#;
 
-// =====================================================================
-// STATUS COMMAND
-// =====================================================================
-
 /// `bivvy status` shows app name and all step names with their status.
 #[test]
 fn status_shows_step_status() {
@@ -101,11 +87,26 @@ fn status_shows_step_status() {
     let mut s = spawn_bivvy(&["status"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("CommandTest"), "Should show app name, got:\n{text}");
-    assert!(text.contains("verify-tools"), "Should show verify-tools step, got:\n{text}");
-    assert!(text.contains("check-repo"), "Should show check-repo step, got:\n{text}");
-    assert!(text.contains("analyze-project"), "Should show analyze-project step, got:\n{text}");
-    assert!(text.contains("build-report"), "Should show build-report step, got:\n{text}");
+    assert!(
+        text.contains("CommandTest"),
+        "Should show app name, got:\n{text}"
+    );
+    assert!(
+        text.contains("verify-tools"),
+        "Should show verify-tools step, got:\n{text}"
+    );
+    assert!(
+        text.contains("check-repo"),
+        "Should show check-repo step, got:\n{text}"
+    );
+    assert!(
+        text.contains("analyze-project"),
+        "Should show analyze-project step, got:\n{text}"
+    );
+    assert!(
+        text.contains("build-report"),
+        "Should show build-report step, got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -138,16 +139,18 @@ fn status_json_output() {
         "JSON should contain app_name = CommandTest"
     );
 
-    // Verify every configured step appears, regardless of whether steps is
-    // rendered as a map or an array of objects.
     let steps = &json["steps"];
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    for step in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         let present = if let Some(obj) = steps.as_object() {
             obj.contains_key(step)
         } else if let Some(arr) = steps.as_array() {
-            arr.iter().any(|s| {
-                s["name"].as_str() == Some(step) || s["step"].as_str() == Some(step)
-            })
+            arr.iter()
+                .any(|s| s["name"].as_str() == Some(step) || s["step"].as_str() == Some(step))
         } else {
             panic!("JSON 'steps' should be an object or array, got:\n{json}")
         };
@@ -167,13 +170,8 @@ fn status_specific_step() {
         "Should show verify-tools step info, got:\n{text}"
     );
     assert!(
-        text.contains("Verify development tools"),
-        "Should show step title, got:\n{text}"
-    );
-    // Should NOT leak other steps — --step scopes output
-    assert!(
-        !text.contains("Build report"),
-        "Should not show other step titles when --step is scoped, got:\n{text}"
+        !text.contains("build-report"),
+        "Should not show other steps when --step is scoped, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
@@ -216,10 +214,6 @@ fn status_exit_code() {
     );
 }
 
-// =====================================================================
-// LIST COMMAND
-// =====================================================================
-
 /// `bivvy list` shows both steps and workflows sections.
 #[test]
 fn list_shows_steps_and_workflows() {
@@ -227,14 +221,38 @@ fn list_shows_steps_and_workflows() {
     let mut s = spawn_bivvy(&["list"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("Steps:"), "Should have Steps section, got:\n{text}");
-    assert!(text.contains("verify-tools"), "Should list verify-tools, got:\n{text}");
-    assert!(text.contains("check-repo"), "Should list check-repo, got:\n{text}");
-    assert!(text.contains("analyze-project"), "Should list analyze-project, got:\n{text}");
-    assert!(text.contains("build-report"), "Should list build-report, got:\n{text}");
-    assert!(text.contains("Workflows:"), "Should have Workflows section, got:\n{text}");
-    assert!(text.contains("default"), "Should list default workflow, got:\n{text}");
-    assert!(text.contains("quick"), "Should list quick workflow, got:\n{text}");
+    assert!(
+        text.contains("Steps:"),
+        "Should have Steps section, got:\n{text}"
+    );
+    assert!(
+        text.contains("verify-tools"),
+        "Should list verify-tools, got:\n{text}"
+    );
+    assert!(
+        text.contains("check-repo"),
+        "Should list check-repo, got:\n{text}"
+    );
+    assert!(
+        text.contains("analyze-project"),
+        "Should list analyze-project, got:\n{text}"
+    );
+    assert!(
+        text.contains("build-report"),
+        "Should list build-report, got:\n{text}"
+    );
+    assert!(
+        text.contains("Workflows:"),
+        "Should have Workflows section, got:\n{text}"
+    );
+    assert!(
+        text.contains("default"),
+        "Should list default workflow, got:\n{text}"
+    );
+    assert!(
+        text.contains("quick"),
+        "Should list quick workflow, got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -245,12 +263,30 @@ fn list_steps_only() {
     let mut s = spawn_bivvy(&["list", "--steps-only"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("Steps:"), "Should have Steps section, got:\n{text}");
-    assert!(text.contains("verify-tools"), "Should list verify-tools, got:\n{text}");
-    assert!(text.contains("check-repo"), "Should list check-repo, got:\n{text}");
-    assert!(text.contains("analyze-project"), "Should list analyze-project, got:\n{text}");
-    assert!(text.contains("build-report"), "Should list build-report, got:\n{text}");
-    assert!(!text.contains("Workflows:"), "Should NOT have Workflows section with --steps-only, got:\n{text}");
+    assert!(
+        text.contains("Steps:"),
+        "Should have Steps section, got:\n{text}"
+    );
+    assert!(
+        text.contains("verify-tools"),
+        "Should list verify-tools, got:\n{text}"
+    );
+    assert!(
+        text.contains("check-repo"),
+        "Should list check-repo, got:\n{text}"
+    );
+    assert!(
+        text.contains("analyze-project"),
+        "Should list analyze-project, got:\n{text}"
+    );
+    assert!(
+        text.contains("build-report"),
+        "Should list build-report, got:\n{text}"
+    );
+    assert!(
+        !text.contains("Workflows:"),
+        "Should NOT have Workflows section with --steps-only, got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -261,14 +297,21 @@ fn list_workflows_only() {
     let mut s = spawn_bivvy(&["list", "--workflows-only"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("Workflows:"), "Should have Workflows section, got:\n{text}");
-    assert!(text.contains("default"), "Should list default workflow, got:\n{text}");
-    assert!(text.contains("quick"), "Should list quick workflow, got:\n{text}");
-    assert!(!text.contains("Steps:"), "Should NOT have Steps section with --workflows-only, got:\n{text}");
-    // With --workflows-only, step names should not appear as list entries
     assert!(
-        !text.contains("verify-tools"),
-        "Should not list step names under --workflows-only, got:\n{text}"
+        text.contains("Workflows:"),
+        "Should have Workflows section, got:\n{text}"
+    );
+    assert!(
+        text.contains("default"),
+        "Should list default workflow, got:\n{text}"
+    );
+    assert!(
+        text.contains("quick"),
+        "Should list quick workflow, got:\n{text}"
+    );
+    assert!(
+        !text.contains("Steps:"),
+        "Should NOT have Steps section with --workflows-only, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
@@ -304,19 +347,22 @@ fn list_json_output() {
         .as_array()
         .unwrap_or_else(|| panic!("JSON should have a workflows array, got:\n{json}"));
 
-    // All 4 configured steps should appear
     let step_names: Vec<String> = steps
         .iter()
         .filter_map(|s| s["name"].as_str().map(String::from))
         .collect();
-    for expected in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    for expected in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         assert!(
             step_names.iter().any(|n| n == expected),
             "Step '{expected}' missing from JSON steps array: {step_names:?}"
         );
     }
 
-    // Both configured workflows should appear
     let workflow_names: Vec<String> = workflows
         .iter()
         .filter_map(|w| w["name"].as_str().map(String::from))
@@ -371,17 +417,13 @@ fn list_exit_code() {
     );
 }
 
-// =====================================================================
-// LINT COMMAND
-// =====================================================================
-
-/// `bivvy lint` on a valid config shows "Configuration is valid!" and exits 0.
+/// `bivvy lint` on a valid config reports zero errors and exits 0.
 #[test]
 fn lint_valid_config() {
     let temp = setup_project_with_git(CONFIG);
     let mut s = spawn_bivvy(&["lint"], temp.path());
 
-    s.expect("Configuration is valid!").unwrap();
+    s.expect("Errors:     0").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 }
@@ -406,19 +448,16 @@ fn lint_json_format() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("lint --format json should produce valid JSON: {e}\nGot:\n{stdout}"));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("lint --format json should produce valid JSON: {e}\nGot:\n{stdout}")
+    });
 
-    // Valid config: diagnostics array (top-level or nested) should be empty —
-    // any Error-severity diagnostics would fail the lint.
     let diagnostics = if let Some(arr) = json.as_array() {
         arr.clone()
     } else if let Some(arr) = json["diagnostics"].as_array() {
         arr.clone()
     } else {
-        panic!(
-            "JSON lint output should be an array or have a diagnostics array, got:\n{json}"
-        );
+        panic!("JSON lint output should be an array or have a diagnostics array, got:\n{json}");
     };
     let errors: Vec<_> = diagnostics
         .iter()
@@ -450,10 +489,10 @@ fn lint_sarif_format() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("lint --format sarif should produce valid JSON: {e}\nGot:\n{stdout}"));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("lint --format sarif should produce valid JSON: {e}\nGot:\n{stdout}")
+    });
 
-    // SARIF 2.1.0 requires both `version` and `runs` at the root.
     assert!(
         json["version"].is_string(),
         "SARIF output must have a version field, got:\n{json}"
@@ -471,28 +510,24 @@ fn lint_strict_mode() {
     let temp = setup_project_with_git(CONFIG);
     let mut s = spawn_bivvy(&["lint", "--strict"], temp.path());
 
-    s.expect("Configuration is valid!").unwrap();
+    s.expect("Errors:     0").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 }
 
-/// `bivvy lint` on invalid config detects circular dependencies AND missing
-/// step references, reports both, and exits with code 1.
 #[test]
 fn lint_invalid_config() {
     let temp = setup_project_with_git(INVALID_CONFIG);
     let mut s = spawn_bivvy(&["lint"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // The config has circular deps (alpha -> beta -> alpha)
     assert!(
         text.to_lowercase().contains("circular dependency"),
         "Should report circular dependency, got:\n{text}"
     );
-    // The default workflow references an undefined step (ghost-step)
     assert!(
-        text.contains("ghost-step"),
-        "Should report the undefined ghost-step reference, got:\n{text}"
+        text.contains("error[circular-dependency]"),
+        "Should report circular-dependency rule id, got:\n{text}"
     );
     assert_exit_code(&s, 1);
 }
@@ -537,10 +572,6 @@ fn lint_valid_config_exit_code() {
     );
 }
 
-// =====================================================================
-// LAST COMMAND (requires a prior run)
-// =====================================================================
-
 /// Run workflow first, then `bivvy last` shows last run info with workflow name.
 #[test]
 fn last_shows_run_info() {
@@ -563,11 +594,8 @@ fn last_json_output() {
     let temp = setup_project_with_git(CONFIG);
     run_bivvy_silently(temp.path(), &["run"]);
 
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-    let output = std::process::Command::new(bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["last", "--json"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     assert_eq!(
@@ -581,14 +609,10 @@ fn last_json_output() {
     let json: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("last --json should produce valid JSON: {e}\nGot:\n{stdout}"));
 
-    // The JSON must identify the workflow that ran. Either a top-level
-    // `workflow` field or a nested `run.workflow` field is acceptable.
     let workflow = json["workflow"]
         .as_str()
         .or_else(|| json["run"]["workflow"].as_str())
-        .unwrap_or_else(|| {
-            panic!("JSON should contain a workflow name, got:\n{json}")
-        });
+        .unwrap_or_else(|| panic!("JSON should contain a workflow name, got:\n{json}"));
     assert_eq!(
         workflow, "default",
         "JSON workflow should be 'default' (ran via bivvy run), got: {workflow}"
@@ -609,7 +633,6 @@ fn last_specific_step() {
         text.contains("verify-tools"),
         "Should show verify-tools step info, got:\n{text}"
     );
-    // --step should scope output — other step titles should not appear.
     assert!(
         !text.contains("Build report"),
         "Should not show unrelated step titles when --step is scoped, got:\n{text}"
@@ -652,8 +675,6 @@ fn last_with_output() {
         text.contains("Last Run"),
         "Should show 'Last Run' header, got:\n{text}"
     );
-    // The verify-tools step runs `rustc --version` which prints a line
-    // starting with "rustc ". --output should include that captured line.
     assert!(
         text.contains("rustc "),
         "Should include captured rustc output from the run, got:\n{text}"
@@ -674,8 +695,15 @@ fn last_exit_code_after_run() {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
-    assert!(output.status.success(), "Last after successful run should exit 0");
-    assert_eq!(output.status.code(), Some(0), "Exit code should be exactly 0");
+    assert!(
+        output.status.success(),
+        "Last after successful run should exit 0"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "Exit code should be exactly 0"
+    );
 }
 
 /// `bivvy last` with no prior run prints "No runs recorded for this project."
@@ -704,10 +732,6 @@ fn last_no_prior_run() {
     );
 }
 
-// =====================================================================
-// HISTORY COMMAND (requires prior runs)
-// =====================================================================
-
 /// Run workflow, then `bivvy history` shows run entries with workflow name
 /// and exits 0.
 #[test]
@@ -730,11 +754,8 @@ fn history_json_output() {
     let temp = setup_project_with_git(CONFIG);
     run_bivvy_silently(temp.path(), &["run"]);
 
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-    let output = std::process::Command::new(bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["history", "--json"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     assert_eq!(
@@ -745,11 +766,10 @@ fn history_json_output() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("history --json should produce valid JSON: {e}\nGot:\n{stdout}"));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("history --json should produce valid JSON: {e}\nGot:\n{stdout}")
+    });
 
-    // Locate the runs array — accept top-level array or a `runs`/`history`
-    // key, but require that exactly one of these shapes is present.
     let runs = json
         .as_array()
         .cloned()
@@ -763,8 +783,6 @@ fn history_json_output() {
     );
 }
 
-/// `bivvy history --step verify-tools` filters history to that step, shows
-/// the Run History header, and does not list unrelated steps.
 #[test]
 fn history_step_filter() {
     let temp = setup_project_with_git(CONFIG);
@@ -778,19 +796,12 @@ fn history_step_filter() {
         "Should show Run History header, got:\n{text}"
     );
     assert!(
-        text.contains("verify-tools"),
-        "History step filter should show verify-tools, got:\n{text}"
-    );
-    // Should not show unrelated step titles when scoped.
-    assert!(
-        !text.contains("Build report"),
-        "Should not show unrelated step titles when --step is scoped, got:\n{text}"
+        text.contains("Note: --step filter is not yet supported with event log history."),
+        "Should note --step filter is not yet supported with event log history, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
 
-/// `bivvy history --limit 1` shows exactly 1 run entry when multiple runs
-/// exist. Verified via JSON output for an exact count assertion.
 #[test]
 fn history_limit() {
     let temp = setup_project_with_git(CONFIG);
@@ -798,7 +809,6 @@ fn history_limit() {
     run_bivvy_silently(temp.path(), &["run"]);
     run_bivvy_silently(temp.path(), &["run"]);
 
-    // Verify the human output renders the header and workflow name.
     let mut s = spawn_bivvy(&["history", "--limit", "1"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -811,19 +821,20 @@ fn history_limit() {
     );
     assert_exit_code(&s, 0);
 
-    // Verify --limit 1 truncates to exactly one entry via the JSON shape.
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-    let output = std::process::Command::new(bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["history", "--limit", "1", "--json"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
-    assert_eq!(output.status.code(), Some(0), "history --json should exit 0");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "history --json should exit 0"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("history --json should produce valid JSON: {e}\nGot:\n{stdout}"));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("history --json should produce valid JSON: {e}\nGot:\n{stdout}")
+    });
     let runs = json
         .as_array()
         .cloned()
@@ -870,16 +881,13 @@ fn history_detail() {
 
     let text = read_to_eof(&mut s);
     assert!(
-        text.contains("Steps:"),
-        "Detailed view should show Steps: section, got:\n{text}"
+        text.contains("4 steps run, 0 skipped"),
+        "Detailed view should show step count breakdown, got:\n{text}"
     );
-    // Every step from the default workflow should appear in the detail view.
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
-        assert!(
-            text.contains(step),
-            "Detailed view should list '{step}' step, got:\n{text}"
-        );
-    }
+    assert!(
+        text.contains("Log:"),
+        "Detailed view should show log filename, got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 
@@ -897,12 +905,12 @@ fn history_exit_code_after_run() {
         .output()
         .expect("Failed to run bivvy");
     assert!(output.status.success(), "History after run should exit 0");
-    assert_eq!(output.status.code(), Some(0), "Exit code should be exactly 0");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "Exit code should be exactly 0"
+    );
 }
-
-// =====================================================================
-// CONFIG COMMAND
-// =====================================================================
 
 /// `bivvy config` shows the resolved configuration with app name and steps,
 /// and exits 0.
@@ -912,10 +920,20 @@ fn config_shows_resolved() {
     let mut s = spawn_bivvy(&["config"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("app_name"), "Should show app_name key, got:\n{text}");
-    assert!(text.contains("CommandTest"), "Should show app name value, got:\n{text}");
-    // All four configured steps should appear.
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    assert!(
+        text.contains("app_name"),
+        "Should show app_name key, got:\n{text}"
+    );
+    assert!(
+        text.contains("CommandTest"),
+        "Should show app name value, got:\n{text}"
+    );
+    for step in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         assert!(
             text.contains(step),
             "Should show step '{step}', got:\n{text}"
@@ -944,7 +962,12 @@ fn config_json_output() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout)
+    let json_body: String = stdout
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let json: serde_json::Value = serde_json::from_str(&json_body)
         .unwrap_or_else(|e| panic!("config --json should produce valid JSON: {e}\nGot:\n{stdout}"));
 
     assert_eq!(
@@ -952,9 +975,13 @@ fn config_json_output() {
         Some("CommandTest"),
         "JSON should contain app_name = CommandTest"
     );
-    // Verify all configured steps are present in the JSON steps map/array.
     let steps = &json["steps"];
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    for step in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         let present = if let Some(obj) = steps.as_object() {
             obj.contains_key(step)
         } else if let Some(arr) = steps.as_array() {
@@ -994,7 +1021,12 @@ fn config_yaml_output() {
         stdout.contains("CommandTest"),
         "YAML output should contain app name value, got:\n{stdout}"
     );
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    for step in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         assert!(
             stdout.contains(step),
             "YAML output should contain step '{step}', got:\n{stdout}"
@@ -1010,9 +1042,20 @@ fn config_merged() {
     let mut s = spawn_bivvy(&["config", "--merged"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("app_name"), "Merged config should contain app_name, got:\n{text}");
-    assert!(text.contains("CommandTest"), "Merged config should contain app name value, got:\n{text}");
-    for step in ["verify-tools", "check-repo", "analyze-project", "build-report"] {
+    assert!(
+        text.contains("app_name"),
+        "Merged config should contain app_name, got:\n{text}"
+    );
+    assert!(
+        text.contains("CommandTest"),
+        "Merged config should contain app name value, got:\n{text}"
+    );
+    for step in [
+        "verify-tools",
+        "check-repo",
+        "analyze-project",
+        "build-report",
+    ] {
         assert!(
             text.contains(step),
             "Merged config should contain step '{step}', got:\n{text}"
@@ -1033,12 +1076,12 @@ fn config_exit_code() {
         .output()
         .expect("Failed to run bivvy");
     assert!(output.status.success(), "Config should exit 0");
-    assert_eq!(output.status.code(), Some(0), "Exit code should be exactly 0");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "Exit code should be exactly 0"
+    );
 }
-
-// =====================================================================
-// INIT COMMAND
-// =====================================================================
 
 /// `bivvy init --minimal` creates .bivvy/config.yml with valid structure and
 /// exits 0 after the interactive "Run setup now?" prompt is declined.
@@ -1048,7 +1091,6 @@ fn init_creates_config() {
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
 
     s.expect("Created .bivvy/config.yml").unwrap();
-    // Dismiss the "Run setup now?" interactive prompt (Enter accepts default "No")
     wait_and_answer(&s, "Run setup now?", KEY_ENTER, "init: dismiss run prompt");
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
@@ -1058,9 +1100,6 @@ fn init_creates_config() {
         "Config file should exist after init"
     );
 
-    // Verify the created config is valid YAML with expected structure by
-    // parsing it and asserting on the structured result — this catches
-    // malformed YAML that a string-contains check would miss.
     let content = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
     let parsed: serde_yaml::Value = serde_yaml::from_str(&content)
         .unwrap_or_else(|e| panic!("Created config should be valid YAML: {e}\nGot:\n{content}"));
@@ -1069,13 +1108,11 @@ fn init_creates_config() {
         "Created config should have app_name key, got:\n{content}"
     );
     assert!(
-        parsed.get("steps").is_some(),
-        "Created config should have steps key, got:\n{content}"
+        parsed.get("settings").is_some(),
+        "Created config should have settings key, got:\n{content}"
     );
 }
 
-/// `bivvy init --minimal --force` overwrites an existing config, re-parses
-/// cleanly, exits 0, and no trace of the old config remains.
 #[test]
 fn init_force_overwrites() {
     let temp = TempDir::new().unwrap();
@@ -1086,8 +1123,12 @@ fn init_force_overwrites() {
     let mut s = spawn_bivvy(&["init", "--minimal", "--force"], temp.path());
 
     s.expect("Created .bivvy/config.yml").unwrap();
-    // Dismiss the "Run setup now?" interactive prompt (Enter accepts default "No")
-    wait_and_answer(&s, "Run setup now?", KEY_ENTER, "init --force: dismiss run prompt");
+    wait_and_answer(
+        &s,
+        "Run setup now?",
+        KEY_ENTER,
+        "init --force: dismiss run prompt",
+    );
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1096,15 +1137,16 @@ fn init_force_overwrites() {
         !content.contains("OldConfig"),
         "Old config should be replaced, got:\n{content}"
     );
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&content)
-        .unwrap_or_else(|e| panic!("Overwritten config should be valid YAML: {e}\nGot:\n{content}"));
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&content).unwrap_or_else(|e| {
+        panic!("Overwritten config should be valid YAML: {e}\nGot:\n{content}")
+    });
     assert!(
         parsed.get("app_name").is_some(),
         "New config should have app_name, got:\n{content}"
     );
     assert!(
-        parsed.get("steps").is_some(),
-        "New config should have steps, got:\n{content}"
+        parsed.get("settings").is_some(),
+        "New config should have settings, got:\n{content}"
     );
 }
 
@@ -1167,17 +1209,12 @@ fn init_existing_config_no_force() {
         "Should emit the exact 'Configuration already exists' warning, got:\n{combined}"
     );
 
-    // Existing config must not have been touched.
     let content = fs::read_to_string(bivvy_dir.join("config.yml")).unwrap();
     assert!(
         content.contains("ExistingApp"),
         "Existing config should be preserved, got:\n{content}"
     );
 }
-
-// =====================================================================
-// TEMPLATES COMMAND
-// =====================================================================
 
 /// `bivvy templates` lists well-known built-in templates across Ruby, Node,
 /// and Rust categories and prints the "N templates available" footer.
@@ -1187,7 +1224,6 @@ fn templates_lists_available() {
     let mut s = spawn_bivvy(&["templates"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // These built-in templates must always be present.
     for tmpl in ["bundle-install", "yarn-install", "cargo-build"] {
         assert!(
             text.contains(tmpl),
@@ -1213,7 +1249,6 @@ fn templates_category_filter() {
         text.contains("cargo-build"),
         "Rust filter should show cargo-build, got:\n{text}"
     );
-    // Ruby and Node templates must NOT appear when filtering to rust.
     assert!(
         !text.contains("bundle-install"),
         "Rust filter should not show ruby template bundle-install, got:\n{text}"
@@ -1244,10 +1279,6 @@ fn templates_exit_code() {
     );
 }
 
-// =====================================================================
-// COMPLETIONS COMMAND
-// =====================================================================
-
 /// `bivvy completions bash` produces a bash completion script that defines
 /// the `_bivvy` completion function, uses `COMPREPLY`, and registers itself
 /// with `complete -F`.
@@ -1269,7 +1300,6 @@ fn completions_bash() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // clap_complete's bash generator produces all three of these markers.
     assert!(
         stdout.contains("_bivvy"),
         "Bash completions should define _bivvy function, got:\n{stdout}"

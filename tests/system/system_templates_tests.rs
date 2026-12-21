@@ -5,14 +5,8 @@
 //! template categories from the registry.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use std::fs;
-use system::helpers::*;
-
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
 
 /// Lists all built-in templates with counts.
 #[test]
@@ -21,13 +15,28 @@ fn templates_lists_all() {
     let mut s = spawn_bivvy(&["templates"], temp.path());
 
     let text = read_to_eof(&mut s);
-    assert!(text.contains("cargo-build"), "Should list cargo-build template, got: {}", &text[..text.len().min(500)]);
-    assert!(text.contains("bundle-install"), "Should list bundle-install template, got: {}", &text[..text.len().min(500)]);
-    assert!(text.contains("npm-install"), "Should list npm-install template, got: {}", &text[..text.len().min(500)]);
-    assert!(text.contains("templates available"), "Should show template count line, got: {}", &text[..text.len().min(500)]);
+    assert!(
+        text.contains("cargo-build"),
+        "Should list cargo-build template, got: {}",
+        &text[..text.len().min(500)]
+    );
+    assert!(
+        text.contains("bundle-install"),
+        "Should list bundle-install template, got: {}",
+        &text[..text.len().min(500)]
+    );
+    assert!(
+        text.contains("npm-install"),
+        "Should list npm-install template, got: {}",
+        &text[..text.len().min(500)]
+    );
+    assert!(
+        text.contains("templates available"),
+        "Should show template count line, got: {}",
+        &text[..text.len().min(500)]
+    );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates command should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// Templates output shows the "Available Templates" header.
@@ -43,8 +52,7 @@ fn templates_shows_header() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates command should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// Templates output shows the hint to use `bivvy add`.
@@ -60,13 +68,8 @@ fn templates_shows_add_hint() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates command should exit 0");
+    assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// FLAGS -- Category filtering
-// =====================================================================
 
 /// --category rust shows Rust templates like cargo-build.
 #[test]
@@ -80,7 +83,6 @@ fn templates_category_rust() {
         "Should show cargo-build for --category rust, got: {}",
         &text[..text.len().min(500)]
     );
-    // Should NOT show templates from other categories
     assert!(
         !text.contains("bundle-install"),
         "Should not show Ruby templates when filtering by rust"
@@ -90,8 +92,7 @@ fn templates_category_rust() {
         "Should not show Node templates when filtering by rust"
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category rust should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category node shows Node templates like npm-install and yarn-install.
@@ -112,8 +113,7 @@ fn templates_category_node() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category node should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category ruby shows Ruby templates like bundle-install.
@@ -129,8 +129,7 @@ fn templates_category_ruby() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category ruby should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category python shows Python templates like pip-install.
@@ -146,8 +145,7 @@ fn templates_category_python() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category python should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category go shows Go templates like go-mod-download.
@@ -163,8 +161,7 @@ fn templates_category_go() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category go should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category system shows system templates like brew-bundle.
@@ -180,8 +177,7 @@ fn templates_category_system() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category system should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category java shows Java templates like maven-resolve.
@@ -197,8 +193,7 @@ fn templates_category_java() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category java should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category containers shows container templates like docker-compose-up.
@@ -214,8 +209,7 @@ fn templates_category_containers() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category containers should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --category common shows common templates like env-copy and pre-commit-install.
@@ -236,8 +230,7 @@ fn templates_category_common() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category common should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// --verbose shows extra information per template.
@@ -263,13 +256,8 @@ fn templates_verbose_flag() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --verbose should exit 0");
+    assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// CUSTOM PROJECT-LOCAL TEMPLATES
-// =====================================================================
 
 /// Custom project-local templates appear in the template list.
 #[test]
@@ -284,7 +272,6 @@ workflows:
 "#;
     let temp = setup_project(config);
 
-    // Create a custom template in the project-local templates directory
     let tpl_dir = temp.path().join(".bivvy/templates/steps");
     fs::create_dir_all(&tpl_dir).unwrap();
     fs::write(
@@ -312,13 +299,8 @@ step:
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates with custom template should exit 0");
+    assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HELP
-// =====================================================================
 
 /// --help shows expected description for the templates subcommand.
 #[test]
@@ -332,20 +314,14 @@ fn templates_help() {
         "Help should describe the templates command, got: {}",
         &text[..text.len().min(500)]
     );
-    // Help output should include usage information
     assert!(
         text.contains("Usage") || text.contains("usage") || text.contains("USAGE"),
         "Help should include usage info, got: {}",
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --help should exit 0");
+    assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// Nonexistent category shows zero templates.
 #[test]
@@ -360,8 +336,7 @@ fn templates_nonexistent_category() {
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category nonexistent should exit 0");
+    assert_exit_code(&s, 0);
 }
 
 /// Empty category string shows zero templates or all templates.
@@ -371,14 +346,48 @@ fn templates_empty_category() {
     let mut s = spawn_bivvy(&["templates", "--category", ""], temp.path());
 
     let text = read_to_eof(&mut s);
-    // An empty string category won't match any real category name,
-    // so it should show 0 templates available
     assert!(
         text.contains("0 templates available"),
         "Empty category should show '0 templates available', got: {}",
         &text[..text.len().min(500)]
     );
 
-    let status = s.get_process().wait().unwrap();
-    assert!(status.success(), "templates --category '' should exit 0");
+    assert_exit_code(&s, 0);
+}
+
+/// Filtering by a built-in category hides custom project-local templates.
+#[test]
+fn templates_custom_templates_hidden_by_builtin_category_filter() {
+    let temp = setup_project(
+        "app_name: test\nsteps:\n  a:\n    command: \"cargo --version\"\nworkflows:\n  default:\n    steps: [a]\n",
+    );
+
+    let tpl_dir = temp.path().join(".bivvy/templates/steps");
+    fs::create_dir_all(&tpl_dir).unwrap();
+    fs::write(
+        tpl_dir.join("project-only.yml"),
+        r#"name: project-only
+description: "Project-only template"
+category: custom
+version: "1.0.0"
+platforms: [macos, linux, windows]
+step:
+  command: "cargo --version"
+"#,
+    )
+    .unwrap();
+
+    let mut s = spawn_bivvy(&["templates", "--category", "rust"], temp.path());
+    let text = read_to_eof(&mut s);
+
+    assert!(
+        text.contains("cargo-build"),
+        "Rust filter should show built-in rust templates. Got:\n{text}"
+    );
+    assert!(
+        !text.contains("project-only"),
+        "Custom templates should not appear when filtering by a built-in category. Got:\n{text}"
+    );
+
+    assert_exit_code(&s, 0);
 }

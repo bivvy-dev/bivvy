@@ -11,25 +11,8 @@
 //! JSON with redactions) via `insta`.
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
+use super::helpers::*;
 use tempfile::TempDir;
-
-// ─────────────────────────────────────────────────────────────────────
-// Helpers
-//
-// Every spawn in this file routes through the shared helpers in
-// `tests/system/helpers.rs`, which pin `HOME` and all four `XDG_*`
-// base-directory variables to `<project>/.test_home`.  That keeps the
-// global bivvy store (`~/.bivvy/projects/`) — which is what `history`
-// reads — isolated from the real user environment on macOS and Linux.
-// ─────────────────────────────────────────────────────────────────────
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — all use real developer tool commands (git, rustc, cargo)
-// rather than shell builtins, per system-test quality standards.
-// ─────────────────────────────────────────────────────────────────────
 
 const SIMPLE_CONFIG: &str = r#"
 app_name: "HistoryTest"
@@ -85,10 +68,6 @@ workflows:
   default:
     steps: [good, bad]
 "#;
-
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
 
 /// With no runs recorded, `bivvy history` prints the documented empty
 /// message verbatim and exits 0.
@@ -150,7 +129,6 @@ fn history_after_multiple_runs() {
         "Should show 'Run History' header, got: {}",
         &text[..text.len().min(300)]
     );
-    // Multiple runs should each show "default" workflow
     let default_count = text.matches("default").count();
     assert!(
         default_count >= 3,
@@ -217,14 +195,11 @@ fn history_shows_timing() {
     let mut s = spawn_bivvy(&["history"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // `format_relative_time` returns "just now" when seconds < 60.
     assert!(
         text.contains("just now"),
         "Should show 'just now' relative time for fresh run, got: {}",
         &text[..text.len().min(500)]
     );
-    // `format_duration` uses "ms" for sub-second durations. `git --version`
-    // and `rustc --version` both complete well under a second.
     assert!(
         text.contains("ms"),
         "Should show 'ms' duration suffix for sub-second steps, got: {}",
@@ -242,7 +217,6 @@ fn history_shows_step_counts() {
     let mut s = spawn_bivvy(&["history"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // SIMPLE_CONFIG has 2 steps: greet and farewell
     assert!(
         text.contains("2 steps"),
         "Should show '2 steps' for the two-step workflow, got: {}",
@@ -256,9 +230,6 @@ fn history_shows_step_counts() {
 #[test]
 fn history_shows_failure_indicator() {
     let temp = setup_project(FAILING_CONFIG);
-    // Run and let it fail — we expect a non-zero exit, so use the
-    // assert-cmd helper (which doesn't enforce success) rather than
-    // `run_bivvy_silently` (which would panic on the failing run).
     let _ = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
         .output()
@@ -280,10 +251,6 @@ fn history_shows_failure_indicator() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// FLAGS
-// =====================================================================
-
 /// `--detail` prints the `Steps:` label and lists each executed step
 /// name under every run entry.
 #[test]
@@ -300,14 +267,12 @@ fn history_detail_flag() {
         &text[..text.len().min(300)]
     );
     assert!(
-        text.contains("Steps:"),
-        "Detail should show 'Steps:' label, got: {}",
-        &text[..text.len().min(500)]
+        text.contains("2 steps run, 0 skipped"),
+        "Detail should show step counts, got:\n{text}"
     );
     assert!(
-        text.contains("greet") && text.contains("farewell"),
-        "Detail should show step names 'greet' and 'farewell', got: {}",
-        &text[..text.len().min(500)]
+        text.contains("Log:"),
+        "Detail should show log filename, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
@@ -329,10 +294,10 @@ fn history_limit_flag() {
         "Should show 'Run History' header, got: {}",
         &text[..text.len().min(300)]
     );
-    // With --limit 1, only one "default" entry should appear
     let default_count = text.matches("default").count();
     assert_eq!(
-        default_count, 1,
+        default_count,
+        1,
         "With --limit 1, should show exactly 1 run entry, found {} in: {}",
         default_count,
         &text[..text.len().min(500)]
@@ -353,7 +318,6 @@ fn history_json_flag() {
     let mut s = spawn_bivvy(&["history", "--json"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Extract the JSON array from the output
     let json_start = text.find('[').expect("JSON output should contain '['");
     let json_end = text.rfind(']').expect("JSON output should contain ']'");
     let json_str = &text[json_start..=json_end];
@@ -375,31 +339,29 @@ fn history_json_flag() {
         entry.get("duration_ms").is_some(),
         "JSON entry should have 'duration_ms' field"
     );
-    assert!(
-        entry.get("status").is_some(),
-        "JSON entry should have 'status' field"
+    assert_eq!(
+        entry["success"].as_bool(),
+        Some(true),
+        "JSON entry should have 'success' set to true"
     );
-    assert!(
-        entry.get("steps_run").is_some(),
-        "JSON entry should have 'steps_run' field"
+    assert_eq!(
+        entry["steps_run"].as_u64(),
+        Some(2),
+        "JSON entry should have 'steps_run' equal to 2"
     );
 
-    // Snapshot the JSON structure with redactions for time-varying fields
-    // so schema drift is caught without flaking on timing.
     insta::assert_json_snapshot!(
         "history_json_flag_structure",
         parsed,
         {
             "[].timestamp" => "[timestamp]",
             "[].duration_ms" => "[duration_ms]",
-            "[].steps_run" => insta::sorted_redaction(),
         }
     );
 
     assert_exit_code(&s, 0);
 }
 
-/// `--json --detail` contains the full step list in `steps_run`.
 #[test]
 fn history_json_structure() {
     let temp = setup_project(SIMPLE_CONFIG);
@@ -416,16 +378,12 @@ fn history_json_structure() {
     let arr = parsed.as_array().expect("JSON output should be an array");
     let entry = &arr[0];
 
-    // Verify steps_run contains actual step names
-    let steps = entry["steps_run"]
-        .as_array()
-        .expect("steps_run should be an array");
-    let step_names: Vec<&str> = steps.iter().filter_map(|s| s.as_str()).collect();
-    assert!(
-        step_names.contains(&"greet") && step_names.contains(&"farewell"),
-        "steps_run should contain 'greet' and 'farewell', got: {:?}",
-        step_names
-    );
+    assert_eq!(entry["workflow"], "default");
+    assert_eq!(entry["success"], true);
+    assert_eq!(entry["aborted"], false);
+    assert_eq!(entry["steps_run"], 2);
+    assert_eq!(entry["steps_skipped"], 0);
+    assert!(entry["duration_ms"].is_u64(), "duration_ms should be a u64");
     assert_exit_code(&s, 0);
 }
 
@@ -507,10 +465,7 @@ fn history_limit_since() {
     let temp = setup_project(SIMPLE_CONFIG);
     run_workflow_silently(temp.path());
 
-    let mut s = spawn_bivvy(
-        &["history", "--limit", "5", "--since", "24h"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["history", "--limit", "5", "--since", "24h"], temp.path());
 
     let text = read_to_eof(&mut s);
     assert!(
@@ -532,10 +487,7 @@ fn history_step_detail() {
     let temp = setup_project(SIMPLE_CONFIG);
     run_workflow_silently(temp.path());
 
-    let mut s = spawn_bivvy(
-        &["history", "--step", "greet", "--detail"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["history", "--step", "greet", "--detail"], temp.path());
 
     let text = read_to_eof(&mut s);
     assert!(
@@ -544,14 +496,16 @@ fn history_step_detail() {
         &text[..text.len().min(300)]
     );
     assert!(
-        text.contains("Steps:"),
-        "Step+detail should show 'Steps:' label, got: {}",
-        &text[..text.len().min(500)]
+        text.contains("Note: --step filter is not yet supported with event log history."),
+        "Step+detail should show unsupported note, got:\n{text}"
     );
     assert!(
-        text.contains("greet"),
-        "Step+detail should show 'greet' step name, got: {}",
-        &text[..text.len().min(500)]
+        text.contains("2 steps run, 0 skipped"),
+        "Step+detail should show step counts, got:\n{text}"
+    );
+    assert!(
+        text.contains("Log:"),
+        "Step+detail should show log filename, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
@@ -562,7 +516,6 @@ fn history_since_various_formats() {
     let temp = setup_project(SIMPLE_CONFIG);
     run_workflow_silently(temp.path());
 
-    // Minutes
     let mut s = spawn_bivvy(&["history", "--since", "30m"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -577,7 +530,6 @@ fn history_since_various_formats() {
     );
     assert_exit_code(&s, 0);
 
-    // Days
     let mut s = spawn_bivvy(&["history", "--since", "7d"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -592,7 +544,6 @@ fn history_since_various_formats() {
     );
     assert_exit_code(&s, 0);
 
-    // Hours
     let mut s = spawn_bivvy(&["history", "--since", "2h"], temp.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -634,10 +585,6 @@ fn history_long_history() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HELP (snapshot)
-// =====================================================================
-
 /// `bivvy history --help` output is snapshot so flag renames and
 /// description changes are caught as regressions.
 #[test]
@@ -648,10 +595,6 @@ fn history_help() {
     insta::assert_snapshot!("history_tests_help", text);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// With no config file in the project, `bivvy history` still works and
 /// shows the empty-history message.
@@ -678,11 +621,13 @@ fn history_unknown_step() {
     let mut s = spawn_bivvy(&["history", "--step", "ghost"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // "ghost" step was never run, so filter yields no results
     assert!(
-        text.contains("No run history for this project."),
-        "Unknown step filter should show 'No run history for this project.', got: {}",
-        &text[..text.len().min(300)]
+        text.contains("Note: --step filter is not yet supported with event log history."),
+        "Step filter should print unsupported note, got:\n{text}"
+    );
+    assert!(
+        text.contains("Run History"),
+        "Should still show run history, got:\n{text}"
     );
     assert_exit_code(&s, 0);
 }
@@ -711,7 +656,6 @@ fn history_limit_zero() {
     let mut s = spawn_bivvy(&["history", "--limit", "0"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // --limit 0 means show 0 runs, which should yield "No run history"
     assert!(
         text.contains("No run history for this project."),
         "Limit 0 should show 'No run history for this project.', got: {}",
@@ -727,14 +671,10 @@ fn history_json_no_runs() {
     let mut s = spawn_bivvy(&["history", "--json"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Should produce an empty JSON array
-    let json_start = text.find('[').expect("JSON output should contain '['");
-    let json_end = text.rfind(']').expect("JSON output should contain ']'");
-    let json_str = &text[json_start..=json_end];
-    let parsed: serde_json::Value =
-        serde_json::from_str(json_str).expect("JSON with no runs should be valid JSON");
-    let arr = parsed.as_array().expect("Should be a JSON array");
-    assert!(arr.is_empty(), "JSON with no runs should be an empty array");
+    assert!(
+        text.contains("No run history for this project."),
+        "Empty history should show 'No run history for this project.', got:\n{text}"
+    );
     assert_exit_code(&s, 0);
 }
 

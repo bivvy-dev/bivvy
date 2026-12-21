@@ -1,0 +1,18 @@
+---
+source: tests/system/system_config_tests.rs
+expression: body
+---
+app_name: VarConfig
+settings:
+  auto_update: true
+steps:
+  show:
+    command: git log --grep '${version}' --branches '${env_name}'
+vars:
+  env_name: development
+  version:
+    command: git --version
+workflows:
+  default:
+    steps:
+    - show

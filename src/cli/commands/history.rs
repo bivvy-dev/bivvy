@@ -141,13 +141,19 @@ struct LogRunRecord {
     log_file: Option<String>,
 }
 
+fn filename_timestamp_prefix(path: &Path) -> Option<&str> {
+    path.file_stem()?.to_str()?.split('_').next()
+}
+
 /// Scan a log directory for `WorkflowCompleted` events belonging to
 /// `canonical_project`.
 ///
-/// Returns records sorted by timestamp (most recent first). Logs from other
-/// projects (or logs without a recognizable working directory) are skipped.
+/// Returns records sorted by timestamp (most recent first), breaking
+/// same-second filename ties by sub-second completion timestamp. Logs from
+/// other projects (or logs without a recognizable working directory) are
+/// skipped.
 fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<LogRunRecord> {
-    if !log_dir.exists() {
+    if !log_dir.exists() || limit == 0 {
         return Vec::new();
     }
 
@@ -163,13 +169,16 @@ fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<L
     files.reverse();
 
     let mut records = Vec::new();
+    let mut boundary_prefix: Option<String> = None;
     for path in &files {
-        if records.len() >= limit {
+        let prefix = filename_timestamp_prefix(path);
+        if records.len() >= limit && prefix != boundary_prefix.as_deref() {
             break;
         }
         if !crate::logging::log_belongs_to_project(path, canonical_project) {
             continue;
         }
+        let before = records.len();
         if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -218,8 +227,13 @@ fn scan_log_dir(log_dir: &Path, limit: usize, canonical_project: &Path) -> Vec<L
                 }
             }
         }
+        if boundary_prefix.is_none() && records.len() >= limit && records.len() > before {
+            boundary_prefix = prefix.map(str::to_string);
+        }
     }
 
+    records.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    records.truncate(limit);
     records
 }
 
@@ -800,5 +814,67 @@ mod tests {
         let mut ui = crate::ui::MockUI::new();
         HistoryCommand::show_run_detail(&mut ui, &records[0], &BivvyTheme::plain());
         assert!(ui.messages().iter().any(|m| m.contains("(cancelled)")));
+    }
+
+    #[test]
+    fn scan_log_dir_orders_same_second_runs_by_subsecond_timestamp() {
+        let project = TempDir::new().unwrap();
+        let canonical = project.path().canonicalize().unwrap();
+        let log_dir = TempDir::new().unwrap();
+
+        let write_log = |filename: &str, workflow: &str, ts: &str| {
+            let started = serde_json::json!({
+                "ts": ts,
+                "session": "sess_test",
+                "type": "session_started",
+                "command": "run",
+                "args": [workflow],
+                "version": "1.12.0",
+                "working_directory": canonical.display().to_string(),
+            });
+            let completed = serde_json::json!({
+                "ts": ts,
+                "session": "sess_test",
+                "type": "workflow_completed",
+                "name": workflow,
+                "success": true,
+                "aborted": false,
+                "steps_run": 1,
+                "steps_skipped": 0,
+                "duration_ms": 10,
+            });
+            std::fs::write(
+                log_dir.path().join(filename),
+                format!("{started}\n{completed}\n"),
+            )
+            .unwrap();
+        };
+
+        write_log(
+            "2026-12-21T23-07-12_ffff.jsonl",
+            "default",
+            "2026-12-21T23:07:12.100Z",
+        );
+        write_log(
+            "2026-12-21T23-07-12_0001.jsonl",
+            "custom",
+            "2026-12-21T23:07:12.500Z",
+        );
+        write_log(
+            "2026-12-21T23-07-11_9999.jsonl",
+            "older",
+            "2026-12-21T23:07:11.900Z",
+        );
+
+        let limited = scan_log_dir(log_dir.path(), 1, &canonical);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].workflow, "custom");
+
+        let all = scan_log_dir(log_dir.path(), 10, &canonical);
+        let names: Vec<&str> = all.iter().map(|r| r.workflow.as_str()).collect();
+        assert_eq!(names, vec!["custom", "default", "older"]);
+
+        let empty = scan_log_dir(log_dir.path(), 0, &canonical);
+        assert!(empty.is_empty());
     }
 }

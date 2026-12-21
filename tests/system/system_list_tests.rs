@@ -18,16 +18,10 @@
 //! JSON values that cannot easily be made path-stable.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use expectrl::Session;
 use std::path::Path;
-use system::helpers::*;
 use tempfile::TempDir;
-
-// ─────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────
 
 /// Spawn `bivvy list ...` with an isolated `HOME` directory so the user's
 /// global `~/.bivvy/config.yml` cannot leak into the test output.
@@ -37,10 +31,6 @@ use tempfile::TempDir;
 fn spawn_bivvy_isolated(args: &[&str], dir: &Path) -> (Session, TempDir) {
     let home = TempDir::new().unwrap();
     let home_str = home.path().to_string_lossy().into_owned();
-    // Point every XDG base-dir variable at the temp `HOME` so nothing
-    // leaks from the developer's real environment on either macOS or
-    // Linux. `read_to_eof` strips ANSI escapes, so color handling does
-    // not need to be tweaked.
     let session = spawn_bivvy_with_env(
         args,
         dir,
@@ -60,13 +50,14 @@ fn spawn_bivvy_isolated(args: &[&str], dir: &Path) -> (Session, TempDir) {
 /// `/tmp/.tmpXYZ/.bivvy/config.yml`). We replace the tempdir prefix with
 /// a placeholder so the snapshot is deterministic.
 fn normalize_temp_path(text: &str, temp_dir: &Path) -> String {
+    let canonical = temp_dir
+        .canonicalize()
+        .unwrap_or_else(|_| temp_dir.to_path_buf());
+    let canonical_str = canonical.to_string_lossy();
     let temp_str = temp_dir.to_string_lossy();
-    text.replace(temp_str.as_ref(), "<TEMP>")
+    text.replace(canonical_str.as_ref(), "<TEMP>")
+        .replace(temp_str.as_ref(), "<TEMP>")
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs
-// ─────────────────────────────────────────────────────────────────────
 
 const CONFIG: &str = r#"
 app_name: "ListTest"
@@ -141,10 +132,6 @@ workflows:
   default:
     steps: [setup, staging_only, prod_only]
 "#;
-
-// =====================================================================
-// HAPPY PATH — full-output snapshots
-// =====================================================================
 
 /// Full human-readable output for the default CONFIG in `development` env.
 /// Snapshot covers: Environment header, Steps section (with dependency
@@ -227,24 +214,18 @@ fn list_env_production_snapshot() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// FLAGS — human-readable
-// =====================================================================
-
 /// `--steps-only` hides the Workflows section. Full output snapshot.
 #[test]
 fn list_steps_only_flag() {
     let temp = setup_project(CONFIG);
-    let (mut s, _home) =
-        spawn_bivvy_isolated(&["list", "--steps-only", "--env", "development"], temp.path());
+    let (mut s, _home) = spawn_bivvy_isolated(
+        &["list", "--steps-only", "--env", "development"],
+        temp.path(),
+    );
 
     let text = read_to_eof(&mut s);
     insta::assert_snapshot!("list_steps_only", text);
 
-    // Belt-and-braces: the Workflows section must not appear with
-    // --steps-only, and verifying this at the assertion level (not just
-    // the snapshot level) protects against accidental snapshot reviews
-    // that add the header back.
     assert!(
         !text.contains("Workflows:"),
         "--steps-only output must not contain the 'Workflows:' header, got: {text}"
@@ -265,7 +246,6 @@ fn list_workflows_only_flag() {
     let text = read_to_eof(&mut s);
     insta::assert_snapshot!("list_workflows_only", text);
 
-    // Same belt-and-braces: the Steps section must not appear.
     assert!(
         !text.contains("Steps:"),
         "--workflows-only output must not contain the 'Steps:' header, got: {text}"
@@ -306,10 +286,6 @@ fn list_steps_only_and_workflows_only_combined() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// FLAGS — JSON
-// =====================================================================
-
 /// `--json` outputs structured data — full snapshot for regression
 /// detection. Uses `insta::assert_json_snapshot!` so the snapshot is a
 /// canonical pretty-printed JSON document.
@@ -342,7 +318,9 @@ fn list_json_includes_step_details() {
     let parsed: serde_json::Value = serde_json::from_str(text.trim())
         .unwrap_or_else(|e| panic!("Should produce valid JSON: {e}\nGot: {text}"));
 
-    let steps = parsed["steps"].as_array().expect("`steps` should be an array");
+    let steps = parsed["steps"]
+        .as_array()
+        .expect("`steps` should be an array");
     let deps_step = steps
         .iter()
         .find(|s| s["name"] == "deps")
@@ -357,7 +335,6 @@ fn list_json_includes_step_details() {
     assert_eq!(build_step["command"], "npm run build");
     assert_eq!(build_step["depends_on"][0], "deps");
 
-    // Also snapshot the parsed value so the overall shape is regression-checked.
     insta::assert_json_snapshot!("list_json_step_details_parsed", parsed);
 
     assert_exit_code(&s, 0);
@@ -384,10 +361,7 @@ fn list_json_includes_workflow_description() {
         .expect("`quick` workflow should be in the JSON output");
     assert_eq!(quick_wf["description"], "Quick check");
 
-    insta::assert_json_snapshot!(
-        "list_json_workflow_description_parsed",
-        parsed["workflows"]
-    );
+    insta::assert_json_snapshot!("list_json_workflow_description_parsed", parsed["workflows"]);
 
     assert_exit_code(&s, 0);
 }
@@ -397,8 +371,7 @@ fn list_json_includes_workflow_description() {
 #[test]
 fn list_env_flag_json() {
     let temp = setup_project(ENV_SKIP_CONFIG);
-    let (mut s, _home) =
-        spawn_bivvy_isolated(&["list", "--json", "--env", "staging"], temp.path());
+    let (mut s, _home) = spawn_bivvy_isolated(&["list", "--json", "--env", "staging"], temp.path());
 
     let text = read_to_eof(&mut s);
     let parsed: serde_json::Value = serde_json::from_str(text.trim())
@@ -406,14 +379,12 @@ fn list_env_flag_json() {
 
     insta::assert_json_snapshot!("list_json_env_staging", parsed);
 
-    // Focused structural check: `staging_only` must NOT be skipped, and
-    // `prod_only` MUST be skipped.
     let steps = parsed["steps"].as_array().unwrap();
     let staging_only = steps.iter().find(|s| s["name"] == "staging_only").unwrap();
     let prod_only = steps.iter().find(|s| s["name"] == "prod_only").unwrap();
-    assert_eq!(
-        staging_only["skipped"], false,
-        "`staging_only` must not be skipped in staging env"
+    assert!(
+        staging_only.get("skipped").is_none() || staging_only["skipped"] == false,
+        "`staging_only` must not be skipped in staging env, got: {staging_only}"
     );
     assert_eq!(
         prod_only["skipped"], true,
@@ -500,18 +471,12 @@ fn list_json_template_config() {
 
     insta::assert_json_snapshot!("list_json_template_config", parsed);
 
-    // Focused structural check: the `install` step must carry the
-    // `template` field set to `yarn-install`.
     let steps = parsed["steps"].as_array().unwrap();
     let install = steps.iter().find(|s| s["name"] == "install").unwrap();
     assert_eq!(install["template"], "yarn-install");
 
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HELP
-// =====================================================================
 
 /// `list --help` output is verified via snapshot.
 #[test]
@@ -523,10 +488,6 @@ fn list_help() {
 
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// No config file — should show the exact error message and exit with
 /// code 2 (BivvyError::ConfigNotFound path in list.rs).
@@ -555,8 +516,8 @@ fn list_empty_config() {
     assert_exit_code(&s, 0);
 }
 
-/// Malformed YAML — should produce the "Failed to parse config" error
-/// and exit with code 1 (BivvyError::ConfigParseError path in main.rs).
+/// Malformed YAML - should produce the "Failed to parse config" error
+/// and exit with code 2 (BivvyError::ConfigParseError path in main.rs).
 #[test]
 fn list_malformed_yaml() {
     let temp = setup_project("{{{{ not valid yaml");
@@ -566,5 +527,5 @@ fn list_malformed_yaml() {
     let normalized = normalize_temp_path(&text, temp.path());
     insta::assert_snapshot!("list_malformed_yaml", normalized);
 
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 2);
 }

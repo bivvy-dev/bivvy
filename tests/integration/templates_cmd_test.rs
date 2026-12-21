@@ -2,8 +2,6 @@
 //!
 //! Tests template listing, category filtering, project-level overrides,
 //! and template resolution through CLI commands.
-// The cargo_bin function is marked deprecated in favor of cargo_bin! macro,
-// but both work correctly. Suppressing until assert_cmd stabilizes the new API.
 #![allow(deprecated)]
 
 use assert_cmd::cargo::cargo_bin;
@@ -21,20 +19,16 @@ fn setup_project(config: &str) -> TempDir {
     temp
 }
 
-// --- Registry: listing available templates ---
-
 #[test]
 fn registry_lists_all_builtin_templates() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new(None)?;
     let names = registry.all_template_names();
 
-    // Should include well-known builtins (qualified as category/name)
     assert!(names.contains(&"system/brew-bundle".to_string()));
     assert!(names.contains(&"ruby/bundle-install".to_string()));
     assert!(names.contains(&"node/npm-install".to_string()));
     assert!(names.contains(&"rust/cargo-build".to_string()));
 
-    // Names should be sorted
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted);
@@ -67,8 +61,6 @@ fn registry_all_templates_have_required_fields() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-// --- Category filtering ---
-
 #[test]
 fn registry_templates_have_valid_categories() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new(None)?;
@@ -82,7 +74,6 @@ fn registry_templates_have_valid_categories() -> Result<(), Box<dyn std::error::
     categories.sort();
     categories.dedup();
 
-    // Should have multiple categories
     assert!(
         categories.len() > 1,
         "Expected multiple categories, got: {:?}",
@@ -97,11 +88,9 @@ fn registry_filter_by_category() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new(None)?;
     let names = registry.all_template_names();
 
-    // Get the category of "brew" template
     let brew_bundle = registry.get("brew-bundle").unwrap();
     let brew_category = &brew_bundle.category;
 
-    // Filter to that category
     let filtered: Vec<&str> = names
         .iter()
         .filter_map(|name| registry.get(name))
@@ -114,7 +103,6 @@ fn registry_filter_by_category() -> Result<(), Box<dyn std::error::Error>> {
         "brew-bundle should be in its own category"
     );
 
-    // Filtered list should be shorter than full list
     assert!(
         filtered.len() <= names.len(),
         "Filtered list should not be larger than full list"
@@ -143,8 +131,6 @@ fn registry_filter_nonexistent_category_returns_empty() -> Result<(), Box<dyn st
     Ok(())
 }
 
-// --- Template details/info ---
-
 #[test]
 fn registry_template_info_brew() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new(None)?;
@@ -155,7 +141,6 @@ fn registry_template_info_brew() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!template.description.is_empty());
     assert!(!template.category.is_empty());
 
-    // brew should have a command defined
     assert!(
         template.step.command.is_some(),
         "brew template should define a command"
@@ -174,15 +159,12 @@ fn registry_template_info_unknown_fails() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-// --- Project-level template overrides ---
-
 #[test]
 fn project_override_shadows_builtin() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
     let templates_dir = temp.path().join(".bivvy").join("templates").join("steps");
     fs::create_dir_all(&templates_dir)?;
 
-    // Create local template that shadows "brew-bundle"
     let local_brew = r#"
 name: brew-bundle
 description: "Custom project brew"
@@ -219,12 +201,10 @@ step:
 
     let registry = Registry::new(Some(temp.path()))?;
 
-    // New template should be resolvable
     let (template, source) = registry.resolve("my-custom-tool")?;
     assert_eq!(template.name, "my-custom-tool");
     assert_eq!(source, TemplateSource::Project);
 
-    // Should appear in all template names (qualified as category/name)
     let names = registry.all_template_names();
     assert!(names.contains(&"project/my-custom-tool".to_string()));
 
@@ -250,13 +230,10 @@ step:
     let names = registry.all_template_names();
 
     assert!(names.contains(&"project/unique-project-template".to_string()));
-    // Builtins should still be present
     assert!(names.contains(&"system/brew-bundle".to_string()));
 
     Ok(())
 }
-
-// --- CLI: template usage through run command ---
 
 #[test]
 fn cli_run_with_template_step() -> Result<(), Box<dyn std::error::Error>> {
@@ -285,7 +262,6 @@ fn cli_run_with_project_template_override() -> Result<(), Box<dyn std::error::Er
     let bivvy_dir = temp.path().join(".bivvy");
     fs::create_dir_all(&bivvy_dir)?;
 
-    // Create config that references a project-local template
     let config = r#"
 app_name: OverrideTest
 steps:
@@ -297,7 +273,6 @@ workflows:
 "#;
     fs::write(bivvy_dir.join("config.yml"), config)?;
 
-    // Create the project-local template
     let templates_dir = bivvy_dir.join("templates").join("steps");
     fs::create_dir_all(&templates_dir)?;
     let custom = r#"
@@ -335,7 +310,8 @@ workflows:
     cmd.arg("lint");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Configuration is valid!"));
+        .stdout(predicate::str::contains("Templates:  1 (brew-bundle)"))
+        .stdout(predicate::str::contains("Errors:     0"));
     Ok(())
 }
 
@@ -382,8 +358,6 @@ workflows:
     Ok(())
 }
 
-// --- CLI: init --minimal produces valid config ---
-
 #[test]
 fn cli_init_minimal_produces_config() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -393,7 +367,6 @@ fn cli_init_minimal_produces_config() -> Result<(), Box<dyn std::error::Error>> 
     cmd.args(["init", "--minimal"]);
     cmd.assert().success();
 
-    // Verify config file was created with expected structure
     let config = std::fs::read_to_string(temp.path().join(".bivvy/config.yml"))?;
     assert!(config.contains("app_name:"));
     assert!(config.contains("steps:"));
@@ -401,8 +374,6 @@ fn cli_init_minimal_produces_config() -> Result<(), Box<dyn std::error::Error>> 
 
     Ok(())
 }
-
-// --- Multiple project templates ---
 
 #[test]
 fn project_multiple_local_templates() -> Result<(), Box<dyn std::error::Error>> {
@@ -433,7 +404,6 @@ step:
     assert!(names.contains(&"tools/tool-a".to_string()));
     assert!(names.contains(&"tools/tool-b".to_string()));
 
-    // Both resolve as Project source
     let (_, source_a) = registry.resolve("tool-a")?;
     let (_, source_b) = registry.resolve("tool-b")?;
     assert_eq!(source_a, TemplateSource::Project);
@@ -460,7 +430,6 @@ step:
     let registry = Registry::new(Some(temp.path()))?;
     let names = registry.all_template_names();
 
-    // Filter to the "quality" category
     let filtered: Vec<&str> = names
         .iter()
         .filter_map(|name| registry.get(name))
@@ -476,17 +445,13 @@ step:
     Ok(())
 }
 
-// --- Edge cases ---
-
 #[test]
 fn registry_no_project_root_only_builtins() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new(None)?;
     let names = registry.all_template_names();
 
-    // Should have builtins
     assert!(!names.is_empty());
 
-    // All should resolve as Builtin
     for name in &names {
         let (_, source) = registry.resolve(name)?;
         assert_eq!(
@@ -506,7 +471,6 @@ fn registry_empty_project_templates_dir() -> Result<(), Box<dyn std::error::Erro
     let templates_dir = temp.path().join(".bivvy").join("templates").join("steps");
     fs::create_dir_all(&templates_dir)?;
 
-    // Empty templates dir - should still load builtins
     let registry = Registry::new(Some(temp.path()))?;
     let names = registry.all_template_names();
     assert!(!names.is_empty());
@@ -521,7 +485,6 @@ fn cli_run_project_template_overrides_builtin() -> Result<(), Box<dyn std::error
     let bivvy_dir = temp.path().join(".bivvy");
     fs::create_dir_all(&bivvy_dir)?;
 
-    // Create config referencing "brew-bundle" (builtin name)
     let config = r#"
 app_name: OverrideBuiltinTest
 steps:
@@ -533,7 +496,6 @@ workflows:
 "#;
     fs::write(bivvy_dir.join("config.yml"), config)?;
 
-    // Create project-local brew-bundle that overrides the builtin
     let templates_dir = bivvy_dir.join("templates").join("steps");
     fs::create_dir_all(&templates_dir)?;
     let custom_brew = r#"

@@ -6,15 +6,9 @@
 //! detection, .gitignore updates, and generated config content verification.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use std::fs;
-use system::helpers::*;
 use tempfile::TempDir;
-
-// ─────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────
 
 /// Create a temporary directory with specific project marker files.
 fn setup_detection_project(files: &[(&str, &str)]) -> TempDir {
@@ -51,10 +45,6 @@ fn read_generated_config(temp: &TempDir) -> String {
     fs::read_to_string(config_path).unwrap()
 }
 
-// =====================================================================
-// HAPPY PATH — Interactive init with technology detection
-// =====================================================================
-
 /// Rust project detected -> shows Rust templates -> accept defaults -> config created.
 #[test]
 fn init_detects_rust_project() {
@@ -67,24 +57,21 @@ fn init_detects_rust_project() {
 
     s.expect("Detected technologies:")
         .expect("Should show detection header");
-    s.expect("Rust - Cargo.toml found").expect("Should detect Rust");
+    s.expect("Rust - Cargo.toml found")
+        .expect("Should detect Rust");
 
-    // Accept default selections with Enter
     s.send_line("").unwrap();
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
 
-    // Decline run
     s.expect("Run setup now?").unwrap();
     s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify config file exists
     assert!(temp.path().join(".bivvy/config.yml").exists());
 
-    // Verify config content
     let config = read_generated_config(&temp);
     assert!(
         config.contains("app_name:"),
@@ -111,22 +98,18 @@ fn init_detects_rust_project() {
 /// Node.js project detected via package.json.
 #[test]
 fn init_detects_node_project() {
-    let temp = setup_detection_project(&[(
-        "package.json",
-        r#"{"name": "test", "version": "1.0.0"}"#,
-    )]);
+    let temp =
+        setup_detection_project(&[("package.json", r#"{"name": "test", "version": "1.0.0"}"#)]);
 
     let mut s = spawn_bivvy(&["init"], temp.path());
 
     s.expect("Detected technologies:")
         .expect("Should show detection header");
 
-    // Accept defaults
     s.send_line("").unwrap();
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
 
-    // Decline run
     s.expect("Run setup now?").unwrap();
     s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
@@ -153,6 +136,8 @@ fn init_detects_node_project_with_yarn() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -175,6 +160,8 @@ fn init_detects_node_project_with_pnpm() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -188,15 +175,15 @@ fn init_detects_node_project_with_pnpm() {
 /// Node.js project with bun.lockb suggests bun-install.
 #[test]
 fn init_detects_node_project_with_bun() {
-    let temp = setup_detection_project(&[
-        ("package.json", r#"{"name": "test"}"#),
-        ("bun.lockb", ""),
-    ]);
+    let temp =
+        setup_detection_project(&[("package.json", r#"{"name": "test"}"#), ("bun.lockb", "")]);
 
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -210,10 +197,8 @@ fn init_detects_node_project_with_bun() {
 /// Ruby project detected via Gemfile.
 #[test]
 fn init_detects_ruby_project() {
-    let temp = setup_detection_project(&[(
-        "Gemfile",
-        "source 'https://rubygems.org'\ngem 'rails'",
-    )]);
+    let temp =
+        setup_detection_project(&[("Gemfile", "source 'https://rubygems.org'\ngem 'rails'")]);
 
     let mut s = spawn_bivvy(&["init"], temp.path());
 
@@ -282,6 +267,8 @@ fn init_detects_python_project_with_poetry() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -304,6 +291,8 @@ fn init_detects_python_project_with_uv() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -323,6 +312,8 @@ fn init_detects_go_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -342,6 +333,8 @@ fn init_detects_php_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -361,6 +354,8 @@ fn init_detects_elixir_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -383,6 +378,8 @@ fn init_detects_swift_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -402,6 +399,8 @@ fn init_detects_terraform_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -421,6 +420,8 @@ fn init_detects_maven_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -440,6 +441,8 @@ fn init_detects_dotnet_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -459,6 +462,8 @@ fn init_detects_dart_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -479,6 +484,8 @@ fn init_detects_flutter_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -498,6 +505,8 @@ fn init_detects_deno_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -517,6 +526,8 @@ fn init_detects_gradle_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -536,6 +547,8 @@ fn init_detects_gradle_groovy_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -545,10 +558,6 @@ fn init_detects_gradle_groovy_project() {
         "Config should contain gradle-deps for Groovy Gradle project"
     );
 }
-
-// =====================================================================
-// FRAMEWORK / SIDEBAR DETECTION
-// =====================================================================
 
 /// Rails project detected alongside Ruby (Gemfile + config/routes.rb).
 #[test]
@@ -562,6 +571,8 @@ fn init_detects_rails_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -588,6 +599,8 @@ fn init_detects_laravel_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -614,6 +627,8 @@ fn init_detects_django_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -639,6 +654,8 @@ fn init_detects_spring_boot_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -665,6 +682,8 @@ fn init_detects_nextjs_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -687,6 +706,8 @@ fn init_detects_diesel_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -713,6 +734,8 @@ fn init_detects_prisma_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -735,6 +758,8 @@ fn init_detects_docker_compose_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -754,6 +779,8 @@ fn init_detects_compose_yml_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -773,6 +800,8 @@ fn init_detects_helm_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -792,6 +821,8 @@ fn init_detects_pulumi_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -811,6 +842,8 @@ fn init_detects_aws_cdk_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -830,6 +863,8 @@ fn init_detects_ansible_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -849,6 +884,8 @@ fn init_detects_ansible_via_playbook() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -868,6 +905,8 @@ fn init_detects_nx_workspace() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -887,6 +926,8 @@ fn init_detects_turborepo() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -906,6 +947,8 @@ fn init_detects_lerna_monorepo() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -925,6 +968,8 @@ fn init_detects_pre_commit() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -944,6 +989,8 @@ fn init_detects_env_template() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -966,6 +1013,8 @@ fn init_detects_alembic_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -988,6 +1037,8 @@ fn init_detects_vite_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1010,6 +1061,8 @@ fn init_detects_remix_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1019,10 +1072,6 @@ fn init_detects_remix_project() {
         "Remix project should include remix-build step"
     );
 }
-
-// =====================================================================
-// MULTI-LANGUAGE DETECTION
-// =====================================================================
 
 /// Multi-language project (Rust + Node) detects both.
 #[test]
@@ -1040,7 +1089,6 @@ fn init_detects_multiple_technologies() {
     s.expect("Detected technologies:")
         .expect("Should detect technologies");
 
-    // Accept all defaults
     s.send_line("").unwrap();
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
@@ -1076,6 +1124,8 @@ fn init_detects_three_languages() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1092,7 +1142,6 @@ fn init_detects_three_languages() {
         config.contains("pip-install"),
         "Triple-lang should include pip-install"
     );
-    // Verify workflow lists all steps
     assert!(
         config.contains("workflows:"),
         "Config should have workflows section"
@@ -1108,6 +1157,8 @@ fn init_empty_project() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation for empty project");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1125,22 +1176,15 @@ fn init_empty_project() {
         config.contains("settings:"),
         "Empty project config should contain settings section"
     );
-    // Should NOT have steps or workflows sections for empty project
     assert!(
         !config.contains("\nsteps:\n"),
         "Empty project should not have steps section"
     );
 }
 
-// =====================================================================
-// INTERACTIVE — "Run setup now?" prompt
-// =====================================================================
-
 /// Accept "Run setup now?" with 'y' — triggers a real `cargo build` run.
 #[test]
 fn init_run_after_init_accept() {
-    // Set up a *valid* Rust package so the triggered `cargo build` can
-    // actually complete — this lets us assert on phase 2 outcome specifically.
     let temp = setup_detection_project(&[
         (
             "Cargo.toml",
@@ -1151,27 +1195,20 @@ fn init_run_after_init_accept() {
 
     let mut s = spawn_bivvy(&["init"], temp.path());
 
-    // Phase 1: detection + template selection + config generation.
     s.expect("Select steps to include").unwrap();
     s.send_line("").unwrap();
 
     s.expect("Created .bivvy/config.yml").unwrap();
 
-    // Accept the "Run setup now?" prompt, triggering phase 2.
     s.expect("Run setup now?").unwrap();
     s.send("y").unwrap();
 
-    // Phase 2: assert the run phase produced a real outcome marker, not just
-    // that the process exited. With a valid Rust package (Cargo.toml +
-    // src/main.rs), the `cargo build` step should succeed and print the
-    // "Setup complete!" marker from the RunSummary.
     let output = read_to_eof(&mut s);
     assert!(
-        output.contains("Setup complete!"),
-        "Phase 2 should print 'Setup complete!' after successful run, got:\n---\n{}\n---",
+        output.contains("✓ cargo-build") && output.contains("1 run · 0 skipped"),
+        "Phase 2 should complete cargo-build and show run summary, got:\n---\n{}\n---",
         output
     );
-    // The triggered run must exit with documented code 0 on success.
     assert_exit_code(&s, 0);
 
     assert!(
@@ -1258,10 +1295,6 @@ fn init_run_after_init_escape() {
     );
 }
 
-// =====================================================================
-// INTERACTIVE — MultiSelect template selection
-// =====================================================================
-
 /// Toggle all templates off with 'a' then on again with 'a'.
 #[test]
 fn init_multiselect_toggle_all() {
@@ -1278,7 +1311,6 @@ fn init_multiselect_toggle_all() {
     s.expect("Select steps to include")
         .expect("Should show multiselect prompt");
 
-    // 'a' toggles all off, then 'a' toggles all on, then Enter
     s.send("a").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     s.send("a").unwrap();
@@ -1293,7 +1325,6 @@ fn init_multiselect_toggle_all() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify config includes all steps (toggled off then back on)
     let config = read_generated_config(&temp);
     assert!(
         config.contains("cargo-build"),
@@ -1318,22 +1349,17 @@ fn init_multiselect_space_deselects() {
     s.expect("Select steps to include")
         .expect("Should show multiselect prompt");
 
-    // Space deselects the first (only) item, then Enter to confirm with nothing selected
     s.send(" ").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     s.send_line("").unwrap();
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation after deselecting");
-    // With zero steps selected, init still shows the "Run setup now?" prompt
-    // (it's shown whenever the UI is interactive, regardless of step count).
-    // Decline it so the process can exit cleanly and we can assert exit code.
     s.expect("Run setup now?").unwrap();
     s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify config was created but without the deselected step
     let config = read_generated_config(&temp);
     assert!(
         config.contains("app_name:"),
@@ -1361,7 +1387,6 @@ fn init_multiselect_arrow_navigation() {
     s.expect("Select steps to include")
         .expect("Should show multiselect prompt");
 
-    // Arrow down, space to toggle (deselect), arrow down, space to toggle (deselect), Enter
     send_keys(&s, ARROW_DOWN);
     std::thread::sleep(std::time::Duration::from_millis(100));
     s.send(" ").unwrap();
@@ -1379,17 +1404,12 @@ fn init_multiselect_arrow_navigation() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify config was created
     let config = read_generated_config(&temp);
     assert!(
         config.contains("app_name:"),
         "Config should have app_name after arrow key navigation"
     );
 }
-
-// =====================================================================
-// COMPLETE WIZARD WALKTHROUGH
-// =====================================================================
 
 /// Full wizard walkthrough: detection -> select -> confirm -> verify content.
 #[test]
@@ -1401,24 +1421,19 @@ fn init_complete_wizard_walkthrough() {
 
     let mut s = spawn_bivvy(&["init"], temp.path());
 
-    // Step 1: Detection output
     s.expect("Detected technologies:")
         .expect("Wizard should start with detection");
     s.expect("Ruby - Gemfile found")
         .expect("Should show Ruby in detection output");
 
-    // Step 2: Template selection prompt
     s.expect("Select steps to include")
         .expect("Wizard should prompt for step selection");
 
-    // Accept defaults (all detected templates)
     s.send_line("").unwrap();
 
-    // Step 3: Config creation confirmation
     s.expect("Created .bivvy/config.yml")
         .expect("Wizard should confirm config creation");
 
-    // Step 4: Run prompt
     s.expect("Run setup now?")
         .expect("Wizard should offer to run setup");
     s.send("n").unwrap();
@@ -1426,10 +1441,8 @@ fn init_complete_wizard_walkthrough() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify generated config thoroughly
     let config = read_generated_config(&temp);
 
-    // Header
     assert!(
         config.contains("# Bivvy configuration for"),
         "Config should have header comment"
@@ -1439,13 +1452,11 @@ fn init_complete_wizard_walkthrough() {
         "Config should have docs link"
     );
 
-    // App name
     assert!(
         config.contains("app_name:"),
         "Config should have app_name field"
     );
 
-    // Settings
     assert!(
         config.contains("settings:"),
         "Config should have settings section"
@@ -1455,7 +1466,6 @@ fn init_complete_wizard_walkthrough() {
         "Config should have defaults.output setting"
     );
 
-    // Steps
     assert!(
         config.contains("bundle-install"),
         "Config should include bundle-install step"
@@ -1465,7 +1475,6 @@ fn init_complete_wizard_walkthrough() {
         "Config should include rails-db step"
     );
 
-    // Workflows
     assert!(
         config.contains("workflows:"),
         "Config should have workflows section"
@@ -1476,10 +1485,6 @@ fn init_complete_wizard_walkthrough() {
     );
 }
 
-// =====================================================================
-// FLAGS
-// =====================================================================
-
 /// --minimal skips all prompts and creates a bare config.
 #[test]
 fn init_minimal_flag() {
@@ -1488,6 +1493,8 @@ fn init_minimal_flag() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
     assert!(temp.path().join(".bivvy/config.yml").exists());
@@ -1515,6 +1522,8 @@ fn init_minimal_flag_with_detection() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1537,6 +1546,8 @@ fn init_force_overwrites_existing() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation with --force");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1559,6 +1570,8 @@ fn init_verbose_flag() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should show creation message in verbose mode");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1571,7 +1584,8 @@ fn init_quiet_flag() {
     let temp = TempDir::new().unwrap();
     let mut s = spawn_bivvy(&["init", "--minimal", "--quiet"], temp.path());
 
-    // --quiet suppresses all prompts; verify minimal/no output
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     let output = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
     assert!(
@@ -1608,7 +1622,6 @@ fn init_template_flag() {
 /// --from copies config from another project.
 #[test]
 fn init_from_flag() {
-    // Create a source project with config
     let source = TempDir::new().unwrap();
     let source_bivvy = source.path().join(".bivvy");
     fs::create_dir_all(&source_bivvy).unwrap();
@@ -1629,7 +1642,6 @@ fn init_from_flag() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify the config was copied
     assert!(
         dest.path().join(".bivvy/config.yml").exists(),
         "Config should be copied to destination"
@@ -1646,10 +1658,6 @@ fn init_from_flag() {
     );
 }
 
-// =====================================================================
-// CONFLICT DETECTION
-// =====================================================================
-
 /// Conflicting lockfiles (npm + yarn) should show a warning.
 #[test]
 fn init_detects_lockfile_conflict() {
@@ -1661,15 +1669,12 @@ fn init_detects_lockfile_conflict() {
 
     let mut s = spawn_bivvy(&["init"], temp.path());
 
-    // The init command should show detection and a conflict warning
     s.expect("Detected technologies:")
         .expect("Should show detection for conflicting project");
 
-    // Verify the conflict warning is shown with full message
     s.expect("Multiple Node.js lockfiles detected:")
         .expect("Should warn about conflicting lockfiles");
 
-    // Accept defaults and finish
     s.send_line("").unwrap();
 
     s.expect("Created .bivvy/config.yml")
@@ -1686,10 +1691,6 @@ fn init_detects_lockfile_conflict() {
     );
 }
 
-// =====================================================================
-// .gitignore VERIFICATION
-// =====================================================================
-
 /// Init with existing .gitignore adds config.local.yml entry.
 #[test]
 fn init_updates_gitignore() {
@@ -1701,6 +1702,8 @@ fn init_updates_gitignore() {
         .expect("Should confirm gitignore update");
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1718,15 +1721,15 @@ fn init_updates_gitignore() {
 /// Init does not duplicate .gitignore entry if already present.
 #[test]
 fn init_does_not_duplicate_gitignore_entry() {
-    let temp = setup_detection_project_with_gitignore(
-        &[],
-        "node_modules\n.bivvy/config.local.yml\n",
-    );
+    let temp =
+        setup_detection_project_with_gitignore(&[], "node_modules\n.bivvy/config.local.yml\n");
 
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1747,6 +1750,8 @@ fn init_without_gitignore_does_not_create_one() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1755,10 +1760,6 @@ fn init_without_gitignore_does_not_create_one() {
         "Init should not create .gitignore if one does not exist"
     );
 }
-
-// =====================================================================
-// CONFIG CONTENT VERIFICATION
-// =====================================================================
 
 /// Generated config has proper YAML structure with header, app_name, settings.
 #[test]
@@ -1772,15 +1773,20 @@ fn init_generated_config_structure() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
     let config = read_generated_config(&temp);
 
-    // Header comments
     assert!(
-        config.starts_with("# Bivvy configuration for"),
-        "Config should start with header comment"
+        config.starts_with("# yaml-language-server:"),
+        "Config should start with yaml-language-server schema directive"
+    );
+    assert!(
+        config.contains("# Bivvy configuration for"),
+        "Config should include header comment"
     );
     assert!(
         config.contains("# Docs: https://bivvy.dev/configuration"),
@@ -1791,21 +1797,13 @@ fn init_generated_config_structure() {
         "Config should contain customization guide"
     );
 
-    // Core fields
-    assert!(
-        config.contains("app_name:"),
-        "Config should have app_name"
-    );
-    assert!(
-        config.contains("settings:"),
-        "Config should have settings"
-    );
+    assert!(config.contains("app_name:"), "Config should have app_name");
+    assert!(config.contains("settings:"), "Config should have settings");
     assert!(
         config.contains("output: verbose"),
         "Config should have defaults.output"
     );
 
-    // Steps section
     assert!(
         config.contains("\nsteps:\n"),
         "Config should have steps section for detected project"
@@ -1815,7 +1813,6 @@ fn init_generated_config_structure() {
         "Config should have properly formatted cargo-build step"
     );
 
-    // Workflows section
     assert!(
         config.contains("workflows:\n  default:\n    steps:"),
         "Config should have default workflow with steps"
@@ -1831,26 +1828,22 @@ fn init_generated_config_has_template_comments() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
     let config = read_generated_config(&temp);
 
-    // Template enrichment: commented-out command from the bundle-install template
     assert!(
         config.contains("# command: bundle install"),
         "Config should show the template command as a comment"
     );
-    // Template enrichment: check from the bundle-install template
     assert!(
-        config.contains("# check:"),
-        "Config should show check as a comment"
+        config.contains("template: bundle-install"),
+        "Config should reference the bundle-install template"
     );
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// Config already exists without --force shows warning.
 #[test]
@@ -1867,7 +1860,6 @@ fn init_refuses_overwrite_without_force() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 1);
 
-    // Verify original config was NOT overwritten
     let config = fs::read_to_string(bivvy_dir.join("config.yml")).unwrap();
     assert!(
         config.contains("Existing"),
@@ -1902,7 +1894,6 @@ fn init_from_nonexistent_path_fails() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 1);
 
-    // Config should NOT be created
     assert!(
         !temp.path().join(".bivvy/config.yml").exists(),
         "Config should not be created when --from path does not exist"
@@ -1913,17 +1904,13 @@ fn init_from_nonexistent_path_fails() {
 #[test]
 fn init_unknown_template_fails() {
     let temp = TempDir::new().unwrap();
-    let mut s = spawn_bivvy(
-        &["init", "--template", "nonexistent-lang-xyz"],
-        temp.path(),
-    );
+    let mut s = spawn_bivvy(&["init", "--template", "nonexistent-lang-xyz"], temp.path());
 
     s.expect("No template or category found matching 'nonexistent-lang-xyz'")
         .expect("Should show exact error for unknown template");
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 1);
 
-    // Config should NOT be created for unknown template
     assert!(
         !temp.path().join(".bivvy/config.yml").exists(),
         "Config should not be created for unknown template"
@@ -1934,39 +1921,44 @@ fn init_unknown_template_fails() {
 #[test]
 fn init_readonly_directory_fails() {
     let temp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
     let readonly_dir = temp.path().join("readonly");
     fs::create_dir_all(&readonly_dir).unwrap();
 
-    // Make directory read-only
-    let mut perms = fs::metadata(&readonly_dir).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&readonly_dir, perms.clone()).unwrap();
+    let original_perms = fs::metadata(&readonly_dir).unwrap().permissions();
+    let mut readonly_perms = original_perms.clone();
+    readonly_perms.set_readonly(true);
+    fs::set_permissions(&readonly_dir, readonly_perms).unwrap();
 
-    let mut s = spawn_bivvy(&["init", "--minimal"], &readonly_dir);
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("bivvy"));
+    cmd.args(["init", "--minimal"])
+        .current_dir(&readonly_dir)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local").join("share"))
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("XDG_STATE_HOME", home.path().join(".local").join("state"))
+        .env("NO_COLOR", "1");
+    let mut s = expectrl::Session::spawn(cmd).expect("Failed to spawn bivvy");
+    s.set_expect_timeout(Some(TIMEOUT));
 
-    // OS-level permission error; the exact message varies but must contain
-    // "Permission denied" (the standard POSIX error string).
     s.expect("Permission denied")
         .expect("Should show permission denied error for read-only directory");
     s.expect(expectrl::Eof).unwrap();
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 10);
 
-    // Config should NOT exist in read-only dir
     assert!(
         !readonly_dir.join(".bivvy/config.yml").exists(),
         "Config should not be created in read-only directory"
     );
 
-    // Restore permissions for cleanup
-    perms.set_readonly(false);
-    fs::set_permissions(&readonly_dir, perms).unwrap();
+    fs::set_permissions(&readonly_dir, original_perms).unwrap();
 }
 
 /// --from pointing to a directory without .bivvy/config.yml fails.
 #[test]
 fn init_from_missing_config_fails() {
     let source = TempDir::new().unwrap();
-    // Source exists but has no .bivvy/config.yml
     let dest = TempDir::new().unwrap();
 
     let mut s = spawn_bivvy(
@@ -1985,25 +1977,21 @@ fn init_from_missing_config_fails() {
     );
 }
 
-// =====================================================================
-// EDGE CASES
-// =====================================================================
-
 /// Running init twice without --force fails on second run.
 #[test]
 fn init_twice_without_force_fails() {
     let temp = TempDir::new().unwrap();
 
-    // First init
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
     s.expect("Created .bivvy/config.yml")
         .expect("First init should succeed");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
     assert!(temp.path().join(".bivvy/config.yml").exists());
 
-    // Second init should fail
     let mut s2 = spawn_bivvy(&["init"], temp.path());
     s2.expect("Configuration already exists. Use --force to overwrite.")
         .expect("Second init should warn about existing config");
@@ -2016,17 +2004,19 @@ fn init_twice_without_force_fails() {
 fn init_twice_with_force_succeeds() {
     let temp = TempDir::new().unwrap();
 
-    // First init
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
     s.expect("Created .bivvy/config.yml")
         .expect("First init should succeed");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Second init with --force
     let mut s2 = spawn_bivvy(&["init", "--force", "--minimal"], temp.path());
     s2.expect("Created .bivvy/config.yml")
         .expect("Second init with --force should succeed");
+    s2.expect("Run setup now?").unwrap();
+    s2.send("n").unwrap();
     s2.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s2, 0);
 
@@ -2039,11 +2029,7 @@ fn init_from_updates_gitignore_at_destination() {
     let source = TempDir::new().unwrap();
     let source_bivvy = source.path().join(".bivvy");
     fs::create_dir_all(&source_bivvy).unwrap();
-    fs::write(
-        source_bivvy.join("config.yml"),
-        "app_name: SourceProject\n",
-    )
-    .unwrap();
+    fs::write(source_bivvy.join("config.yml"), "app_name: SourceProject\n").unwrap();
 
     let dest = TempDir::new().unwrap();
     fs::write(dest.path().join(".gitignore"), "*.log\n").unwrap();
@@ -2083,6 +2069,8 @@ fn init_minimal_includes_all_detected() {
 
     s.expect("Created .bivvy/config.yml")
         .expect("Should confirm config creation");
+    s.expect("Run setup now?").unwrap();
+    s.send("n").unwrap();
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 

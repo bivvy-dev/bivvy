@@ -1,0 +1,26 @@
+---
+source: tests/system/system_global_tests.rs
+expression: text
+---
+List available steps and workflows
+
+Usage: bivvy list [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  Show details for one workflow (parses just that file)
+
+Options:
+  -c, --config <CONFIG>    Path to config file (overrides default .bivvy/config.yml)
+      --steps-only         List only steps
+  -p, --project <PROJECT>  Path to project root (overrides current directory)
+      --workflows-only     List only workflows
+      --all                Show every step and workflow from the merged configuration (legacy behavior). Without this flag, output is built from discovery + headers and does not deep-merge
+  -v, --verbose            Show verbose output
+      --json               Output as JSON
+  -q, --quiet              Minimal output
+      --env <ENV>          Target environment (e.g., development, ci, staging)
+      --no-color           Disable colored output
+      --debug              Enable debug logging
+      --trust              Trust remote config, script, and template source URLs without prompting
+  -h, --help               Print help
+  -V, --version            Print version

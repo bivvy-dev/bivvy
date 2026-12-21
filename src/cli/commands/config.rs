@@ -108,11 +108,46 @@ impl Command for ConfigCommand {
                 serde_json::to_string_pretty(&config).map_err(|e| BivvyError::Other(e.into()))?;
             ui.message(&json);
         } else {
-            let yaml = serde_yaml::to_string(&config).map_err(|e| BivvyError::Other(e.into()))?;
+            let mut value =
+                serde_yaml::to_value(&config).map_err(|e| BivvyError::Other(e.into()))?;
+            sort_yaml_mappings(&mut value);
+            let yaml = serde_yaml::to_string(&value).map_err(|e| BivvyError::Other(e.into()))?;
             ui.message(&yaml);
         }
 
         Ok(CommandResult::success())
+    }
+}
+
+fn yaml_key_sort_key(value: &serde_yaml::Value) -> (u8, String) {
+    match value {
+        serde_yaml::Value::String(s) => (0, s.clone()),
+        serde_yaml::Value::Number(n) => (1, n.to_string()),
+        serde_yaml::Value::Bool(b) => (2, b.to_string()),
+        serde_yaml::Value::Null => (3, String::new()),
+        other => (4, serde_yaml::to_string(other).unwrap_or_default()),
+    }
+}
+
+fn sort_yaml_mappings(value: &mut serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let mut entries: Vec<(serde_yaml::Value, serde_yaml::Value)> =
+                std::mem::take(map).into_iter().collect();
+            for (_, v) in &mut entries {
+                sort_yaml_mappings(v);
+            }
+            entries.sort_by_key(|(a, _)| yaml_key_sort_key(a));
+            for (k, v) in entries {
+                map.insert(k, v);
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq {
+                sort_yaml_mappings(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -278,5 +313,74 @@ workflows:
             "expected UntrustedUrl for {url}"
         );
         mock.assert_calls(0);
+    }
+
+    #[test]
+    fn sort_yaml_mappings_sorts_nested_mappings_sequences_and_mixed_keys() {
+        let mut value: serde_yaml::Value = serde_yaml::from_str(
+            "z: 1\n2: num\ntrue: flag\na:\n  - b: 2\n    a: 1\n  - d: 4\n    c: 3\n",
+        )
+        .unwrap();
+
+        sort_yaml_mappings(&mut value);
+
+        let top_keys: Vec<serde_yaml::Value> =
+            value.as_mapping().unwrap().keys().cloned().collect();
+        assert_eq!(
+            top_keys,
+            vec![
+                serde_yaml::Value::String("a".to_string()),
+                serde_yaml::Value::String("z".to_string()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(2)),
+                serde_yaml::Value::Bool(true),
+            ]
+        );
+        let seq = value["a"].as_sequence().unwrap();
+        let first_keys: Vec<&str> = seq[0]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        let second_keys: Vec<&str> = seq[1]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(first_keys, vec!["a", "b"]);
+        assert_eq!(second_keys, vec!["c", "d"]);
+    }
+
+    #[test]
+    fn config_yaml_output_sorts_multiple_steps_deterministically() {
+        let config = r#"
+app_name: SortTest
+steps:
+  zebra:
+    command: git --version
+  alpha:
+    command: cargo --version
+  middle:
+    command: rustc --version
+workflows:
+  default:
+    steps: [zebra, alpha, middle]
+"#;
+        let temp = setup_project(config);
+        let cmd = ConfigCommand::new(temp.path(), ConfigArgs::default());
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui).unwrap();
+        assert!(result.success);
+
+        let output = ui.messages().join("\n");
+        let alpha_pos = output.find("  alpha:").expect("missing alpha");
+        let middle_pos = output.find("  middle:").expect("missing middle");
+        let zebra_pos = output.find("  zebra:").expect("missing zebra");
+        assert!(
+            alpha_pos < middle_pos && middle_pos < zebra_pos,
+            "got:\n{output}"
+        );
     }
 }

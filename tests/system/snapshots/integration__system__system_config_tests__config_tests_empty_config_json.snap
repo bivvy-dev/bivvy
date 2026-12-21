@@ -1,0 +1,11 @@
+---
+source: tests/system/system_config_tests.rs
+expression: parsed
+---
+{
+  "settings": {
+    "auto_update": true
+  },
+  "steps": {},
+  "workflows": {}
+}

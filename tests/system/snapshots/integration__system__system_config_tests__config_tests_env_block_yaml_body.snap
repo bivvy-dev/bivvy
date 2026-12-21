@@ -1,0 +1,17 @@
+---
+source: tests/system/system_config_tests.rs
+expression: body
+---
+app_name: SecretConfig
+settings:
+  auto_update: true
+steps:
+  deploy:
+    command: git --version
+    env:
+      API_KEY: secret-key-123
+      DB_PASSWORD: hunter2
+workflows:
+  default:
+    steps:
+    - deploy

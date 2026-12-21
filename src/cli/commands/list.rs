@@ -502,7 +502,10 @@ impl Command for ListCommand {
 
         if !self.args.workflows_only {
             ui.message(&format!("  {}", theme.key.apply_to("Steps:")));
-            for (name, step) in &config.steps {
+            let mut step_names: Vec<&String> = config.steps.keys().collect();
+            step_names.sort();
+            for name in step_names {
+                let step = &config.steps[name];
                 let skipped = !step.scoping.only_environments.is_empty()
                     && !step.scoping.only_environments.iter().any(|e| e == env_name);
 
@@ -1316,5 +1319,37 @@ workflows:
             "expected UntrustedUrl for {url}"
         );
         mock.assert_calls(0);
+    }
+
+    #[test]
+    fn list_human_output_sorts_steps_alphabetically() {
+        let config = r#"
+app_name: SortListTest
+steps:
+  zebra:
+    command: git --version
+  alpha:
+    command: cargo --version
+  middle:
+    command: rustc --version
+workflows:
+  default:
+    steps: [zebra, alpha, middle]
+"#;
+        let temp = setup_project(config);
+        let cmd = ListCommand::new(temp.path(), ListArgs::default());
+        let mut ui = MockUI::new();
+
+        let result = cmd.execute(&mut ui).unwrap();
+        assert!(result.success);
+
+        let output = ui.messages().join("\n");
+        let alpha_pos = output.find("    alpha").expect("missing alpha");
+        let middle_pos = output.find("    middle").expect("missing middle");
+        let zebra_pos = output.find("    zebra").expect("missing zebra");
+        assert!(
+            alpha_pos < middle_pos && middle_pos < zebra_pos,
+            "steps should be sorted alphabetically in human output:\n{output}"
+        );
     }
 }

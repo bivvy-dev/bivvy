@@ -1,0 +1,26 @@
+---
+source: tests/system/system_global_tests.rs
+expression: text
+---
+Show current setup status
+
+Usage: bivvy status [OPTIONS] [WORKFLOW]
+
+Arguments:
+  [WORKFLOW]  Workflow to show status for. When provided, the workflow's portable steps are visible alongside the project-level ones
+
+Options:
+  -c, --config <CONFIG>           Path to config file (overrides default .bivvy/config.yml)
+  -w, --workflow <WORKFLOW_FLAG>  Workflow to filter status for (alternative to positional workflow)
+      --active                    Report only whether a locked run is currently active in this worktree
+  -p, --project <PROJECT>         Path to project root (overrides current directory)
+      --json                      Output as JSON
+  -v, --verbose                   Show verbose output
+  -q, --quiet                     Minimal output
+      --step <STEP>               Show status for specific step
+      --env <ENV>                 Target environment (e.g., development, ci, staging)
+      --no-color                  Disable colored output
+      --debug                     Enable debug logging
+      --trust                     Trust remote config, script, and template source URLs without prompting
+  -h, --help                      Print help
+  -V, --version                   Print version

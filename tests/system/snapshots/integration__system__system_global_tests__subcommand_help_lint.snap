@@ -1,0 +1,32 @@
+---
+source: tests/system/system_global_tests.rs
+expression: text
+---
+Validate configuration files
+
+Usage: bivvy lint [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  Workflow or step name to lint. Resolves to .bivvy/workflows/<name>.yml first, then .bivvy/steps/<name>.yml
+
+Options:
+  -c, --config <CONFIG>    Path to config file (overrides default .bivvy/config.yml)
+      --workflow <NAME>    Force lookup as a workflow file: .bivvy/workflows/<NAME>.yml
+  -p, --project <PROJECT>  Path to project root (overrides current directory)
+      --step <NAME>        Force lookup as a step file: .bivvy/steps/<NAME>.yml
+      --config-only        Lint .bivvy/config.yml only (the default when no target is given). Named `--config-only` rather than `--config` to avoid collision with the global `-c, --config <PATH>` option
+  -v, --verbose            Show verbose output
+      --all                Lint every file in the merged state — equivalent to the legacy "lint everything" behavior, now opt-in
+  -q, --quiet              Minimal output
+      --format <FORMAT>    Output format: human, json, sarif [default: human]
+      --no-color           Disable colored output
+      --debug              Enable debug logging
+      --fix                Auto-fix simple issues
+      --strict             Treat warnings as errors
+      --trust              Trust remote config, script, and template source URLs without prompting
+      --list-rules         Print every available lint rule (id, severity, name) and exit. Does not load configuration
+      --explain <RULE_ID>  Print the description of one lint rule and exit. Pass the rule id (as shown by `--list-rules`). Does not load configuration
+      --rule <ID>          Run only this rule (repeatable). Combined as a set: only rules listed across all `--rule` flags participate in linting
+      --no-rule <ID>       Disable this rule (repeatable). Applied after `--rule` filtering
+  -h, --help               Print help
+  -V, --version            Print version

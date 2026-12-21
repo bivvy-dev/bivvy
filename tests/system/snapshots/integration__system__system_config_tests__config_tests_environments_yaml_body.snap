@@ -1,0 +1,26 @@
+---
+source: tests/system/system_config_tests.rs
+expression: body
+---
+app_name: EnvConfig
+settings:
+  auto_update: true
+  environments:
+    production:
+      detect:
+      - env: PRODUCTION
+    staging:
+      detect:
+      - env: STAGING
+steps:
+  deploy:
+    command: git --version
+    environments:
+      production:
+        command: cargo --version
+      staging:
+        command: git log --oneline -1
+workflows:
+  default:
+    steps:
+    - deploy

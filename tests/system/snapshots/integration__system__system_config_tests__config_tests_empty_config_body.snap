@@ -1,0 +1,8 @@
+---
+source: tests/system/system_config_tests.rs
+expression: body
+---
+settings:
+  auto_update: true
+steps: {}
+workflows: {}

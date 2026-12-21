@@ -8,7 +8,6 @@ use tempfile::TempDir;
 
 #[test]
 fn public_api_is_accessible() {
-    // Verify types are exported correctly
     let _config = BivvyConfig::default();
     let _ctx = InterpolationContext::new();
     let _mode = OutputMode::Verbose;
@@ -41,7 +40,11 @@ workflows:
     ctx.prompts
         .insert("message".to_string(), "hello".to_string());
 
-    let command = resolve_string(config.steps["test"].command.as_ref().unwrap(), &ctx).unwrap();
+    let command = resolve_string(
+        config.steps["test"].execution.command.as_ref().unwrap(),
+        &ctx,
+    )
+    .unwrap();
 
     assert_eq!(command, "echo hello");
 }
@@ -52,7 +55,6 @@ fn config_merge_workflow() {
     let bivvy_dir = temp.path().join(".bivvy");
     fs::create_dir_all(&bivvy_dir).unwrap();
 
-    // Base config
     fs::write(
         bivvy_dir.join("config.yml"),
         r#"
@@ -67,7 +69,6 @@ steps:
     )
     .unwrap();
 
-    // Local override
     fs::write(
         bivvy_dir.join("config.local.yml"),
         r#"
@@ -83,15 +84,12 @@ steps:
 
     let config = load_merged_config(temp.path()).unwrap();
 
-    // App name from base
     assert_eq!(config.app_name, Some("BaseApp".to_string()));
 
-    // Setting overridden by local
     assert_eq!(config.settings.defaults.output, OutputMode::Quiet);
 
-    // Step command overridden by local
     assert_eq!(
-        config.steps["deps"].command,
+        config.steps["deps"].execution.command,
         Some("yarn install --frozen-lockfile".to_string())
     );
 }
@@ -105,11 +103,9 @@ fn interpolation_context_workflow() {
             "development".to_string(),
         )]));
 
-    // Resolve with builtins
     let result = resolve_string("Project: ${project_name}", &ctx).unwrap();
     assert_eq!(result, "Project: myapp");
 
-    // Resolve with env
     let result = resolve_string("Environment: ${RAILS_ENV}", &ctx).unwrap();
     assert_eq!(result, "Environment: development");
 }

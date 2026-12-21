@@ -18,14 +18,8 @@
 //! would leak state between tests).
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
+use super::helpers::*;
 use tempfile::TempDir;
-
-// =====================================================================
-// HAPPY PATH — Interactive capture
-// =====================================================================
 
 /// Interactive mode prompts for category and message, and persists the entry.
 #[test]
@@ -33,11 +27,13 @@ fn feedback_interactive_capture() {
     let home = TempDir::new().unwrap();
     let mut s = spawn_bivvy_with_home(&["feedback", "--no-deliver"], home.path());
 
-    // Accept default category
-    expect_or_dump(&mut s, "What kind of feedback?", "Should prompt for category");
+    expect_or_dump(
+        &mut s,
+        "What kind of feedback?",
+        "Should prompt for category",
+    );
     s.send_line("").unwrap();
 
-    // Enter feedback message
     expect_or_dump(
         &mut s,
         "Describe your feedback:",
@@ -49,7 +45,6 @@ fn feedback_interactive_capture() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the entered message is actually stored.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -71,8 +66,11 @@ fn feedback_interactive_arrow_select_category() {
     let home = TempDir::new().unwrap();
     let mut s = spawn_bivvy_with_home(&["feedback", "--no-deliver"], home.path());
 
-    expect_or_dump(&mut s, "What kind of feedback?", "Should prompt for category");
-    // Arrow down to pick a different category, then Enter
+    expect_or_dump(
+        &mut s,
+        "What kind of feedback?",
+        "Should prompt for category",
+    );
     send_keys(&s, ARROW_DOWN);
     std::thread::sleep(std::time::Duration::from_millis(100));
     s.send_line("").unwrap();
@@ -88,8 +86,6 @@ fn feedback_interactive_arrow_select_category() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the message is stored after arrow-key selection,
-    // and the selected "ux" category was merged into the tag list.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -105,10 +101,6 @@ fn feedback_interactive_arrow_select_category() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HAPPY PATH — Quick capture
-// =====================================================================
-
 /// Message as argument skips interactive prompts.
 /// Verifies the captured message round-trips into the store via `list --all`.
 #[test]
@@ -123,7 +115,6 @@ fn feedback_quick_capture_with_message() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the entry is actually stored and visible in `list --all`.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -158,7 +149,6 @@ fn feedback_with_tags() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: both tags are persisted on the stored entry.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -193,11 +183,7 @@ fn feedback_with_single_tag() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the entry can be found when filtering by that exact tag.
-    let mut s = spawn_bivvy_with_home(
-        &["feedback", "list", "--tag", "enhancement"],
-        home.path(),
-    );
+    let mut s = spawn_bivvy_with_home(&["feedback", "list", "--tag", "enhancement"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
         text.contains("Enhancement feedback"),
@@ -221,8 +207,6 @@ fn feedback_with_single_tag() {
 #[test]
 fn feedback_with_session_flag() {
     let home = TempDir::new().unwrap();
-    // Matches the `sess_<unix-ms>_<16-hex>` (8-byte random) format
-    // enforced by `SessionId::parse` in `src/session/id.rs`.
     let session_id = "sess_1700000000000_abcdef0123456789";
 
     let mut s = spawn_bivvy_with_home(
@@ -235,8 +219,6 @@ fn feedback_with_session_flag() {
         ],
         home.path(),
     );
-    // The success line is `Feedback captured (session <id>)` when a
-    // session is attached, per `capture_feedback` in feedback.rs.
     expect_or_dump(
         &mut s,
         &format!("Feedback captured (session {})", session_id),
@@ -245,8 +227,6 @@ fn feedback_with_session_flag() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the captured entry is persisted, visible in
-    // `list --all`, and annotated with the session suffix used at capture.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -263,22 +243,19 @@ fn feedback_with_session_flag() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// LIST SUBCOMMAND
-// =====================================================================
-
 /// List subcommand shows captured feedback.
 #[test]
 fn feedback_list() {
     let home = TempDir::new().unwrap();
 
-    // Capture first
-    let mut s = spawn_bivvy_with_home(&["feedback", "--no-deliver", "List test entry"], home.path());
+    let mut s = spawn_bivvy_with_home(
+        &["feedback", "--no-deliver", "List test entry"],
+        home.path(),
+    );
     expect_or_dump(&mut s, "Feedback captured", "Setup: should confirm capture");
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Then list
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -329,7 +306,6 @@ fn feedback_list_status_open_empty() {
 fn feedback_list_status_filter_differentiates() {
     let home = TempDir::new().unwrap();
 
-    // Seed one open entry.
     let mut s = spawn_bivvy_with_home(
         &["feedback", "--no-deliver", "Status filter test entry"],
         home.path(),
@@ -338,7 +314,6 @@ fn feedback_list_status_filter_differentiates() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // --status open should show the new entry.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--status", "open"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -353,11 +328,7 @@ fn feedback_list_status_filter_differentiates() {
     );
     assert_exit_code(&s, 0);
 
-    // --status resolved should NOT show it (the entry is still open).
-    let mut s = spawn_bivvy_with_home(
-        &["feedback", "list", "--status", "resolved"],
-        home.path(),
-    );
+    let mut s = spawn_bivvy_with_home(&["feedback", "list", "--status", "resolved"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
         !text.contains("Status filter test entry"),
@@ -377,7 +348,6 @@ fn feedback_list_status_filter_differentiates() {
 fn feedback_list_tag_filter() {
     let home = TempDir::new().unwrap();
 
-    // First capture with a known tag
     let mut s = spawn_bivvy_with_home(
         &[
             "feedback",
@@ -392,7 +362,6 @@ fn feedback_list_tag_filter() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Then list filtering by that tag
     let mut s = spawn_bivvy_with_home(
         &["feedback", "list", "--tag", "systest-filter"],
         home.path(),
@@ -425,10 +394,6 @@ fn feedback_list_invalid_status() {
     assert_exit_code(&s, 1);
 }
 
-// =====================================================================
-// RESOLVE SUBCOMMAND
-// =====================================================================
-
 /// Resolve a real feedback entry: capture, discover its ID from the
 /// list output, resolve it with a note, and verify the status icon
 /// transitions from `[ ]` to `[x]` on subsequent `list --all`.
@@ -436,7 +401,6 @@ fn feedback_list_invalid_status() {
 fn feedback_resolve_happy_path() {
     let home = TempDir::new().unwrap();
 
-    // Capture an entry we'll later resolve.
     let mut s = spawn_bivvy_with_home(
         &["feedback", "--no-deliver", "Entry to resolve"],
         home.path(),
@@ -445,8 +409,6 @@ fn feedback_resolve_happy_path() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Discover the entry's ID by parsing `list --all` output. Entries are
-    // printed as "<icon> <id> <message>..." and IDs are `fb_<hex>`.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let listing = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
@@ -461,7 +423,6 @@ fn feedback_resolve_happy_path() {
         .expect("Expected an fb_<hex> ID in list output")
         .to_string();
 
-    // Resolve with a note.
     let mut s = spawn_bivvy_with_home(
         &["feedback", "resolve", &id, "--note", "Fixed in test"],
         home.path(),
@@ -474,8 +435,6 @@ fn feedback_resolve_happy_path() {
     );
     assert_exit_code(&s, 0);
 
-    // Verify the status transitioned: default list (open-only) should now
-    // be empty, and `list --all` should show the resolved icon `[x]`.
     let mut s = spawn_bivvy_with_home(&["feedback", "list"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -519,18 +478,12 @@ fn feedback_resolve_help() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// SESSION SUBCOMMAND
-// =====================================================================
-
 /// Session subcommand with no sessions captured shows the documented message.
 #[test]
 fn feedback_session_no_sessions() {
     let home = TempDir::new().unwrap();
     let mut s = spawn_bivvy_with_home(&["feedback", "session"], home.path());
     let text = read_to_eof(&mut s);
-    // With a fresh HOME there are no sessions at all, so this must be the
-    // "no sessions found" path, not the "no feedback for session X" path.
     assert!(
         text.contains("No sessions found"),
         "Session subcommand with no data should show 'No sessions found', got: {}",
@@ -549,17 +502,12 @@ fn feedback_session_help() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// ROUND-TRIP — Capture then verify in list
-// =====================================================================
-
 /// Capture feedback with unique marker, then verify it appears in list.
 #[test]
 fn feedback_round_trip_capture_then_list() {
     let home = TempDir::new().unwrap();
     let marker = format!("roundtrip-{}", std::process::id());
 
-    // Capture
     let mut s = spawn_bivvy_with_home(
         &["feedback", "--no-deliver", "--tag", "roundtrip", &marker],
         home.path(),
@@ -568,7 +516,6 @@ fn feedback_round_trip_capture_then_list() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // List all and look for our marker
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -579,10 +526,6 @@ fn feedback_round_trip_capture_then_list() {
     );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// PROJECT-SCOPED
-// =====================================================================
 
 /// Feedback capture within a project directory persists the entry.
 ///
@@ -618,8 +561,6 @@ workflows:
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
-    // Verify side effect: the project-scoped capture is persisted and visible
-    // from within the project directory.
     let mut s = spawn_bivvy_with_env(
         &["feedback", "list", "--all"],
         temp.path(),
@@ -638,10 +579,6 @@ workflows:
     );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HELP (snapshots)
-// =====================================================================
 
 /// --help shows expected description (snapshot).
 #[test]
@@ -663,10 +600,6 @@ fn feedback_list_help() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// SAD PATH
-// =====================================================================
-
 /// Empty message string in interactive mode should warn and exit non-zero.
 ///
 /// `capture_interactive` in `src/cli/commands/feedback.rs` emits the
@@ -677,11 +610,13 @@ fn feedback_empty_message_interactive() {
     let home = TempDir::new().unwrap();
     let mut s = spawn_bivvy_with_home(&["feedback", "--no-deliver"], home.path());
 
-    // Accept default category
-    expect_or_dump(&mut s, "What kind of feedback?", "Should prompt for category");
+    expect_or_dump(
+        &mut s,
+        "What kind of feedback?",
+        "Should prompt for category",
+    );
     s.send_line("").unwrap();
 
-    // Send empty message
     expect_or_dump(
         &mut s,
         "Describe your feedback:",
@@ -697,7 +632,6 @@ fn feedback_empty_message_interactive() {
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 1);
 
-    // Verify side effect: no entry was stored despite the attempt.
     let mut s = spawn_bivvy_with_home(&["feedback", "list", "--all"], home.path());
     let text = read_to_eof(&mut s);
     assert!(
@@ -712,8 +646,10 @@ fn feedback_empty_message_interactive() {
 #[test]
 fn feedback_empty_tag() {
     let home = TempDir::new().unwrap();
-    let mut s =
-        spawn_bivvy_with_home(&["feedback", "--no-deliver", "--tag", "", "msg"], home.path());
+    let mut s = spawn_bivvy_with_home(
+        &["feedback", "--no-deliver", "--tag", "", "msg"],
+        home.path(),
+    );
 
     expect_or_dump(
         &mut s,

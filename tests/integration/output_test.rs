@@ -1,6 +1,4 @@
 //! Integration tests for output formatting, color handling, and verbosity modes.
-// The cargo_bin function is marked deprecated in favor of cargo_bin! macro,
-// but both work correctly. Suppressing until assert_cmd stabilizes the new API.
 #![allow(deprecated)]
 
 use assert_cmd::cargo::cargo_bin;
@@ -27,8 +25,6 @@ workflows:
     steps: [hello]
 "#;
 
-// --- NO_COLOR environment variable ---
-
 #[test]
 fn no_color_env_var_disables_ansi_codes() -> Result<(), Box<dyn std::error::Error>> {
     let temp = setup_project(SIMPLE_CONFIG);
@@ -38,7 +34,6 @@ fn no_color_env_var_disables_ansi_codes() -> Result<(), Box<dyn std::error::Erro
     cmd.arg("status");
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
-    // With NO_COLOR set, output should not contain ANSI escape codes
     assert!(
         !stdout.contains("\x1b["),
         "Output should not contain ANSI escape codes when NO_COLOR is set"
@@ -54,15 +49,12 @@ fn no_color_flag_disables_ansi_codes() -> Result<(), Box<dyn std::error::Error>>
     cmd.args(["--no-color", "status"]);
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
-    // With --no-color flag, output should not contain ANSI escape codes
     assert!(
         !stdout.contains("\x1b["),
         "Output should not contain ANSI escape codes when --no-color is passed"
     );
     Ok(())
 }
-
-// --- Verbose output ---
 
 #[test]
 fn verbose_flag_shows_command_output() -> Result<(), Box<dyn std::error::Error>> {
@@ -87,8 +79,6 @@ fn verbose_flag_accepted_with_status() -> Result<(), Box<dyn std::error::Error>>
         .stdout(predicate::str::contains("Steps:"));
     Ok(())
 }
-
-// --- Quiet output ---
 
 #[test]
 fn quiet_flag_accepted_with_run() -> Result<(), Box<dyn std::error::Error>> {
@@ -120,8 +110,6 @@ fn quiet_flag_accepted_with_list() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// --- Config default_output setting ---
-
 #[test]
 fn config_default_output_quiet_applies() -> Result<(), Box<dyn std::error::Error>> {
     let config = r#"
@@ -140,12 +128,9 @@ workflows:
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
     cmd.arg("run");
-    // Should succeed with the quiet mode applied from config
     cmd.assert().success();
     Ok(())
 }
-
-// --- Lint JSON output format ---
 
 #[test]
 fn lint_json_format_outputs_valid_json() -> Result<(), Box<dyn std::error::Error>> {
@@ -155,7 +140,6 @@ fn lint_json_format_outputs_valid_json() -> Result<(), Box<dyn std::error::Error
     cmd.args(["lint", "--format", "json"]);
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
-    // When config is valid, JSON format should output valid JSON (an empty array)
     let trimmed = stdout.trim();
     assert!(
         trimmed.starts_with('[') || trimmed.starts_with('{'),
@@ -187,7 +171,6 @@ workflows:
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
     let trimmed = stdout.trim();
-    // Should output JSON even with errors
     assert!(
         trimmed.starts_with('[') || trimmed.starts_with('{'),
         "JSON output should be valid JSON, got: {}",
@@ -205,7 +188,6 @@ fn lint_sarif_format_outputs_sarif() -> Result<(), Box<dyn std::error::Error>> {
     let output = cmd.output()?;
     let stdout = String::from_utf8(output.stdout)?;
     let trimmed = stdout.trim();
-    // SARIF is JSON-based and should contain the schema reference
     assert!(
         trimmed.contains("sarif") || trimmed.starts_with('{'),
         "SARIF output should be JSON-based, got: {}",
@@ -222,28 +204,21 @@ fn lint_human_format_shows_readable_output() -> Result<(), Box<dyn std::error::E
     cmd.args(["lint", "--format", "human"]);
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Configuration is valid!"));
+        .stdout(predicate::str::contains("Steps:      1 defined"))
+        .stdout(predicate::str::contains("Errors:     0"));
     Ok(())
 }
 
-// --- Verbose and quiet are mutually exclusive behavior ---
-
 #[test]
 fn verbose_and_quiet_last_wins() -> Result<(), Box<dyn std::error::Error>> {
-    // When both flags are provided, clap should handle it.
-    // Test that the binary does not crash.
     let temp = setup_project(SIMPLE_CONFIG);
     let mut cmd = Command::new(cargo_bin("bivvy"));
     cmd.current_dir(temp.path());
     cmd.args(["--verbose", "--quiet", "status"]);
-    // Should not crash - the specific behavior depends on flag parsing order
     let output = cmd.output()?;
-    // Just verify it ran (either success or handled gracefully)
     assert!(output.status.success() || !output.stderr.is_empty());
     Ok(())
 }
-
-// --- Dry-run output format ---
 
 #[test]
 fn dry_run_shows_mode_indicator() -> Result<(), Box<dyn std::error::Error>> {
@@ -279,8 +254,6 @@ fn dry_run_with_quiet_succeeds() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// --- Error output goes to stderr ---
-
 #[test]
 fn error_output_goes_to_stderr() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -288,7 +261,6 @@ fn error_output_goes_to_stderr() -> Result<(), Box<dyn std::error::Error>> {
     cmd.current_dir(temp.path());
     cmd.arg("run");
     let output = cmd.output()?;
-    // No config found should produce an error on stderr
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
@@ -298,8 +270,6 @@ fn error_output_goes_to_stderr() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
-
-// --- Status output formatting ---
 
 #[test]
 fn status_shows_structured_output() -> Result<(), Box<dyn std::error::Error>> {
@@ -313,8 +283,6 @@ fn status_shows_structured_output() -> Result<(), Box<dyn std::error::Error>> {
         .stdout(predicate::str::contains("hello"));
     Ok(())
 }
-
-// --- List output formatting ---
 
 #[test]
 fn list_shows_structured_output() -> Result<(), Box<dyn std::error::Error>> {
@@ -344,8 +312,6 @@ workflows:
         .stdout(predicate::str::contains("build"));
     Ok(())
 }
-
-// --- Global flags work with all commands ---
 
 #[test]
 fn no_color_flag_works_with_lint() -> Result<(), Box<dyn std::error::Error>> {

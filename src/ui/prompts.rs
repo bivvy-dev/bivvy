@@ -74,7 +74,8 @@ pub fn prompt_user(prompt: &Prompt, term: &Term) -> Result<PromptResult> {
 
     match &prompt.prompt_type {
         PromptType::Confirm => prompt_confirm(prompt, term),
-        PromptType::Input => prompt_input(prompt, term),
+        PromptType::Input => prompt_input(prompt, term, false),
+        PromptType::OptionalInput => prompt_input(prompt, term, true),
         PromptType::Select { options } => prompt_select(prompt, options, term),
         PromptType::MultiSelect { options } => prompt_multiselect(prompt, options, term),
     }
@@ -96,8 +97,10 @@ fn prompt_confirm(prompt: &Prompt, term: &Term) -> Result<PromptResult> {
     Ok(PromptResult::Bool(result))
 }
 
-fn prompt_input(prompt: &Prompt, term: &Term) -> Result<PromptResult> {
-    let input = Input::<String>::new().with_prompt(&prompt.question);
+fn prompt_input(prompt: &Prompt, term: &Term, allow_empty: bool) -> Result<PromptResult> {
+    let input = Input::<String>::new()
+        .with_prompt(&prompt.question)
+        .allow_empty(allow_empty);
 
     let result: String = if let Some(default) = &prompt.default {
         input

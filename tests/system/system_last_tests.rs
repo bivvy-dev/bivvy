@@ -5,13 +5,7 @@
 //! combinations.
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs
-// ─────────────────────────────────────────────────────────────────────
+use super::helpers::*;
 
 const SIMPLE_CONFIG: &str = r#"
 app_name: "LastTest"
@@ -63,10 +57,6 @@ workflows:
   default:
     steps: [good, bad]
 "#;
-
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
 
 /// Before any run, shows "no runs" message.
 #[test]
@@ -186,10 +176,8 @@ fn last_shows_success_status() {
 fn last_shows_most_recent_run() {
     let temp = setup_project(MULTI_WORKFLOW_CONFIG);
 
-    // Run default workflow
     run_workflow_silently(temp.path());
 
-    // Run quick workflow (most recent)
     run_bivvy_silently(temp.path(), &["run", "--workflow", "quick"]);
 
     let mut s = spawn_bivvy(&["last"], temp.path());
@@ -200,20 +188,16 @@ fn last_shows_most_recent_run() {
         "Should show 'Last Run' header, got: {}",
         &text[..text.len().min(300)]
     );
-    // The most recent run was the quick workflow
     assert!(
         text.contains("quick"),
         "Should show most recent workflow name 'quick', got: {}",
         &text[..text.len().min(500)]
     );
-    // Quick workflow only has the build step
     assert!(
         text.contains("build"),
         "Should show 'build' step from quick workflow, got: {}",
         &text[..text.len().min(500)]
     );
-    // The prior default-workflow "verify" step is not part of the most
-    // recent run and should not appear in the steps listing.
     assert!(
         !text.contains("verify"),
         "Should NOT show 'verify' step from prior run, got: {}",
@@ -226,17 +210,21 @@ fn last_shows_most_recent_run() {
 #[test]
 fn last_after_failed_run_shows_failure() {
     let temp = setup_project(FAILING_CONFIG);
+    let home = project_test_home(temp.path());
     let bin = assert_cmd::cargo::cargo_bin("bivvy");
     let run_status = std::process::Command::new(bin)
         .args(["run", "--non-interactive"])
         .current_dir(temp.path())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .expect("Failed to run bivvy");
-    // `bivvy run` on a failing workflow must exit non-zero (documented
-    // exit code 1 for workflow/step failure).
     assert_eq!(
         run_status.code(),
         Some(1),
@@ -262,8 +250,6 @@ fn last_after_failed_run_shows_failure() {
         "Should show 'Failed' status, got: {}",
         &text[..text.len().min(500)]
     );
-    // The failing step 'bad' depends on 'good' — both steps should be
-    // recorded in the run and listed in the steps section.
     assert!(
         text.contains("Steps:"),
         "Should show 'Steps:' section, got: {}",
@@ -279,14 +265,8 @@ fn last_after_failed_run_shows_failure() {
         "Should list 'bad' step (the failing step), got: {}",
         &text[..text.len().min(500)]
     );
-    // `bivvy last` itself succeeds with exit code 0 even when reporting
-    // on a failed run.
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// FLAGS
-// =====================================================================
 
 /// --json outputs valid JSON with expected fields.
 #[test]
@@ -297,7 +277,6 @@ fn last_json_flag() {
     let mut s = spawn_bivvy(&["last", "--json"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // Extract JSON from PTY output (may have leading/trailing whitespace)
     let trimmed = text.trim();
     let json: serde_json::Value = serde_json::from_str(trimmed)
         .unwrap_or_else(|e| panic!("Should output valid JSON, error: {e}, got: {trimmed}"));
@@ -305,14 +284,11 @@ fn last_json_flag() {
         json["workflow"], "default",
         "JSON 'workflow' field should be 'default'"
     );
-    assert_eq!(
-        json["status"], "Success",
-        "JSON 'status' field should be 'Success'"
-    );
+    assert_eq!(json["success"], true, "JSON 'success' field should be true");
     assert_exit_code(&s, 0);
 }
 
-/// --json output has expected structure (steps_run, status, duration_ms, workflow).
+/// --json output has expected structure (steps, success, duration_ms, workflow).
 #[test]
 fn last_json_structure() {
     let temp = setup_project(SIMPLE_CONFIG);
@@ -329,27 +305,26 @@ fn last_json_structure() {
         json.get("workflow").is_some(),
         "JSON should have 'workflow' field"
     );
-    assert!(
-        json.get("status").is_some(),
-        "JSON should have 'status' field"
+    assert_eq!(
+        json["success"], true,
+        "JSON should have 'success' field set to true"
     );
     assert!(
         json.get("duration_ms").is_some(),
         "JSON should have 'duration_ms' field"
     );
     assert!(
-        json.get("steps_run").is_some(),
-        "JSON should have 'steps_run' field"
+        json.get("steps_run_count").is_some(),
+        "JSON should have 'steps_run_count' field"
     );
-    // Verify steps_run contains our step names
-    let steps_run = json["steps_run"].as_array().expect("steps_run should be array");
+    let steps = json["steps"].as_array().expect("steps should be array");
     assert!(
-        steps_run.iter().any(|s| s == "greet"),
-        "steps_run should contain 'greet'"
+        steps.iter().any(|s| s["name"] == "greet"),
+        "steps should contain 'greet'"
     );
     assert!(
-        steps_run.iter().any(|s| s == "farewell"),
-        "steps_run should contain 'farewell'"
+        steps.iter().any(|s| s["name"] == "farewell"),
+        "steps should contain 'farewell'"
     );
     assert_exit_code(&s, 0);
 }
@@ -417,7 +392,6 @@ fn last_step_flag() {
         "Should show 'greet' step info, got: {}",
         &text[..text.len().min(300)]
     );
-    // farewell should not appear in step listing when --step=greet is used
     assert!(
         !text.contains("farewell"),
         "Should NOT show 'farewell' step when filtered to 'greet', got: {}",
@@ -461,10 +435,7 @@ fn last_json_output() {
         json["workflow"], "default",
         "JSON should contain workflow field"
     );
-    assert_eq!(
-        json["status"], "Success",
-        "JSON should contain status field"
-    );
+    assert_eq!(json["success"], true, "JSON should contain success field");
     assert_exit_code(&s, 0);
 }
 
@@ -489,10 +460,6 @@ fn last_step_output() {
     );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HELP
-// =====================================================================
 
 /// --help shows expected description.
 #[test]
@@ -526,10 +493,6 @@ fn last_help() {
     );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// No config file — should still report no runs (not crash).
 #[test]
@@ -583,10 +546,8 @@ fn last_json_no_runs() {
 fn last_all_multiple_runs() {
     let temp = setup_project(MULTI_WORKFLOW_CONFIG);
 
-    // Run default workflow
     run_workflow_silently(temp.path());
 
-    // Run quick workflow
     run_bivvy_silently(temp.path(), &["run", "--workflow", "quick"]);
 
     let mut s = spawn_bivvy(&["last", "--all"], temp.path());
@@ -621,6 +582,13 @@ fn last_json_all_multiple_runs() {
         .unwrap_or_else(|e| panic!("Should output valid JSON array, error: {e}, got: {trimmed}"));
     let arr = json.as_array().expect("Should be a JSON array");
     assert_eq!(arr.len(), 2, "Should have 2 runs in history");
-    assert_eq!(arr[1]["workflow"], "quick", "Most recent run should be 'quick'");
+    assert_eq!(
+        arr[0]["workflow"], "quick",
+        "Most recent run should be 'quick'"
+    );
+    assert_eq!(
+        arr[1]["workflow"], "default",
+        "Older run should be 'default'"
+    );
     assert_exit_code(&s, 0);
 }

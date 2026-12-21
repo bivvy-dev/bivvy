@@ -1,0 +1,15 @@
+---
+source: tests/system/system_history_tests.rs
+expression: parsed
+---
+[
+  {
+    "aborted": false,
+    "duration_ms": "[duration_ms]",
+    "steps_run": 2,
+    "steps_skipped": 0,
+    "success": true,
+    "timestamp": "[timestamp]",
+    "workflow": "default"
+  }
+]

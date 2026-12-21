@@ -1,0 +1,5 @@
+---
+source: tests/system/system_list_tests.rs
+expression: normalized
+---
+✗ Error: Failed to parse config at <TEMP>/.bivvy/config.yml: invalid type: map, expected field identifier at line 1 column 2

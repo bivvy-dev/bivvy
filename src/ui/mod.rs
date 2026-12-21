@@ -208,6 +208,8 @@ pub enum PromptType {
     Confirm,
     /// Free-form text input.
     Input,
+    /// Free-form text input that accepts an empty answer.
+    OptionalInput,
     /// Select one from a list of options.
     Select { options: Vec<PromptOption> },
     /// Select multiple from a list of options.

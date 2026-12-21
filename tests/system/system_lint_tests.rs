@@ -6,13 +6,7 @@
 //! rules, and multi-rule scenarios.
 #![cfg(unix)]
 
-mod system;
-
-use system::helpers::*;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Happy path
-// ─────────────────────────────────────────────────────────────────────
+use super::helpers::*;
 
 const VALID_CONFIG: &str = r#"
 app_name: "LintTest"
@@ -50,10 +44,6 @@ workflows:
   default:
     steps: [a, b, c, d, e]
 "#;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Step dependency errors
-// ─────────────────────────────────────────────────────────────────────
 
 const CIRCULAR_CONFIG: &str = r#"
 app_name: "BadApp"
@@ -101,10 +91,6 @@ workflows:
     steps: [real, ghost]
 "#;
 
-// ─────────────────────────────────────────────────────────────────────
-// Configs — App name rule
-// ─────────────────────────────────────────────────────────────────────
-
 const APP_NAME_SPACES_CONFIG: &str = r#"
 app_name: "My Cool App"
 steps:
@@ -125,10 +111,6 @@ workflows:
     steps: [hello]
 "#;
 
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Required fields rule
-// ─────────────────────────────────────────────────────────────────────
-
 const MISSING_APP_NAME_CONFIG: &str = r#"
 steps:
   hello:
@@ -144,10 +126,6 @@ steps:
   hello:
     command: "git --version"
 "#;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Environment rules
-// ─────────────────────────────────────────────────────────────────────
 
 /// Step has environment override for unknown environment "staging"
 const UNKNOWN_ENV_IN_STEP_CONFIG: &str = r#"
@@ -269,10 +247,6 @@ workflows:
     steps: [a, b]
 "#;
 
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Requirement rules
-// ─────────────────────────────────────────────────────────────────────
-
 /// Step requires an unknown requirement
 const UNKNOWN_REQUIREMENT_CONFIG: &str = r#"
 app_name: "UnknownReq"
@@ -320,7 +294,7 @@ app_name: "NoInstallTemplate"
 requirements:
   my-tool:
     check:
-      type: execution
+      type: command_succeeds
       command: "my-tool --version"
 steps:
   build:
@@ -330,10 +304,6 @@ workflows:
   default:
     steps: [build]
 "#;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Template rules
-// ─────────────────────────────────────────────────────────────────────
 
 /// Step references a template that does not exist in the registry
 const UNDEFINED_TEMPLATE_CONFIG: &str = r#"
@@ -345,10 +315,6 @@ workflows:
   default:
     steps: [build]
 "#;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs — Multi-rule scenarios
-// ─────────────────────────────────────────────────────────────────────
 
 /// Config that triggers multiple lint diagnostics at once:
 /// - app_name with spaces (warning)
@@ -402,11 +368,7 @@ workflows:
     steps: [a, b, c]
 "#;
 
-// =====================================================================
-// HAPPY PATH
-// =====================================================================
-
-/// Valid config passes lint with "Configuration is valid!" message and exit code 0.
+/// Valid config passes lint with zero errors and exit code 0.
 #[test]
 fn lint_valid_config() {
     let temp = setup_project(VALID_CONFIG);
@@ -423,7 +385,9 @@ fn lint_valid_config() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Should report valid config, got: {combined}"
     );
     assert!(output.status.success(), "Valid config should exit 0");
@@ -451,7 +415,9 @@ fn lint_deep_chain_valid() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Deep chain should be valid, got: {combined}"
     );
     assert!(output.status.success(), "Deep chain should exit 0");
@@ -480,7 +446,9 @@ fn lint_after_add_passes() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Config with added template should be valid, got: {combined}"
     );
     assert!(output.status.success(), "Lint after add should exit 0");
@@ -507,9 +475,6 @@ fn lint_valid_requirement_passes() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // ruby is a known built-in; the only possible diagnostic would be
-    // install-template-missing (hint severity), which is not an error.
-    // In non-strict mode, this should pass.
     assert!(
         !combined.contains("error["),
         "Valid requirement should not produce error-level diagnostics, got: {combined}"
@@ -529,10 +494,6 @@ fn lint_valid_requirement_passes() {
     );
 }
 
-// =====================================================================
-// FLAGS — Format
-// =====================================================================
-
 /// --format json produces JSON output (empty diagnostics array for valid config).
 #[test]
 fn lint_json_format_valid_config() {
@@ -547,7 +508,6 @@ fn lint_json_format_valid_config() {
         .expect("Failed to run bivvy");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // JSON output is { "diagnostics": [...], "summary": {...} }
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("Should be valid JSON, got: {stdout}"));
     let diagnostics = parsed
@@ -595,7 +555,6 @@ fn lint_json_format_with_errors() {
         .and_then(|d| d.as_array())
         .expect("JSON output should contain diagnostics array");
     assert!(!arr.is_empty(), "Should have at least one diagnostic");
-    // Verify diagnostics contain circular dependency info
     let has_circular = arr.iter().any(|d| {
         d.get("message")
             .and_then(|m| m.as_str())
@@ -608,7 +567,6 @@ fn lint_json_format_with_errors() {
         has_circular,
         "JSON diagnostics should contain circular-dependency error, got: {stdout}"
     );
-    // Summary should report at least one error
     let errors_count = parsed
         .pointer("/summary/errors")
         .and_then(|v| v.as_u64())
@@ -617,7 +575,10 @@ fn lint_json_format_with_errors() {
         errors_count >= 1,
         "JSON summary.errors should be >= 1, got: {stdout}"
     );
-    assert!(!output.status.success(), "Error config JSON should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Error config JSON should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -641,12 +602,10 @@ fn lint_sarif_format_valid_config() {
 
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("Should be valid SARIF JSON, got: {stdout}"));
-    // SARIF has a $schema or version field and a runs array
     assert!(
         parsed.get("$schema").is_some() || parsed.get("version").is_some(),
         "SARIF output should have schema or version field, got: {stdout}"
     );
-    // For a valid config, the runs[0].results array should be empty
     let results = parsed
         .pointer("/runs/0/results")
         .and_then(|r| r.as_array())
@@ -679,7 +638,6 @@ fn lint_sarif_format_with_errors() {
 
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("Should be valid SARIF JSON, got: {stdout}"));
-    // SARIF runs[0].results should have entries
     let results = parsed
         .pointer("/runs/0/results")
         .and_then(|r| r.as_array())
@@ -688,10 +646,9 @@ fn lint_sarif_format_with_errors() {
         !results.is_empty(),
         "SARIF should contain diagnostic results, got: {stdout}"
     );
-    // Verify the circular-dependency result is present
-    let has_circular = results.iter().any(|r| {
-        r.pointer("/ruleId").and_then(|v| v.as_str()) == Some("circular-dependency")
-    });
+    let has_circular = results
+        .iter()
+        .any(|r| r.pointer("/ruleId").and_then(|v| v.as_str()) == Some("circular-dependency"));
     assert!(
         has_circular,
         "SARIF results should include circular-dependency ruleId, got: {stdout}"
@@ -706,10 +663,6 @@ fn lint_sarif_format_with_errors() {
         "Error config SARIF should exit with code 1"
     );
 }
-
-// =====================================================================
-// FLAGS — Strict mode
-// =====================================================================
 
 /// --strict on a valid config still passes with exit code 0.
 #[test]
@@ -728,7 +681,9 @@ fn lint_strict_valid_config_passes() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Valid config should pass strict mode, got: {combined}"
     );
     assert!(output.status.success(), "Strict valid config should exit 0");
@@ -756,7 +711,9 @@ fn lint_strict_fails_on_warnings() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Strict mode should surface app_name warning with full message, got: {combined}"
     );
     assert!(
@@ -786,9 +743,10 @@ fn lint_without_strict_passes_on_warnings() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // The config has a warning but no errors, so lint should still succeed.
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Should show app_name warning with full message, got: {combined}"
     );
     assert!(
@@ -823,7 +781,6 @@ fn lint_strict_json_combined() {
         .and_then(|d| d.as_array())
         .expect("JSON output should contain diagnostics array");
     assert!(!arr.is_empty(), "Strict JSON should contain diagnostics");
-    // Verify the full structured diagnostic (message, rule_id, severity)
     let has_app_name = arr.iter().any(|d| {
         d.get("message").and_then(|m| m.as_str())
             == Some("app_name contains spaces; consider using kebab-case")
@@ -845,10 +802,6 @@ fn lint_strict_json_combined() {
     );
 }
 
-// =====================================================================
-// FLAGS — Fix mode
-// =====================================================================
-
 /// --fix on a valid config does nothing harmful and reports valid.
 #[test]
 fn lint_fix_valid_config_no_op() {
@@ -866,7 +819,9 @@ fn lint_fix_valid_config_no_op() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Fix on valid config should report valid, got: {combined}"
     );
     assert!(output.status.success(), "Fix on valid config should exit 0");
@@ -893,14 +848,12 @@ fn lint_fix_with_fixable_issue() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // The app-name-format rule supports_fix, so --fix may report fix attempts
-    // Even if no actual file change occurs (byte offsets are 0), it should not crash
-    // The diagnostic message should still appear
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Fix mode should show the app_name warning with full message, got: {combined}"
     );
-    // --fix should still exit 0 on warning-only config
     assert!(
         output.status.success(),
         "Fix on warning-only config should exit 0"
@@ -926,14 +879,12 @@ fn lint_fix_json_combined() {
         .expect("Failed to run bivvy");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Should produce valid JSON output without crashing
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("Should be valid JSON, got: {stdout}"));
     let arr = parsed
         .get("diagnostics")
         .and_then(|d| d.as_array())
         .expect("Fix + JSON should produce diagnostics array");
-    // The diagnostics should contain the app_name warning with full message
     let has_app_name = arr.iter().any(|d| {
         d.get("message").and_then(|m| m.as_str())
             == Some("app_name contains spaces; consider using kebab-case")
@@ -944,7 +895,6 @@ fn lint_fix_json_combined() {
         has_app_name,
         "Fix + JSON should include structured app_name warning, got: {stdout}"
     );
-    // Non-strict warning-only → exit 0
     assert!(
         output.status.success(),
         "Fix + JSON on warning-only config should exit 0"
@@ -955,10 +905,6 @@ fn lint_fix_json_combined() {
         "Fix + JSON on warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: app-name-format
-// =====================================================================
 
 /// App name with spaces produces a warning mentioning kebab-case.
 #[test]
@@ -977,7 +923,9 @@ fn lint_app_name_spaces_warning() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Should warn about spaces in app_name with full message, got: {combined}"
     );
     assert!(
@@ -1021,10 +969,6 @@ fn lint_app_name_empty_error() {
         "Empty app_name error should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: required-fields
-// =====================================================================
 
 /// Missing app_name triggers a required-fields error.
 #[test]
@@ -1077,20 +1021,13 @@ fn lint_no_workflows_warning() {
         combined.contains("warning[required-fields]: No workflows defined"),
         "Should warn about missing workflows with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: circular-dependency
-// =====================================================================
 
 /// Two-step circular dependency detected with exit code 1.
 #[test]
@@ -1112,7 +1049,10 @@ fn lint_circular_dependency() {
         combined.contains("error[circular-dependency]: Circular dependency detected:"),
         "Should detect circular dependency with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Circular dependency should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Circular dependency should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -1140,17 +1080,16 @@ fn lint_three_step_circular_dependency() {
         combined.contains("error[circular-dependency]: Circular dependency detected:"),
         "Should detect three-step circular dependency, got: {combined}"
     );
-    assert!(!output.status.success(), "Circular dependency should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Circular dependency should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Three-step circular dependency should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: self-dependency
-// =====================================================================
 
 /// Step that depends on itself is flagged.
 #[test]
@@ -1172,17 +1111,16 @@ fn lint_self_dependency() {
         combined.contains("error[self-dependency]: Step 'loopy' depends on itself"),
         "Should detect self-dependency with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Self-dependency should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Self-dependency should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Self-dependency should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: undefined-dependency
-// =====================================================================
 
 /// Step referencing nonexistent dependency is flagged.
 #[test]
@@ -1201,20 +1139,21 @@ fn lint_undefined_dependency() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("error[undefined-dependency]: Step 'orphan' depends on undefined step 'nonexistent'"),
+        combined.contains(
+            "error[undefined-dependency]: Step 'orphan' depends on undefined step 'nonexistent'"
+        ),
         "Should detect undefined dependency with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Undefined dependency should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Undefined dependency should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Undefined dependency should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: unknown-environment-in-step
-// =====================================================================
 
 /// Step with environment override for unknown environment is flagged.
 #[test]
@@ -1238,20 +1177,13 @@ fn lint_unknown_env_in_step() {
         ),
         "Should warn about unknown environment 'staging' in step with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: unknown-environment-in-only
-// =====================================================================
 
 /// only_environments referencing unknown environment is flagged.
 #[test]
@@ -1275,20 +1207,13 @@ fn lint_unknown_env_in_only_environments() {
         ),
         "Should warn about unknown environment in only_environments with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: environment-default-workflow-missing
-// =====================================================================
 
 /// Environment default_workflow references a nonexistent workflow.
 #[test]
@@ -1312,17 +1237,16 @@ fn lint_env_default_workflow_missing() {
         ),
         "Should flag missing default_workflow 'fast-ci' with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Missing default_workflow should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Missing default_workflow should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Missing default_workflow should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: unreachable-environment-override
-// =====================================================================
 
 /// Environment override excluded by only_environments is flagged.
 #[test]
@@ -1346,20 +1270,13 @@ fn lint_unreachable_env_override() {
         ),
         "Should warn about unreachable override for 'docker' with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: custom-environment-shadows-builtin
-// =====================================================================
 
 /// Custom environment shadowing builtin "ci" is flagged.
 #[test]
@@ -1383,20 +1300,13 @@ fn lint_custom_env_shadows_builtin() {
         ),
         "Should warn about custom env shadowing builtin 'ci' with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: redundant-environment-override
-// =====================================================================
 
 /// Environment override identical to base step command is flagged.
 #[test]
@@ -1420,20 +1330,13 @@ fn lint_redundant_env_override() {
         ),
         "Should flag redundant environment override with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Hint-only config should exit 0"
-    );
+    assert!(output.status.success(), "Hint-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Hint-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: redundant-env-null
-// =====================================================================
 
 /// Null env entry for key not in base is flagged.
 #[test]
@@ -1457,20 +1360,13 @@ fn lint_redundant_env_null() {
         ),
         "Should flag redundant env null for nonexistent key with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Hint-only config should exit 0"
-    );
+    assert!(output.status.success(), "Hint-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Hint-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: environment-circular-dependency
-// =====================================================================
 
 /// Per-environment dependency override creates a cycle.
 #[test]
@@ -1489,20 +1385,21 @@ fn lint_env_circular_dependency() {
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("error[environment-circular-dependency]: Circular dependency in 'ci' environment:"),
+        combined.contains(
+            "error[environment-circular-dependency]: Circular dependency in 'ci' environment:"
+        ),
         "Should detect per-environment circular dependency with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Env circular dependency should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Env circular dependency should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Env circular dependency should exit with code 1"
     );
 }
-
-// =====================================================================
-// RULE: unknown-requirement
-// =====================================================================
 
 /// Step requiring unknown requirement is flagged.
 #[test]
@@ -1526,20 +1423,13 @@ fn lint_unknown_requirement() {
         ),
         "Should flag unknown requirement with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: service-requirement-without-hint
-// =====================================================================
 
 /// Service requirement without install_hint is flagged.
 #[test]
@@ -1563,20 +1453,13 @@ fn lint_service_requirement_without_hint() {
         ),
         "Should flag service requirement without hint with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Warning-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: install-template-missing
-// =====================================================================
 
 /// Custom requirement without install_template is flagged.
 #[test]
@@ -1600,20 +1483,13 @@ fn lint_install_template_missing() {
         ),
         "Should flag missing install template with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Hint-only config should exit 0"
-    );
+    assert!(output.status.success(), "Hint-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
         "Hint-only config should exit with code 0"
     );
 }
-
-// =====================================================================
-// RULE: undefined-template
-// =====================================================================
 
 /// Step referencing undefined template is flagged.
 #[test]
@@ -1637,17 +1513,16 @@ fn lint_undefined_template() {
         ),
         "Should flag undefined template reference with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Undefined template should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Undefined template should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Undefined template should exit with code 1"
     );
 }
-
-// =====================================================================
-// MULTI-RULE SCENARIOS
-// =====================================================================
 
 /// Config triggering multiple errors at once: self-dep + undefined dep + app name warning.
 #[test]
@@ -1665,20 +1540,26 @@ fn lint_multi_rule_errors() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // Must verify BOTH diagnostics are present with full messages
     assert!(
         combined.contains("error[self-dependency]: Step 'alpha' depends on itself"),
         "Should flag self-dependency on alpha with full message, got: {combined}"
     );
     assert!(
-        combined.contains("error[undefined-dependency]: Step 'beta' depends on undefined step 'nonexistent'"),
+        combined.contains(
+            "error[undefined-dependency]: Step 'beta' depends on undefined step 'nonexistent'"
+        ),
         "Should flag undefined dependency on nonexistent with full message, got: {combined}"
     );
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Should warn about app_name with spaces with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Multi-rule errors should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Multi-rule errors should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -1702,7 +1583,6 @@ fn lint_warnings_only_passes_without_strict() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // Should show both warnings with full messages
     assert!(
         combined.contains(
             "warning[unknown-environment-in-step]: Step 'build' has override for unknown environment 'staging'"
@@ -1710,7 +1590,9 @@ fn lint_warnings_only_passes_without_strict() {
         "Should warn about unknown environment with full message, got: {combined}"
     );
     assert!(
-        combined.contains("warning[app-name-format]: app_name contains spaces; consider using kebab-case"),
+        combined.contains(
+            "warning[app-name-format]: app_name contains spaces; consider using kebab-case"
+        ),
         "Should warn about app_name with full message, got: {combined}"
     );
     assert!(
@@ -1777,17 +1659,14 @@ fn lint_multi_rule_json_format() {
         .get("diagnostics")
         .and_then(|d| d.as_array())
         .expect("JSON output should contain diagnostics array");
-    // Should have at least 3 diagnostics: self-dep, undefined-dep, app-name
     assert!(
         arr.len() >= 3,
         "Should have at least 3 diagnostics, got {} in: {stdout}",
         arr.len()
     );
-    // Verify each expected diagnostic is present with correct rule_id
     let has_self_dep = arr.iter().any(|d| {
         d.get("rule_id").and_then(|r| r.as_str()) == Some("self-dependency")
-            && d.get("message").and_then(|m| m.as_str())
-                == Some("Step 'alpha' depends on itself")
+            && d.get("message").and_then(|m| m.as_str()) == Some("Step 'alpha' depends on itself")
     });
     let has_undefined_dep = arr.iter().any(|d| {
         d.get("rule_id").and_then(|r| r.as_str()) == Some("undefined-dependency")
@@ -1811,17 +1690,16 @@ fn lint_multi_rule_json_format() {
         has_app_name,
         "JSON should include app-name-format diagnostic, got: {stdout}"
     );
-    assert!(!output.status.success(), "Multi-rule errors should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Multi-rule errors should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
         "Multi-rule errors should exit with code 1"
     );
 }
-
-// =====================================================================
-// SAD PATH — Structural errors (workflow references)
-// =====================================================================
 
 /// Workflow references nonexistent step: lint currently does not flag this
 /// (no lint rule covers workflow→step references), so the config is reported
@@ -1842,10 +1720,10 @@ fn lint_workflow_references_missing_step() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // Lint rules do not cover workflow→step references. The config should
-    // therefore be reported as valid and exit with code 0.
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Workflow step ref should not be flagged by lint (no rule covers it), got: {combined}"
     );
     assert!(
@@ -1858,10 +1736,6 @@ fn lint_workflow_references_missing_step() {
         "Config without lint-rule coverage should exit with code 0"
     );
 }
-
-// =====================================================================
-// SAD PATH — Parse errors
-// =====================================================================
 
 /// No config file at all exits with code 2.
 #[test]
@@ -1883,7 +1757,6 @@ fn lint_no_config_fails() {
     );
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(2),
@@ -1908,7 +1781,6 @@ fn lint_empty_config() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // Empty config should trigger required-fields for missing app_name
     assert!(
         combined.contains("error[required-fields]: Missing required field: app_name"),
         "Should report missing app_name for empty config with full message, got: {combined}"
@@ -1936,11 +1808,13 @@ fn lint_malformed_yaml() {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
 
     assert!(
-        stderr.contains("Parse error in"),
-        "Should report parse error for malformed YAML, got: {stderr}"
+        combined.contains("error[parse-error"),
+        "Should report parse error for malformed YAML, got: {combined}"
     );
     assert!(
         !output.status.success(),
@@ -1980,10 +1854,10 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // YAML last-wins on duplicate keys means only one "same" step exists.
-    // With a single step and valid config, lint should pass.
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Duplicate YAML keys should resolve via last-wins and pass lint, got: {combined}"
     );
     assert!(
@@ -2017,13 +1891,8 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // The lint rule system does not check for steps without command/template
-    // (that check is in the config validator, not lint rules). Since lint
-    // only runs lint rules, this config currently reports as valid.
-    // If a step-no-action lint rule is added later, update this test to
-    // assert on the new diagnostic.
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined.lines().any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Step with no command or template should pass lint (no lint rule checks this), got: {combined}"
     );
     assert!(
@@ -2036,10 +1905,6 @@ workflows:
         "Config without lint-rule coverage should exit with code 0"
     );
 }
-
-// =====================================================================
-// EXIT CODE VERIFICATION
-// =====================================================================
 
 /// Valid config exits with code 0.
 #[test]
@@ -2054,7 +1919,6 @@ fn lint_valid_config_exit_code_zero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -2076,7 +1940,6 @@ fn lint_error_config_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2097,10 +1960,8 @@ fn lint_no_config_exit_code_two() {
         .output()
         .expect("Failed to run bivvy");
     assert!(!output.status.success(), "No config should exit non-zero");
-    // CommandResult::failure(2) maps to exit code 2
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(2),
@@ -2122,7 +1983,6 @@ fn lint_strict_warnings_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2144,7 +2004,6 @@ fn lint_no_strict_warnings_exit_code_zero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -2166,7 +2025,6 @@ fn lint_self_dependency_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2188,7 +2046,6 @@ fn lint_undefined_dependency_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2210,7 +2067,6 @@ fn lint_undefined_template_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2232,7 +2088,6 @@ fn lint_env_default_workflow_missing_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2254,7 +2109,6 @@ fn lint_malformed_yaml_exit_code_nonzero() {
         .expect("Failed to run bivvy");
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -2262,10 +2116,6 @@ fn lint_malformed_yaml_exit_code_nonzero() {
         );
     }
 }
-
-// =====================================================================
-// EDGE CASES
-// =====================================================================
 
 /// Config with only steps and no workflows triggers required-fields warning.
 #[test]
@@ -2293,10 +2143,7 @@ steps:
         combined.contains("warning[required-fields]: No workflows defined"),
         "Should warn about missing workflows with full message, got: {combined}"
     );
-    assert!(
-        output.status.success(),
-        "Warning-only config should exit 0"
-    );
+    assert!(output.status.success(), "Warning-only config should exit 0");
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -2334,14 +2181,14 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // ci and docker are built-in, so no unknown-environment warnings
     assert!(
         !combined.contains("unknown environment"),
         "Built-in environments should not trigger unknown-environment warnings, got: {combined}"
     );
-    // Positive assertion: config should be reported as valid
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Config with built-in environments should be valid, got: {combined}"
     );
     assert!(
@@ -2388,14 +2235,14 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // "staging" is defined in settings.environments, so no unknown-env warning
     assert!(
         !combined.contains("unknown environment"),
         "Defined custom environment should not be flagged as unknown, got: {combined}"
     );
-    // Positive assertion: config should be reported as valid and exit 0
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Config with defined custom environment should be valid, got: {combined}"
     );
     assert!(
@@ -2444,7 +2291,9 @@ workflows:
     let combined = format!("{stdout}{stderr}");
 
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Diamond pattern should be valid, got: {combined}"
     );
     assert!(output.status.success(), "Diamond pattern should exit 0");
@@ -2481,20 +2330,28 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // All three undefined dependencies should be flagged with full messages
     assert!(
-        combined.contains("error[undefined-dependency]: Step 'build' depends on undefined step 'phantom1'"),
+        combined.contains(
+            "error[undefined-dependency]: Step 'build' depends on undefined step 'phantom1'"
+        ),
         "Should flag phantom1 with full message, got: {combined}"
     );
     assert!(
-        combined.contains("error[undefined-dependency]: Step 'build' depends on undefined step 'phantom2'"),
+        combined.contains(
+            "error[undefined-dependency]: Step 'build' depends on undefined step 'phantom2'"
+        ),
         "Should flag phantom2 with full message, got: {combined}"
     );
     assert!(
-        combined.contains("error[undefined-dependency]: Step 'build' depends on undefined step 'phantom3'"),
+        combined.contains(
+            "error[undefined-dependency]: Step 'build' depends on undefined step 'phantom3'"
+        ),
         "Should flag phantom3 with full message, got: {combined}"
     );
-    assert!(!output.status.success(), "Undefined dependencies should exit non-zero");
+    assert!(
+        !output.status.success(),
+        "Undefined dependencies should exit non-zero"
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -2531,10 +2388,10 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // No lint rule currently checks for the command+template combo; the config
-    // should report as valid and exit 0.
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Step with both command and template should pass lint (no rule covers it), got: {combined}"
     );
     assert!(
@@ -2573,14 +2430,14 @@ workflows:
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
 
-    // brew-bundle is a real built-in template, so no undefined-template error
     assert!(
         !combined.contains("error[undefined-template]"),
         "Known template should not be flagged as undefined, got: {combined}"
     );
-    // Positive assertion: config should be reported as valid
     assert!(
-        combined.contains("Configuration is valid!"),
+        combined
+            .lines()
+            .any(|l| l.trim().starts_with("Errors:") && l.trim().ends_with("0")),
         "Config with known template should be valid, got: {combined}"
     );
     assert!(
@@ -2593,10 +2450,6 @@ workflows:
         "Known template config should exit with code 0"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// Deprecation Warnings
-// ─────────────────────────────────────────────────────────────────────
 
 const DEPRECATED_COMPLETED_CHECK_CONFIG: &str = r#"
 app_name: deprecated-test

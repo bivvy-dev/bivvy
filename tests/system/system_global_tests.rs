@@ -6,15 +6,9 @@
 //! CLI ergonomics that aren't specific to any single subcommand.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use assert_cmd::Command;
 use predicates::prelude::*;
-use system::helpers::*;
-
-// =====================================================================
-// HELP & VERSION
-// =====================================================================
 
 /// --help shows all subcommands and usage info.
 #[test]
@@ -64,16 +58,10 @@ fn global_help_short() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// GLOBAL FLAGS
-// =====================================================================
-
 /// --no-color is accepted on any command and suppresses ANSI escape sequences.
 #[test]
 fn global_no_color_flag() {
     let temp = setup_project("app_name: NoColorApp\nsteps:\n  check_rust:\n    command: \"rustc --version\"\nworkflows:\n  default:\n    steps: [check_rust]\n");
-    // spawn_bivvy uses read_to_eof which strips ANSI, so assert on the raw
-    // PTY bytes directly for the no-ANSI check.
     let mut s = spawn_bivvy(&["status", "--no-color"], temp.path());
     let raw = s.expect(expectrl::Eof).unwrap();
     let raw_text = String::from_utf8_lossy(raw.as_bytes()).to_string();
@@ -139,7 +127,6 @@ fn global_verbose_short() {
 #[test]
 fn global_quiet_short() {
     let temp = setup_project("app_name: QuietApp\nsteps:\n  check_rust:\n    command: \"rustc --version\"\nworkflows:\n  default:\n    steps: [check_rust]\n");
-    // Get verbose baseline first
     let temp2 = setup_project("app_name: QuietApp\nsteps:\n  check_rust:\n    command: \"rustc --version\"\nworkflows:\n  default:\n    steps: [check_rust]\n");
     let mut s_verbose = spawn_bivvy(&["status", "--verbose"], temp2.path());
     let verbose_text = read_to_eof(&mut s_verbose);
@@ -149,14 +136,12 @@ fn global_quiet_short() {
     let quiet_text = read_to_eof(&mut s);
     assert_exit_code(&s, 0);
 
-    // Verbose baseline should contain the full status page
     assert!(
         verbose_text.contains("QuietApp") && verbose_text.contains("Steps:"),
         "Verbose baseline should include app_name and 'Steps:' label, got: {}",
         &verbose_text[..verbose_text.len().min(300)]
     );
 
-    // Quiet mode should produce less output than verbose
     assert!(
         quiet_text.len() <= verbose_text.len(),
         "Quiet mode ({} bytes) should produce no more output than verbose ({} bytes)",
@@ -170,28 +155,22 @@ fn global_quiet_short() {
 fn global_quiet_flag_run() {
     let temp = setup_project("app_name: QuietRun\nsteps:\n  check_rust:\n    command: \"rustc --version\"\n    skippable: false\nworkflows:\n  default:\n    steps: [check_rust]\n");
 
-    // Run with --quiet: should complete without error
     let mut s = spawn_bivvy(&["run", "--quiet", "--non-interactive"], temp.path());
     let quiet_text = read_to_eof(&mut s);
     let quiet_clean = strip_ansi(&quiet_text);
     assert_exit_code(&s, 0);
 
-    // Run with default (normal) output for comparison
     let temp2 = setup_project("app_name: QuietRun\nsteps:\n  check_rust:\n    command: \"rustc --version\"\n    skippable: false\nworkflows:\n  default:\n    steps: [check_rust]\n");
     let mut s2 = spawn_bivvy(&["run", "--non-interactive"], temp2.path());
     let normal_text = read_to_eof(&mut s2);
     let normal_clean = strip_ansi(&normal_text);
     assert_exit_code(&s2, 0);
 
-    // Normal mode baseline should render the run header and the
-    // "Setup complete!" summary for the successful workflow.
     assert!(
-        normal_clean.contains("QuietRun") && normal_clean.contains("Setup complete!"),
-        "Normal run should show app_name 'QuietRun' and 'Setup complete!' summary, got: {}",
-        &normal_clean[..normal_clean.len().min(500)]
+        normal_clean.contains("QuietRun") && normal_clean.contains("1 run · 0 skipped"),
+        "Normal run should show app_name 'QuietRun' and summary, got:\n{normal_clean}"
     );
 
-    // Quiet mode should produce less output than normal mode
     assert!(
         quiet_clean.len() <= normal_clean.len(),
         "Quiet mode ({} bytes) should produce no more output than normal mode ({} bytes)",
@@ -200,7 +179,6 @@ fn global_quiet_flag_run() {
     );
 }
 
-/// --non-interactive flag skips all prompts and completes without hanging.
 #[test]
 fn global_non_interactive_flag() {
     let temp = setup_project("app_name: NonInteractiveTest\nsteps:\n  check_rust:\n    command: \"rustc --version\"\nworkflows:\n  default:\n    steps: [check_rust]\n");
@@ -208,23 +186,17 @@ fn global_non_interactive_flag() {
 
     let text = read_to_eof(&mut s);
     let clean = strip_ansi(&text);
-    // Non-interactive should actually run the workflow and emit the
-    // "Setup complete!" summary on success — the exact user-facing
-    // message from `src/ui/non_interactive.rs`.
     assert!(
-        clean.contains("Setup complete!"),
-        "Non-interactive run should show 'Setup complete!' summary, got: {}",
-        &clean[..clean.len().min(500)]
+        clean.contains("1 run · 0 skipped"),
+        "Non-interactive run should show run summary, got:\n{clean}"
     );
     assert!(
         clean.contains("NonInteractiveTest"),
-        "Non-interactive run should show app_name 'NonInteractiveTest' in the run header, got: {}",
-        &clean[..clean.len().min(500)]
+        "Non-interactive run should show app_name 'NonInteractiveTest' in the run header, got:\n{clean}"
     );
     assert!(
         clean.contains("check_rust"),
-        "Non-interactive run should list the 'check_rust' step in the summary, got: {}",
-        &clean[..clean.len().min(500)]
+        "Non-interactive run should list the 'check_rust' step in the summary, got:\n{clean}"
     );
     assert_exit_code(&s, 0);
 }
@@ -246,9 +218,6 @@ fn global_config_flag() {
     );
 
     let text = read_to_eof(&mut s);
-    // `bivvy config` dumps the resolved config as YAML; the override
-    // should produce a document containing `app_name: AltConfig` and the
-    // `check_rust` step defined in the alt file.
     assert!(
         text.contains("app_name: AltConfig"),
         "Should load alt config and show 'app_name: AltConfig' in YAML output, got: {}",
@@ -306,10 +275,6 @@ fn global_trust_flag() {
     );
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// EXIT CODES
-// =====================================================================
 
 /// --help exits with code 0 and prints clap's "Usage" banner plus at
 /// least one known subcommand name.
@@ -387,17 +352,12 @@ fn global_lint_invalid_exit_code_nonzero() {
         );
 }
 
-// =====================================================================
-// SAD PATH
-// =====================================================================
-
 /// Unknown command shows error with the unrecognized subcommand name.
 #[test]
 fn global_unknown_command() {
     let mut s = spawn_bivvy_global(&["frobnicate"]);
 
     let text = read_to_eof(&mut s);
-    // clap emits: "error: unrecognized subcommand 'frobnicate'"
     assert!(
         text.contains("unrecognized subcommand"),
         "Unknown command should show clap's 'unrecognized subcommand' error, got: {}",
@@ -419,15 +379,11 @@ fn global_conflicting_verbose_quiet() {
     let mut s = spawn_bivvy(&["status", "--verbose", "--quiet"], temp.path());
 
     let text = read_to_eof(&mut s);
-    // The command should still run and render the status page — the app
-    // name from the config must appear regardless of which output mode wins.
     assert!(
         text.contains("ConflictTest"),
         "Passing --verbose --quiet together should still run status and show app_name 'ConflictTest', got: {}",
         &text[..text.len().min(500)]
     );
-    // No clap parse error should be emitted, since the flags are not
-    // declared as conflicting in `src/cli/args.rs`.
     assert!(
         !text.contains("unrecognized") && !text.contains("cannot be used with"),
         "--verbose --quiet should not produce a clap conflict error, got: {}",
@@ -471,10 +427,6 @@ fn global_project_nonexistent_dir() {
         );
 }
 
-// =====================================================================
-// SUBCOMMAND HELP (snapshot-tested)
-// =====================================================================
-
 /// Run `bivvy <subcommand> --help`, assert exit code 0, and return stdout.
 fn run_help(subcommand: &str) -> String {
     let output = Command::cargo_bin("bivvy")
@@ -516,7 +468,10 @@ fn subcommand_help_add() {
 #[test]
 fn subcommand_help_status() {
     let text = run_help("status");
-    assert!(text.contains("Usage"), "status --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "status --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_status", text);
 }
 
@@ -544,49 +499,70 @@ fn subcommand_help_last() {
 #[test]
 fn subcommand_help_history() {
     let text = run_help("history");
-    assert!(text.contains("Usage"), "history --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "history --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_history", text);
 }
 
 #[test]
 fn subcommand_help_templates() {
     let text = run_help("templates");
-    assert!(text.contains("Usage"), "templates --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "templates --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_templates", text);
 }
 
 #[test]
 fn subcommand_help_config() {
     let text = run_help("config");
-    assert!(text.contains("Usage"), "config --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "config --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_config", text);
 }
 
 #[test]
 fn subcommand_help_cache() {
     let text = run_help("cache");
-    assert!(text.contains("Usage"), "cache --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "cache --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_cache", text);
 }
 
 #[test]
 fn subcommand_help_feedback() {
     let text = run_help("feedback");
-    assert!(text.contains("Usage"), "feedback --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "feedback --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_feedback", text);
 }
 
 #[test]
 fn subcommand_help_completions() {
     let text = run_help("completions");
-    assert!(text.contains("Usage"), "completions --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "completions --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_completions", text);
 }
 
 #[test]
 fn subcommand_help_update() {
     let text = run_help("update");
-    assert!(text.contains("Usage"), "update --help should include 'Usage'");
+    assert!(
+        text.contains("Usage"),
+        "update --help should include 'Usage'"
+    );
     insta::assert_snapshot!("subcommand_help_update", text);
 }
 

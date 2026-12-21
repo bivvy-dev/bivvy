@@ -15,10 +15,6 @@ use bivvy::detection::runner::DetectionRunner;
 use bivvy::detection::types::Detection;
 use bivvy::registry::TemplateName;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 fn empty_project() -> TempDir {
     TempDir::new().unwrap()
 }
@@ -107,10 +103,6 @@ fn swift_project() -> TempDir {
     .unwrap();
     temp
 }
-
-// ---------------------------------------------------------------------------
-// Project type detection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn detect_ruby_project_type() -> Result<(), Box<dyn std::error::Error>> {
@@ -256,10 +248,7 @@ fn detect_python_poetry_project() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .find(|d| d.name == "Python")
         .unwrap();
-    assert_eq!(
-        detail.suggested_template,
-        Some(TemplateName::PoetryInstall)
-    );
+    assert_eq!(detail.suggested_template, Some(TemplateName::PoetryInstall));
 
     Ok(())
 }
@@ -317,10 +306,7 @@ fn detect_go_project_type() -> Result<(), Box<dyn std::error::Error>> {
 
     let detail = detection.details.iter().find(|d| d.name == "Go").unwrap();
     assert!(detail.detected);
-    assert_eq!(
-        detail.suggested_template,
-        Some(TemplateName::GoModDownload)
-    );
+    assert_eq!(detail.suggested_template, Some(TemplateName::GoModDownload));
 
     Ok(())
 }
@@ -366,10 +352,6 @@ fn has_type_returns_true_for_detected_type() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Multi-language detection
-// ---------------------------------------------------------------------------
-
 #[test]
 fn detect_ruby_and_node_together() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -382,7 +364,6 @@ fn detect_ruby_and_node_together() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(detection.all_types.len(), 2);
     assert!(detection.all_types.contains(&ProjectType::Ruby));
     assert!(detection.all_types.contains(&ProjectType::Node));
-    // Ruby is listed first, so it becomes primary
     assert_eq!(detection.primary_type, ProjectType::Ruby);
 
     Ok(())
@@ -427,10 +408,6 @@ fn detect_all_six_languages() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Package manager detection — language managers
-// ---------------------------------------------------------------------------
 
 #[test]
 fn detect_bundler_language_manager() -> Result<(), Box<dyn std::error::Error>> {
@@ -570,10 +547,6 @@ fn detect_no_language_managers_for_empty_project() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Package manager detection — version managers (file-based)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn detect_mise_version_manager_via_dotfile() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -615,7 +588,6 @@ fn detect_asdf_version_manager_via_tool_versions() -> Result<(), Box<dyn std::er
 
 #[test]
 fn mise_config_takes_priority_over_asdf() -> Result<(), Box<dyn std::error::Error>> {
-    // When both .mise.toml and .tool-versions exist, mise should win
     let temp = TempDir::new()?;
     fs::write(temp.path().join(".mise.toml"), "")?;
     fs::write(temp.path().join(".tool-versions"), "")?;
@@ -626,10 +598,6 @@ fn mise_config_takes_priority_over_asdf() -> Result<(), Box<dyn std::error::Erro
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Conflict detection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn no_conflicts_in_clean_ruby_project() -> Result<(), Box<dyn std::error::Error>> {
@@ -714,7 +682,6 @@ fn no_version_manager_conflict_with_mise_only() -> Result<(), Box<dyn std::error
 
     let conflicts = ConflictDetector::detect(temp.path());
 
-    // .ruby-version alone with .mise.toml is NOT a conflict (mise reads .ruby-version)
     assert!(!conflicts
         .iter()
         .any(|c| c.kind == ConflictKind::VersionManagers));
@@ -788,13 +755,10 @@ fn has_conflict_helper_works() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn multiple_conflict_types_simultaneously() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
-    // Node lockfile conflict
     fs::write(temp.path().join("package-lock.json"), "")?;
     fs::write(temp.path().join("yarn.lock"), "")?;
-    // Version manager conflict
     fs::write(temp.path().join(".mise.toml"), "")?;
     fs::write(temp.path().join(".tool-versions"), "")?;
-    // Python conflict
     fs::write(temp.path().join("poetry.lock"), "")?;
     fs::write(temp.path().join("uv.lock"), "")?;
 
@@ -814,10 +778,6 @@ fn multiple_conflict_types_simultaneously() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// FileDetector trait-based detection
-// ---------------------------------------------------------------------------
-
 #[test]
 fn file_detector_any_matches_single_file() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
@@ -832,7 +792,7 @@ fn file_detector_any_matches_single_file() -> Result<(), Box<dyn std::error::Err
     assert!(result.detected);
     assert_eq!(result.name, "ruby");
     assert!(result.confidence > 0.0);
-    assert!(result.confidence < 1.0); // Only 1 of 2 files
+    assert!(result.confidence < 1.0);
 
     Ok(())
 }
@@ -873,7 +833,6 @@ fn file_detector_any_no_match() -> Result<(), Box<dyn std::error::Error>> {
 fn file_detector_all_requires_every_file() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
     fs::write(temp.path().join("package.json"), "{}")?;
-    // Missing yarn.lock
 
     let detector = FileDetector::all(
         "yarn",
@@ -903,10 +862,6 @@ fn file_detector_all_succeeds_with_all_files() -> Result<(), Box<dyn std::error:
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Environment detector
-// ---------------------------------------------------------------------------
 
 #[test]
 fn environment_detector_captures_initial_path() -> Result<(), Box<dyn std::error::Error>> {
@@ -960,10 +915,6 @@ fn no_shell_restart_for_language_managers() -> Result<(), Box<dyn std::error::Er
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Full detection runner
-// ---------------------------------------------------------------------------
 
 #[test]
 fn full_detection_empty_project() -> Result<(), Box<dyn std::error::Error>> {
@@ -1077,7 +1028,6 @@ fn full_detection_template_priority_ordering() -> Result<(), Box<dyn std::error:
 
     let detection = DetectionRunner::run(temp.path());
 
-    // Verify that templates are sorted by priority
     let priorities: Vec<u32> = detection
         .suggested_templates
         .iter()
@@ -1087,7 +1037,6 @@ fn full_detection_template_priority_ordering() -> Result<(), Box<dyn std::error:
     sorted.sort();
     assert_eq!(priorities, sorted);
 
-    // Version manager (priority 20) should come before language (priority 30)
     let mise_pos = detection
         .suggested_templates
         .iter()
@@ -1128,7 +1077,6 @@ fn full_detection_detects_conflicts() -> Result<(), Box<dyn std::error::Error>> 
 #[test]
 fn full_detection_realistic_rails_project() -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
-    // Rails projects commonly have these files
     fs::write(temp.path().join("Gemfile"), "gem 'rails'\ngem 'pg'")?;
     fs::write(temp.path().join("Gemfile.lock"), "")?;
     fs::write(temp.path().join("package.json"), r#"{"name": "myapp"}"#)?;
@@ -1141,17 +1089,14 @@ fn full_detection_realistic_rails_project() -> Result<(), Box<dyn std::error::Er
 
     let detection = DetectionRunner::run(temp.path());
 
-    // Should detect both Ruby and Node
     assert!(detection.project.all_types.contains(&ProjectType::Ruby));
     assert!(detection.project.all_types.contains(&ProjectType::Node));
 
-    // Should detect mise as version manager
     assert_eq!(
         detection.package_managers.version_manager,
         Some(PackageManager::Mise)
     );
 
-    // Should detect Bundler and Yarn
     assert!(detection
         .package_managers
         .language_managers
@@ -1161,7 +1106,6 @@ fn full_detection_realistic_rails_project() -> Result<(), Box<dyn std::error::Er
         .language_managers
         .contains(&PackageManager::Yarn));
 
-    // Should suggest templates in priority order
     assert!(detection
         .suggested_templates
         .iter()
@@ -1175,7 +1119,6 @@ fn full_detection_realistic_rails_project() -> Result<(), Box<dyn std::error::Er
         .iter()
         .any(|t| t.name == TemplateName::YarnInstall));
 
-    // No conflicts (only one Node lockfile, only one version manager config)
     assert!(!detection
         .conflicts
         .iter()

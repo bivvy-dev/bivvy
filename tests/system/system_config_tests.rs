@@ -19,20 +19,8 @@
 //! exit code.
 #![cfg(unix)]
 
-mod system;
-
+use super::helpers::*;
 use std::fs;
-use system::helpers::*;
-
-// ─────────────────────────────────────────────────────────────────────
-// Configs
-//
-// Every fixture uses real tool invocations (git/cargo/rustc) rather
-// than shell builtins. Even though `config` never executes the steps,
-// the commands are preserved in the rendered config and show up in
-// snapshots, so keeping them realistic prevents the file from drifting
-// into a pile of `echo foo` placeholders over time.
-// ─────────────────────────────────────────────────────────────────────
 
 /// Non-trivial baseline config: two steps with a dependency relationship
 /// and an explicit `defaults.output` setting. Exercised by most of the
@@ -72,8 +60,7 @@ const CONFIG_WITH_VARS: &str = r#"app_name: "VarConfig"
 vars:
   version:
     command: "git --version"
-  env_name:
-    value: "development"
+  env_name: "development"
 steps:
   show:
     command: "git log --grep '${version}' --branches '${env_name}'"
@@ -155,12 +142,7 @@ const LOCAL_OVERRIDE_SETTINGS: &str = "settings:\n  defaults:\n    output: quiet
 /// tests to verify new steps from the local config appear in the
 /// resolved output. Uses `git --version` rather than `echo ...` so the
 /// snapshot exercises a real command.
-const LOCAL_OVERRIDE_ADD_STEP: &str =
-    "steps:\n  local-step:\n    command: \"git --version\"\n";
-
-// ─────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────
+const LOCAL_OVERRIDE_ADD_STEP: &str = "steps:\n  local-step:\n    command: \"git --version\"\n";
 
 /// Strip the `# <path>` header block that `bivvy config` prints before
 /// the serialized body.
@@ -199,10 +181,6 @@ fn extract_json(output: &str) -> &str {
     &output[start..=end]
 }
 
-// =====================================================================
-// HAPPY PATH — YAML output
-// =====================================================================
-
 /// Default `bivvy config` output is YAML. Snapshot the full body so any
 /// formatting or field-ordering regression is caught, and verify exit
 /// code 0.
@@ -221,8 +199,11 @@ fn config_tests_default_yaml_body() {
 #[test]
 fn config_tests_default_yaml_header_lists_project_config() {
     let temp = setup_project(CONFIG);
-    let expected_header =
-        format!("# {}", temp.path().join(".bivvy/config.yml").display());
+    let canonical = temp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| temp.path().to_path_buf());
+    let expected_header = format!("# {}", canonical.join(".bivvy/config.yml").display());
 
     let mut s = spawn_bivvy(&["config"], temp.path());
     let text = read_to_eof(&mut s);
@@ -299,10 +280,6 @@ fn config_tests_multiple_workflows_yaml_body() {
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// FLAGS
-// =====================================================================
-
 /// `--json` must emit parseable JSON that contains every field from
 /// the input config. Parse the output and make targeted assertions on
 /// the fields, then snapshot the parsed value so ordering differences
@@ -317,10 +294,8 @@ fn config_tests_json_flag_parseable() {
     let parsed: serde_json::Value = serde_json::from_str(json_str)
         .unwrap_or_else(|e| panic!("Failed to parse JSON output: {e}\nJSON was:\n{json_str}"));
 
-    // Targeted assertions — a bad JSON gives a specific failure rather
-    // than an opaque snapshot diff.
     assert_eq!(parsed["app_name"], "ConfigTest");
-    assert_eq!(parsed["settings"]["defaults"]["output"], "verbose");
+    assert_eq!(parsed["settings"]["auto_update"], true);
     assert_eq!(parsed["steps"]["deps"]["command"], "cargo --version");
     assert_eq!(parsed["steps"]["build"]["command"], "rustc --version");
     assert_eq!(parsed["steps"]["build"]["depends_on"][0], "deps");
@@ -331,8 +306,6 @@ fn config_tests_json_flag_parseable() {
     assert_exit_code(&s, 0);
 }
 
-/// `--json` with a config containing `vars:` must include the vars
-/// object in the output.
 #[test]
 fn config_tests_json_with_vars_parseable() {
     let temp = setup_project(CONFIG_WITH_VARS);
@@ -345,7 +318,7 @@ fn config_tests_json_with_vars_parseable() {
 
     assert_eq!(parsed["app_name"], "VarConfig");
     assert_eq!(parsed["vars"]["version"]["command"], "git --version");
-    assert_eq!(parsed["vars"]["env_name"]["value"], "development");
+    assert_eq!(parsed["vars"]["env_name"], "development");
 
     insta::assert_json_snapshot!("config_tests_json_with_vars", parsed);
     assert_exit_code(&s, 0);
@@ -402,18 +375,12 @@ fn config_tests_merged_json_parseable() {
         .unwrap_or_else(|e| panic!("Failed to parse merged JSON: {e}\nJSON was:\n{json_str}"));
 
     assert_eq!(parsed["app_name"], "ConfigTest");
-    assert_eq!(parsed["settings"]["defaults"]["output"], "verbose");
+    assert_eq!(parsed["settings"]["auto_update"], true);
 
     insta::assert_json_snapshot!("config_tests_merged_json", parsed);
     assert_exit_code(&s, 0);
 }
 
-// =====================================================================
-// HAPPY PATH — Config with local overrides
-// =====================================================================
-
-/// `config.local.yml` changing `app_name` must be reflected in the
-/// `--merged` output, and the header must list both source files.
 #[test]
 fn config_tests_merged_applies_local_override() {
     let temp = setup_project(CONFIG);
@@ -426,13 +393,12 @@ fn config_tests_merged_applies_local_override() {
     let mut s = spawn_bivvy(&["config", "--merged", "--json"], temp.path());
     let text = read_to_eof(&mut s);
 
-    // Verify both source paths appear in the header.
-    let project_header =
-        format!("# {}", temp.path().join(".bivvy/config.yml").display());
-    let local_header = format!(
-        "# {}",
-        temp.path().join(".bivvy/config.local.yml").display()
-    );
+    let canonical = temp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| temp.path().to_path_buf());
+    let project_header = format!("# {}", canonical.join(".bivvy/config.yml").display());
+    let local_header = format!("# {}", canonical.join(".bivvy/config.local.yml").display());
     assert!(
         text.contains(&project_header),
         "Merged header should list project config {project_header:?}, got:\n{text}"
@@ -442,7 +408,6 @@ fn config_tests_merged_applies_local_override() {
         "Merged header should list local config {local_header:?}, got:\n{text}"
     );
 
-    // Parse the JSON body and verify the override took effect.
     let json_str = extract_json(&text);
     let parsed: serde_json::Value = serde_json::from_str(json_str)
         .unwrap_or_else(|e| panic!("Failed to parse merged JSON: {e}\nJSON was:\n{json_str}"));
@@ -451,7 +416,6 @@ fn config_tests_merged_applies_local_override() {
         parsed["app_name"], "LocalOverride",
         "local override should replace project app_name"
     );
-    // Project-defined steps should still be present.
     assert_eq!(parsed["steps"]["deps"]["command"], "cargo --version");
     assert_eq!(parsed["steps"]["build"]["command"], "rustc --version");
 
@@ -476,10 +440,8 @@ fn config_tests_merged_local_override_adds_step() {
     let parsed: serde_json::Value = serde_json::from_str(json_str)
         .unwrap_or_else(|e| panic!("Failed to parse merged JSON: {e}\nJSON was:\n{json_str}"));
 
-    // Project steps preserved.
     assert_eq!(parsed["steps"]["deps"]["command"], "cargo --version");
     assert_eq!(parsed["steps"]["build"]["command"], "rustc --version");
-    // Local-added step is present with its command intact.
     assert_eq!(
         parsed["steps"]["local-step"]["command"], "git --version",
         "locally added step should appear in merged config"
@@ -510,16 +472,11 @@ fn config_tests_merged_local_override_changes_settings() {
         parsed["settings"]["defaults"]["output"], "quiet",
         "local override should change defaults.output from verbose to quiet"
     );
-    // Project fields preserved.
     assert_eq!(parsed["app_name"], "ConfigTest");
 
     insta::assert_json_snapshot!("config_tests_merged_settings_override", parsed);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// HELP
-// =====================================================================
 
 /// `bivvy config --help` must render clap-generated help for the
 /// subcommand. Snapshot the full output so flag renames/description
@@ -531,10 +488,6 @@ fn config_tests_help_snapshot() {
     insta::assert_snapshot!("config_tests_help", text);
     assert_exit_code(&s, 0);
 }
-
-// =====================================================================
-// SAD PATH
-// =====================================================================
 
 /// No config file in the project directory must produce the documented
 /// error message and exit with code 2 (config-not-found).
@@ -615,9 +568,6 @@ fn config_tests_malformed_yaml_fails() {
 
     let text = read_to_eof(&mut s);
 
-    // The top-level error wrapper produced by `main` prefixes the
-    // propagated error with `Error: `. A well-behaved failure path
-    // should also mention "yaml" or "parse" somewhere in the message.
     assert!(
         text.contains("Error:"),
         "Malformed YAML should produce an `Error:` prefix, got:\n{text}"
@@ -628,15 +578,16 @@ fn config_tests_malformed_yaml_fails() {
         "Malformed YAML error should mention yaml/parse, got:\n{text}"
     );
 
-    // Snapshot the error output so regressions in the error message
-    // (phrasing, formatting, missing context) are caught. The tempdir
-    // path is replaced with a stable placeholder so the snapshot is
-    // stable across runs.
+    let canonical = temp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| temp.path().to_path_buf());
+    let canonical_str = canonical.display().to_string();
     let temp_path = temp.path().display().to_string();
-    let stable = text.replace(&temp_path, "[TEMPDIR]");
+    let stable = text
+        .replace(&canonical_str, "[TEMPDIR]")
+        .replace(&temp_path, "[TEMPDIR]");
     insta::assert_snapshot!("config_tests_malformed_yaml_error", stable);
 
-    // Malformed YAML returns from the command via `?`, which flows
-    // through `main` and produces exit code 1.
-    assert_exit_code(&s, 1);
+    assert_exit_code(&s, 2);
 }

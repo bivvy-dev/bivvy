@@ -1,0 +1,25 @@
+---
+source: tests/system/system_global_tests.rs
+expression: text
+---
+Show execution history
+
+Usage: bivvy history [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>    Path to config file (overrides default .bivvy/config.yml)
+      --step <STEP>        Filter by step name
+      --limit <LIMIT>      Number of runs to show
+  -p, --project <PROJECT>  Path to project root (overrides current directory)
+      --since <SINCE>      Show runs since duration (e.g., "1h", "7d", "30m")
+  -v, --verbose            Show verbose output
+      --detail             Show detailed view with steps for each run
+  -q, --quiet              Minimal output
+      --json               Output as JSON
+      --no-color           Disable colored output
+      --clear              Delete this project's run history (only logs that belong to this project; logs from other projects are left untouched)
+      --debug              Enable debug logging
+  -f, --force              Skip the confirmation prompt when used with `--clear`
+      --trust              Trust remote config, script, and template source URLs without prompting
+  -h, --help               Print help
+  -V, --version            Print version
