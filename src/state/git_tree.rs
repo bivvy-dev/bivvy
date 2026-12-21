@@ -78,7 +78,7 @@ pub fn capture_worktree_tree(project_root: &Path) -> Option<String> {
 
     if let Some(ref src_index) = index_path {
         if src_index.exists() {
-            if let Err(err) = fs::copy(src_index, &temp_index) {
+            if let Err(err) = copy_index_preserving_modified_time(src_index, &temp_index) {
                 tracing::debug!(
                     "Failed to copy git index {} to {}: {err}",
                     src_index.display(),
@@ -366,6 +366,15 @@ fn normalize_slashes(raw: &str) -> String {
 
 fn canonicalize_or_keep(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn copy_index_preserving_modified_time(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let modified = fs::metadata(source)?.modified()?;
+    fs::copy(source, destination)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(destination)?
+        .set_modified(modified)
 }
 
 fn resolve_git_index_path(repo_root: &Path) -> Option<PathBuf> {
@@ -714,5 +723,67 @@ mod tests {
         let sub_hash_b =
             compute_inputs_hash(temp.path(), &t2, &["lib.rs".to_string()], Some("src")).unwrap();
         assert_ne!(sub_hash_a, sub_hash_b);
+    }
+
+    #[test]
+    fn capture_worktree_tree_detects_same_size_edit_with_racily_clean_index_entry() {
+        let temp = TempDir::new().unwrap();
+        init_sample_repo(temp.path());
+        run_git(temp.path(), &["config", "core.trustctime", "false"]);
+
+        let one_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let lib_path = temp.path().join("src/lib.rs");
+        set_mtime(&lib_path, one_hour_ago);
+        run_git(temp.path(), &["update-index", "--refresh"]);
+        let index_path = resolve_git_index_path(temp.path()).unwrap();
+        set_mtime(&index_path, one_hour_ago);
+
+        let clean_tree = capture_worktree_tree(temp.path()).unwrap();
+        fs::write(&lib_path, "pub fn v2() {}\n").unwrap();
+        set_mtime(&lib_path, one_hour_ago);
+
+        let edited_tree = capture_worktree_tree(temp.path()).unwrap();
+        assert_eq!(
+            diff_tree_paths(temp.path(), &clean_tree, &edited_tree).unwrap(),
+            vec!["src/lib.rs"]
+        );
+    }
+
+    #[test]
+    fn copy_index_preserving_modified_time_keeps_source_mtime() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("index");
+        let destination = temp.path().join("copy");
+        fs::write(&source, "index contents").unwrap();
+        let one_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        set_mtime(&source, one_hour_ago);
+
+        copy_index_preserving_modified_time(&source, &destination).unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "index contents");
+        assert_eq!(
+            fs::metadata(&destination).unwrap().modified().unwrap(),
+            one_hour_ago
+        );
+    }
+
+    #[test]
+    fn copy_index_preserving_modified_time_fails_for_missing_source() {
+        let temp = TempDir::new().unwrap();
+        let error = copy_index_preserving_modified_time(
+            &temp.path().join("missing"),
+            &temp.path().join("copy"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    fn set_mtime(path: &Path, modified: std::time::SystemTime) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 }

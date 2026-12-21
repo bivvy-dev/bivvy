@@ -38,6 +38,8 @@ const PROXY_ENV_VARS: &[&str] = &[
 pub fn isolate_bivvy_environment(cmd: &mut StdCommand, home: &Path) {
     cmd.env("HOME", home)
         .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
         .env("BIVVY_NO_UPDATE_CHECK", "1")
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))

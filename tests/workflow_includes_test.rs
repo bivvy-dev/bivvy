@@ -10,6 +10,8 @@ fn bivvy_cmd(project: &Path, home: &Path) -> Command {
     cmd.current_dir(project)
         .env("HOME", home)
         .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
         .env("BIVVY_NO_UPDATE_CHECK", "1");
     cmd
 }
