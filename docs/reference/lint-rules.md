@@ -950,14 +950,16 @@ settings:
 **Severity:** Error (Warning when tree options are set under `mode: folder`)
 **Auto-fix:** No
 
-Validates `settings.state` and step `input_files` glob patterns.
+Validates `settings.state` and step `input_files` and `result_key` settings.
 
 **Checks:**
 - `settings.state.baseline_branch` is not empty (Error)
 - `settings.state.max_entries` is at least `1` when set (Error)
 - Entries in `settings.state.key.env` and `settings.state.key.commands` are not empty (Error)
 - Patterns in `input_files` (on steps, environment overrides, and workflow overrides) are not empty and not a bare `!` (Error)
-- Warns if `input_files`, `requires_passed`, `reuse_recorded_result: true`, or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
+- Entries in `result_key.env` and `result_key.commands` (on steps, environment overrides, and workflow overrides) are not empty (Error)
+- `result_key` with `files: false` has at least one entry in `env` or `commands` (Error)
+- Warns if `input_files`, `result_key`, `requires_passed`, `reuse_recorded_result: true`, or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
 
 `bivvy run` also refuses to start when any of the errors above are
 present, and exits with code `2`.

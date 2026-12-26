@@ -36,6 +36,7 @@ mod run_slots_test;
 mod schema_sync_test;
 mod status_gaps_test;
 mod step_gate_test;
+mod step_result_key_test;
 mod steps_api_test;
 mod templates_cmd_test;
 mod timeout_test;

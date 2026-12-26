@@ -175,6 +175,7 @@ Overridable fields:
 | `no_output_timeout` | Maximum silent duration without output before stopping the step |
 | `slot_weight` | Machine-wide run slots the step uses |
 | `input_files` | Files that affect the step's recorded result (alias `input_globs`) |
+| `result_key` | Variables and commands that affect the step's recorded result |
 | `requires_passed` | Steps that must have passed first |
 | `reuse_recorded_result` | Whether a recorded pass is reused |
 

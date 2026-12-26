@@ -81,8 +81,11 @@ fn global_test_home() -> &'static Path {
 /// `XDG_DATA_HOME`.  Without overriding them, a developer machine that has
 /// `XDG_DATA_HOME` set in the shell would leak test state into the real
 /// user's feedback store even though `HOME` was pinned.
+///
+/// Also turns color off, so assertions match plain text on every terminal.
 fn apply_home_isolation(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home);
+    cmd.env("NO_COLOR", "1");
     cmd.env("XDG_CONFIG_HOME", home.join(".config"));
     cmd.env("XDG_DATA_HOME", home.join(".local").join("share"));
     cmd.env("XDG_CACHE_HOME", home.join(".cache"));
@@ -276,6 +279,7 @@ pub fn spawn_bivvy_with_home(args: &[&str], home: &Path) -> Session {
 /// so the two entry points can't drift apart.
 fn apply_home_isolation_assert(cmd: &mut assert_cmd::Command, home: &Path) {
     cmd.env("HOME", home);
+    cmd.env("NO_COLOR", "1");
     cmd.env("XDG_CONFIG_HOME", home.join(".config"));
     cmd.env("XDG_DATA_HOME", home.join(".local").join("share"));
     cmd.env("XDG_CACHE_HOME", home.join(".cache"));

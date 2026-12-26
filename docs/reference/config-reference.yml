@@ -408,6 +408,14 @@ steps:
     #   - "package.json"
     #   - "package-lock.json"
 
+    # Variables and commands that also decide whether an earlier pass still counts
+    # Set files: false to ignore file changes and use only env and commands
+    # Type: object (optional)
+    # result_key:
+    #   env: [COMMIT_MESSAGE]
+    #   commands: ["git diff --cached --merge-base main"]
+    #   files: false
+
     # Steps that must have passed on the current files before this one runs
     # Type: list of step names, or { steps: [...], hard: false }
     # requires_passed:
@@ -612,6 +620,7 @@ workflows:
         # after_always: true
         # slot_weight: 2
         # input_files: ["package.json"]
+        # result_key: { env: [COMMIT_MESSAGE] }
         # requires_passed: [check_node]
         # reuse_recorded_result: false
 

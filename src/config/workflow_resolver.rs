@@ -375,6 +375,7 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         after_always: overlay.after_always.or(base.after_always),
         slot_weight: overlay.slot_weight.or(base.slot_weight),
         input_files: overlay.input_files.or(base.input_files),
+        result_key: overlay.result_key.or(base.result_key),
         requires_passed: overlay.requires_passed.or(base.requires_passed),
         reuse_recorded_result: overlay.reuse_recorded_result.or(base.reuse_recorded_result),
     }
@@ -392,6 +393,7 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.after_always.is_none()
         && ov.slot_weight.is_none()
         && ov.input_files.is_none()
+        && ov.result_key.is_none()
         && ov.requires_passed.is_none()
         && ov.reuse_recorded_result.is_none()
 }
@@ -1234,6 +1236,45 @@ workflows:
         assert_eq!(rp.steps(), &["lint".to_string(), "review".to_string()]);
         assert!(!rp.is_hard());
         assert_eq!(overridden_map["test"].reuse_recorded_result, Some(true));
+    }
+
+    #[test]
+    fn resolve_workflow_merges_result_key_across_includes() {
+        let config = parse(
+            r#"
+steps:
+  review:
+    command: "git status"
+workflows:
+  inner:
+    steps: [review]
+    overrides:
+      review:
+        result_key:
+          env: [INNER_MESSAGE]
+  outer_inherits:
+    steps:
+      - workflow: inner
+  outer_overrides:
+    steps:
+      - workflow: inner
+    overrides:
+      review:
+        result_key:
+          env: [OUTER_MESSAGE]
+"#,
+        );
+
+        for (workflow, expected) in [
+            ("outer_inherits", "INNER_MESSAGE"),
+            ("outer_overrides", "OUTER_MESSAGE"),
+        ] {
+            let overrides = resolve_workflow(&config, workflow)
+                .unwrap()
+                .step_overrides_map();
+            let result_key = overrides["review"].result_key.as_ref().unwrap();
+            assert_eq!(result_key.env, vec![expected]);
+        }
     }
 
     #[test]

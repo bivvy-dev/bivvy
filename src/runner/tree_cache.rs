@@ -6,8 +6,9 @@ use std::path::Path;
 use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
 use crate::config::state::ResolvedRequiresPassed;
-use crate::config::StateSettings;
+use crate::config::{StateSettings, StepResultKeyConfig};
 use crate::runner::decision::RecordedResultReuse;
+use crate::state::declared_inputs::DeclaredKeyInputs;
 use crate::state::git_tree::{
     any_path_matches_inputs, capture_worktree_tree, compute_inputs_hash, diff_tree_paths,
     inspect_worktree, is_clean_on_baseline_branch, WorktreeGitContext,
@@ -95,6 +96,32 @@ pub struct PreparedTreeStep {
     pub started_clean_on_baseline_branch: bool,
     /// Effective input globs for this step.
     pub input_files: Vec<String>,
+    /// Inputs the step declares under `result_key`, if any.
+    pub declared_inputs: Option<DeclaredKeyInputs>,
+}
+
+fn effective_input_files(
+    step: &ResolvedStep,
+    step_overrides: &HashMap<String, StepOverride>,
+) -> Vec<String> {
+    step_overrides
+        .get(&step.name)
+        .and_then(|ov| ov.input_files.clone())
+        .unwrap_or_else(|| step.execution.input_files.clone())
+}
+
+fn effective_result_key<'s>(
+    step: &'s ResolvedStep,
+    step_overrides: &'s HashMap<String, StepOverride>,
+) -> Option<&'s StepResultKeyConfig> {
+    step_overrides
+        .get(&step.name)
+        .and_then(|ov| ov.result_key.as_ref())
+        .or(step.execution.result_key.as_ref())
+}
+
+fn files_affect_result(declared_inputs: Option<&DeclaredKeyInputs>) -> bool {
+    declared_inputs.is_none_or(DeclaredKeyInputs::includes_files)
 }
 
 /// Per-run coordinator for tree-keyed step result lookup and persistence.
@@ -142,10 +169,10 @@ impl<'a> TreeRunSession<'a> {
         step_base_env: &HashMap<String, String>,
         process_env: &HashMap<String, String>,
     ) -> Option<PreparedTreeStep> {
-        let input_files = step_overrides
-            .get(&step.name)
-            .and_then(|ov| ov.input_files.clone())
-            .unwrap_or_else(|| step.execution.input_files.clone());
+        let input_files = effective_input_files(step, step_overrides);
+        let declared_inputs = effective_result_key(step, step_overrides).map(|result_key| {
+            DeclaredKeyInputs::new(result_key, step, interpolation, step_base_env, process_env)
+        });
 
         let starting_tree = capture_worktree_tree(self.project_root)?;
         let started_clean_on_baseline_branch = is_clean_on_baseline_branch(
@@ -156,6 +183,7 @@ impl<'a> TreeRunSession<'a> {
         let key = compute_step_result_key(&KeyComputeInputs {
             step,
             input_files: &input_files,
+            declared_inputs: declared_inputs.as_ref(),
             state_settings: self.state_settings,
             project_root: self.project_root,
             interpolation,
@@ -171,7 +199,57 @@ impl<'a> TreeRunSession<'a> {
             starting_tree,
             started_clean_on_baseline_branch,
             input_files,
+            declared_inputs,
         })
+    }
+
+    fn evaluate_key(
+        &self,
+        store: &TreeResultStore,
+        key: &StepResultKey,
+        current_tree: &str,
+        input_files: &[String],
+        declared_inputs: Option<&DeclaredKeyInputs>,
+    ) -> TreeEvaluation {
+        if !files_affect_result(declared_inputs) {
+            return store.evaluate_declared_inputs(key, current_tree);
+        }
+        store.evaluate_step(
+            key,
+            current_tree,
+            input_files,
+            self.project_root,
+            self.worktree.project_subpath.as_deref(),
+        )
+    }
+
+    fn inputs_changed_during_run(
+        &self,
+        prepared: &PreparedTreeStep,
+        starting_tree: &str,
+        tree_after: &str,
+    ) -> bool {
+        let declared_inputs = prepared.declared_inputs.as_ref();
+        let declared_changed = declared_inputs.is_some_and(|declared| {
+            declared.fingerprint(self.project_root) != prepared.key.declared_inputs_hash
+        });
+        if declared_changed {
+            return true;
+        }
+        if tree_after == starting_tree || !files_affect_result(declared_inputs) {
+            return false;
+        }
+        match diff_tree_paths(self.project_root, starting_tree, tree_after) {
+            None => true,
+            Some(paths) => {
+                prepared.input_files.is_empty()
+                    || any_path_matches_inputs(
+                        &paths,
+                        &prepared.input_files,
+                        self.worktree.project_subpath.as_deref(),
+                    )
+            }
+        }
     }
 
     /// Evaluate whether `prepared` counts as passed in `store`.
@@ -192,12 +270,12 @@ impl<'a> TreeRunSession<'a> {
             };
         };
 
-        let eval = store.evaluate_step(
+        let eval = self.evaluate_key(
+            store,
             &prepared.key,
             &prepared.starting_tree,
             &prepared.input_files,
-            self.project_root,
-            self.worktree.project_subpath.as_deref(),
+            prepared.declared_inputs.as_ref(),
         );
         let description = eval.description();
 
@@ -332,27 +410,12 @@ impl<'a> TreeRunSession<'a> {
                     return;
                 };
 
-                if tree_after != starting_tree {
-                    let changed_during_run =
-                        diff_tree_paths(self.project_root, starting_tree, &tree_after);
-                    let inputs_modified = match changed_during_run {
-                        None => true,
-                        Some(ref paths) => {
-                            prepared.input_files.is_empty()
-                                || any_path_matches_inputs(
-                                    paths,
-                                    &prepared.input_files,
-                                    self.worktree.project_subpath.as_deref(),
-                                )
-                        }
-                    };
-                    if inputs_modified {
-                        tracing::warn!(
-                            "Inputs for step '{}' changed during execution; result was not recorded",
-                            prepared.key.step
-                        );
-                        return;
-                    }
+                if self.inputs_changed_during_run(prepared, starting_tree, &tree_after) {
+                    tracing::warn!(
+                        "Inputs for step '{}' changed during execution; result was not recorded",
+                        prepared.key.step
+                    );
+                    return;
                 }
 
                 let inputs_hash = if tree_after == starting_tree {
@@ -491,18 +554,25 @@ pub fn evaluate_required_steps_gate(
             missing_steps.push(req_name.clone());
             continue;
         };
-        let req_input_files = eval_ctx
-            .step_overrides
-            .get(req_name)
-            .and_then(|ov| ov.input_files.clone())
-            .unwrap_or_else(|| req_step.execution.input_files.clone());
+        let req_input_files = effective_input_files(req_step, eval_ctx.step_overrides);
         let req_base_env = eval_ctx
             .step_base_envs
             .get(req_name)
             .unwrap_or(eval_ctx.base_env);
+        let req_declared_inputs =
+            effective_result_key(req_step, eval_ctx.step_overrides).map(|result_key| {
+                DeclaredKeyInputs::new(
+                    result_key,
+                    req_step,
+                    eval_ctx.interpolation,
+                    req_base_env,
+                    eval_ctx.process_env,
+                )
+            });
         let Some(req_key) = compute_step_result_key(&KeyComputeInputs {
             step: req_step,
             input_files: &req_input_files,
+            declared_inputs: req_declared_inputs.as_ref(),
             state_settings: session.state_settings,
             project_root: session.project_root,
             interpolation: eval_ctx.interpolation,
@@ -516,12 +586,12 @@ pub fn evaluate_required_steps_gate(
             continue;
         };
 
-        let eval = store.evaluate_step(
+        let eval = session.evaluate_key(
+            store,
             &req_key,
             &current_tree,
             &req_input_files,
-            session.project_root,
-            session.worktree.project_subpath.as_deref(),
+            req_declared_inputs.as_ref(),
         );
         if !eval.is_passed() {
             missing_steps.push(req_name.clone());
@@ -605,6 +675,112 @@ mod tests {
             .tree_entry(&prepared_2.key, &prepared_2.starting_tree)
             .is_some());
         assert!(store.tree_entry(&prepared_2.key, &after_tree).is_none());
+    }
+
+    #[test]
+    fn declared_command_output_changing_mid_run_prevents_recording() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        let settings = StateSettings {
+            mode: StateMode::Tree,
+            ..Default::default()
+        };
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
+        let mut store = TreeResultStore::load(temp.path().join("results.json"));
+        let step_cfg: StepConfig = serde_yaml::from_str(
+            "command: git status\nresult_key:\n  commands: [git diff --cached]\n  files: false\n",
+        )
+        .unwrap();
+        let step = ResolvedStep::from_config("review", &step_cfg, None);
+        let env = HashMap::new();
+        let prepare = || {
+            session
+                .prepare_step(
+                    &step,
+                    &HashMap::new(),
+                    &InterpolationContext::new(),
+                    &env,
+                    &env,
+                )
+                .unwrap()
+        };
+        let passed = StepResult::success("review", Duration::from_millis(10), Some(0), None);
+
+        let staged_mid_run = prepare();
+        fs::write(repo.join("src/lib.rs"), "pub fn staged() {}\n").unwrap();
+        run_git(&repo, &["add", "src/lib.rs"]);
+        session.record_outcome(&mut store, Some(&staged_mid_run), &passed, false);
+        assert!(
+            !session
+                .evaluate_prepared(&mut store, Some(&staged_mid_run), false)
+                .satisfied
+        );
+
+        let edited_mid_run = prepare();
+        fs::write(repo.join("src/lib.rs"), "pub fn unstaged() {}\n").unwrap();
+        session.record_outcome(&mut store, Some(&edited_mid_run), &passed, false);
+        assert!(
+            session
+                .evaluate_prepared(&mut store, Some(&prepare()), false)
+                .satisfied
+        );
+    }
+
+    #[test]
+    fn env_file_changing_mid_run_prevents_recording_under_either_value() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let env_file = temp.path().join("review.env");
+        fs::create_dir_all(&repo).unwrap();
+        init_sample_repo(&repo);
+
+        let settings = StateSettings {
+            mode: StateMode::Tree,
+            ..Default::default()
+        };
+        let session = TreeRunSession::try_new(&settings, &repo, Some("default"), None).unwrap();
+        let mut store = TreeResultStore::load(temp.path().join("results.json"));
+        let step_cfg: StepConfig = serde_yaml::from_str(&format!(
+            "command: git status\nenv_file: '{}'\nresult_key:\n  env: [REVIEW_LEVEL]\n",
+            env_file.display()
+        ))
+        .unwrap();
+        let step = ResolvedStep::from_config("review", &step_cfg, None);
+        let env = HashMap::new();
+        let prepare = || {
+            session
+                .prepare_step(
+                    &step,
+                    &HashMap::new(),
+                    &InterpolationContext::new(),
+                    &env,
+                    &env,
+                )
+                .unwrap()
+        };
+        let passed = StepResult::success("review", Duration::from_millis(10), Some(0), None);
+
+        fs::write(&env_file, "REVIEW_LEVEL=basic\n").unwrap();
+        let prepared = prepare();
+        fs::write(&env_file, "REVIEW_LEVEL=strict\n").unwrap();
+        session.record_outcome(&mut store, Some(&prepared), &passed, false);
+
+        for level in ["basic", "strict"] {
+            fs::write(&env_file, format!("REVIEW_LEVEL={level}\n")).unwrap();
+            let outcome = session.evaluate_prepared(&mut store, Some(&prepare()), false);
+            assert!(!outcome.satisfied, "level={level}");
+        }
+
+        let unchanged = prepare();
+        session.record_outcome(&mut store, Some(&unchanged), &passed, false);
+        assert!(
+            session
+                .evaluate_prepared(&mut store, Some(&prepare()), false)
+                .satisfied
+        );
     }
 
     #[test]

@@ -281,7 +281,7 @@ impl StateSettings {
     }
 }
 
-/// A validation error discovered in `settings.state` or step `input_files`.
+/// A validation error discovered in `settings.state` or a step's `input_files` or `result_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateValidationIssue {
     /// Human-readable error message.
@@ -292,7 +292,7 @@ pub struct StateValidationIssue {
     pub workflow: Option<String>,
 }
 
-/// Validate `settings.state` and all `input_files` patterns across steps,
+/// Validate `settings.state` and all `input_files` and `result_key` settings across steps,
 /// environment overrides, and workflow overrides.
 pub fn collect_state_validation_errors(
     config: &super::schema::BivvyConfig,
@@ -354,6 +354,7 @@ pub fn collect_state_validation_errors(
         }
     }
 
+    issues.extend(super::step_result_key::collect_result_key_validation_errors(config));
     issues
 }
 

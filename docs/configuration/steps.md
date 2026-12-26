@@ -188,11 +188,55 @@ steps:
 - A folder name, with or without a trailing `/`, matches every file inside it.
 - Prefix a pattern with `!` to exclude matching paths. Later patterns override earlier ones, so `!` excludes files matched by the patterns above it.
 - A list with only `!` patterns matches every file except the excluded ones.
-- Files ignored by `.gitignore` never count. A `.env` file is usually ignored, so list the variables it sets under `settings.state.key.env` instead.
+- Files ignored by `.gitignore` never count. A `.env` file is usually ignored, so list the variables it sets under the step's [`result_key.env`](#result-key-inputs-result_key) instead.
 - Omit `input_files` to treat any changed file relative to the baseline as requiring a run.
 - You can also override `input_files` per environment or in workflow `overrides`.
 
 See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines work.
+
+## Result Key Inputs (`result_key`)
+
+When `settings.state.mode` is `tree`, set `result_key` to run a step again when something other than a file changes, such as a commit message. It affects only the step that sets it.
+
+```yaml
+steps:
+  check-message:
+    command: "scripts/check-message.sh"
+    input_files:
+      - "scripts/check-message.sh"
+    result_key:
+      env: [COMMIT_MESSAGE]
+```
+
+| Field | Default | What it does |
+|-------|---------|--------------|
+| `env` | `[]` | Environment variables whose values count as inputs. Bivvy never saves the values themselves. |
+| `commands` | `[]` | Commands whose output counts as an input. They run in the project folder, with the same environment variables as the step. |
+| `files` | `true` | Whether file changes count too. Set it to `false` to use only `env` and `commands`. Bivvy then ignores the step's `input_files`. |
+
+- If a value or a command's output changes, the step's earlier pass stops counting, both for reuse and for `requires_passed`. If it changes back, the earlier pass counts again.
+- If a command fails, Bivvy runs the step and does not save its result, so steps that list it in `requires_passed` stay blocked.
+- If a value or a command's output changes while the step is running, Bivvy does not save its pass.
+- With `files: false`, set at least one entry in `env` or `commands`.
+- You can also set `result_key` per environment or in workflow `overrides`. An override replaces the step's whole `result_key`.
+
+To give every step the same extra inputs, use [`settings.state.key`](settings.md#tree-keyed-state-and-shared-baselines) instead.
+
+### Keep a review after a rebase
+
+This review counts until the commit message or your branch's own staged changes are different:
+
+```yaml
+steps:
+  review:
+    command: "scripts/review.sh"
+    result_key:
+      env: [COMMIT_MESSAGE]
+      commands: ["git diff --cached --merge-base main"]
+      files: false
+```
+
+The command prints the difference between your staged files and the point where your branch left `main`. After a rebase that leaves this difference the same, Bivvy reuses the review. Steps that use `input_files` still run again if `main` changed their files.
 
 ## Requiring Passed Steps Across Runs (`requires_passed`)
 

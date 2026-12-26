@@ -1,13 +1,14 @@
-//! Validates `settings.state` and step `input_files` glob patterns.
+//! Validates `settings.state` and step `input_files` and `result_key` settings.
 
 use crate::config::state::{
     collect_state_validation_errors, has_configured_input_files, has_configured_requires_passed,
     has_configured_reuse_recorded_result,
 };
+use crate::config::step_result_key::has_configured_result_key;
 use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 
-/// Rule that validates state storage mode, result key settings, and step input globs.
+/// Rule that validates state storage mode, result key settings, step input globs, and step result keys.
 pub struct StateSettingsRule;
 
 impl LintRule for StateSettingsRule {
@@ -20,7 +21,7 @@ impl LintRule for StateSettingsRule {
     }
 
     fn description(&self) -> &str {
-        "Validates settings.state and step input_files globs for tree-keyed step results"
+        "Validates settings.state, step input_files globs, and step result_key inputs for tree-keyed step results"
     }
 
     fn default_severity(&self) -> Severity {
@@ -36,13 +37,14 @@ impl LintRule for StateSettingsRule {
         if !config.settings.state.is_tree_mode()
             && (config.settings.state.has_tree_only_customizations()
                 || has_configured_input_files(config)
+                || has_configured_result_key(config)
                 || has_configured_requires_passed(config)
                 || has_configured_reuse_recorded_result(config))
         {
             diagnostics.push(LintDiagnostic::new(
                 self.id(),
                 Severity::Warning,
-                "Tree-keyed state options, step input_files, requires_passed, or reuse_recorded_result are configured while settings.state.mode is 'folder'; set settings.state.mode: tree to enable shared baselines, cross-run gates, and diff-based reuse",
+                "Tree-keyed state options, step input_files, result_key, requires_passed, or reuse_recorded_result are configured while settings.state.mode is 'folder'; set settings.state.mode: tree to enable shared baselines, cross-run gates, and diff-based reuse",
             ));
         }
 
@@ -115,6 +117,37 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Warning);
         assert!(diags[0].message.contains("settings.state.mode: tree"));
+    }
+
+    #[test]
+    fn result_key_warns_without_tree_mode_and_errors_when_invalid() {
+        use crate::config::StepResultKeyConfig;
+
+        let mut step = StepConfig::default();
+        step.execution.command = Some("git status".to_string());
+        step.execution.result_key = Some(StepResultKeyConfig {
+            env: vec!["COMMIT_MESSAGE".to_string()],
+            ..Default::default()
+        });
+        let mut config = BivvyConfig::default();
+        config.steps.insert("review".to_string(), step);
+
+        let folder_mode = StateSettingsRule.check(&config);
+        assert_eq!(folder_mode.len(), 1);
+        assert_eq!(folder_mode[0].severity, Severity::Warning);
+
+        config.settings.state.mode = StateMode::Tree;
+        assert!(StateSettingsRule.check(&config).is_empty());
+
+        let review = config.steps.get_mut("review").unwrap();
+        review.execution.result_key.as_mut().unwrap().env = vec![String::new()];
+        let invalid = StateSettingsRule.check(&config);
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(invalid[0].severity, Severity::Error);
+        assert_eq!(
+            invalid[0].message,
+            "Step 'review' result_key.env[0] must not be an empty environment variable name"
+        );
     }
 
     #[test]

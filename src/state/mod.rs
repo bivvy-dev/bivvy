@@ -3,6 +3,7 @@
 //! This module provides persistent state storage for Bivvy projects,
 //! tracking execution history, step states, and user preferences.
 
+pub mod declared_inputs;
 pub mod git_tree;
 pub mod history;
 pub mod index;
@@ -13,6 +14,7 @@ pub mod satisfaction;
 pub mod store;
 pub mod tree_results;
 
+pub use declared_inputs::DeclaredKeyInputs;
 pub use history::{RunHistoryBuilder, RunRecord, RunStatus};
 pub use index::{ProjectEntry, ProjectIndex};
 pub use preferences::Preferences;

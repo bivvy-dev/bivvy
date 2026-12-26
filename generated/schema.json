@@ -1308,6 +1308,17 @@
             "null"
           ]
         },
+        "result_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepResultKeyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Environment variables and commands that join this step's result key only,\nwhen `settings.state.mode` is `tree`."
+        },
         "retry": {
           "description": "Number of retries on failure",
           "format": "uint32",
@@ -1558,6 +1569,17 @@
             "null"
           ]
         },
+        "result_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepResultKeyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override `result_key` for this step in this environment."
+        },
         "retry": {
           "description": "Override retry count",
           "format": "uint32",
@@ -1737,6 +1759,17 @@
             "null"
           ]
         },
+        "result_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepResultKeyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override `result_key` for this step in this workflow."
+        },
         "reuse_recorded_result": {
           "description": "Override `reuse_recorded_result` for this step in this workflow.",
           "type": [
@@ -1787,6 +1820,31 @@
             }
           ],
           "description": "Another name for `slot_weight`."
+        }
+      },
+      "type": "object"
+    },
+    "StepResultKeyConfig": {
+      "additionalProperties": false,
+      "description": "Extra inputs that decide when one step's recorded result still counts.\n\nUnlike `settings.state.key`, which applies to every step, these inputs affect\nonly the step that declares them.\n\n```\nuse bivvy::config::StepResultKeyConfig;\n\nlet parsed: StepResultKeyConfig =\n    serde_yaml::from_str(\"env: [COMMIT_MESSAGE]\").unwrap();\nassert_eq!(parsed.env, vec![\"COMMIT_MESSAGE\"]);\nassert!(parsed.files);\nassert!(parsed.validation_errors().is_empty());\n```",
+      "properties": {
+        "commands": {
+          "description": "Commands whose standard output is part of this step's key. They run with\nthe step's environment variables. If a command exits non-zero, the step runs and its result is not recorded.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "description": "Environment variable names whose values are part of this step's key.\nValues are hashed and never written to disk.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "Whether file changes also decide if the step's result still counts.\nDefault: `true`. When `false`, only `env` and `commands` decide, and\n`input_files` is ignored.",
+          "type": "boolean"
         }
       },
       "type": "object"

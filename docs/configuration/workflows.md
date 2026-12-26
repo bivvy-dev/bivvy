@@ -95,7 +95,7 @@ the outer workflow overrides the inner workflow:
 | `env_file` / `env` | `settings.env_file` < `settings.env` < innermost workflow `env_file` < innermost `env` < ... < outer workflow `env_file` < outer `env` < step `env_file` < step `env` < shell process env | Within each workflow, `env` overrides `env_file`. An outer workflow's `env_file` and `env` override any included workflow's values. |
 | `settings.non_interactive` | default (`false`) < innermost explicit value < ... < outermost explicit value < CLI `--non-interactive` | Omitting `non_interactive` inherits from an included workflow; setting `non_interactive: false` on the outer workflow explicitly overrides `non_interactive: true` on an included workflow. |
 | `settings.after_always` | global `settings.defaults.after_always` (`false`) < innermost workflow < ... < outermost workflow < step `after_always` < workflow `overrides.<step>.after_always` | Omitting `after_always` inherits from an included workflow or the global default. A step's own `after_always` overrides the workflow default unless `overrides.<step>.after_always` overrides the step. |
-| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`, `timeout`, `no_output_timeout`, `after_always`, `slot_weight`, `input_files`, `requires_passed`, `reuse_recorded_result`); unset fields inherit from the inner workflow. |
+| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`, `timeout`, `no_output_timeout`, `after_always`, `slot_weight`, `input_files`, `result_key`, `requires_passed`, `reuse_recorded_result`); unset fields inherit from the inner workflow. |
 | `force` and `force_all` | forced if any workflow that leads to the step forces it, or the step sets `force: true`, or you pass `--force` / `--force-all` | `force_all: true` on an included workflow forces only that included workflow's steps, not unrelated steps in the outer workflow. |
 
 ### Portable Workflow Files and Inclusion
@@ -269,6 +269,7 @@ Supported override fields:
 | `no_output_timeout` | Override how long the step may go without output (`0`, `"none"`, or `"off"` turns it off) |
 | `slot_weight` | Override how many machine-wide run slots the step uses |
 | `input_files` | Override the files that affect the step's recorded result (alias `input_globs`) |
+| `result_key` | Replace the step's `result_key` |
 | `requires_passed` | Override the steps that must have passed first |
 | `reuse_recorded_result` | Override whether a recorded pass is reused |
 

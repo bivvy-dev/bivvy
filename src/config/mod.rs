@@ -54,6 +54,7 @@ pub mod run_slots;
 pub mod schema;
 pub mod scripts;
 pub mod state;
+pub mod step_result_key;
 pub mod trust;
 pub mod validator;
 pub mod vars;
@@ -78,6 +79,9 @@ pub use state::{
     has_configured_reuse_recorded_result, validate_input_pattern, RequiresPassedConfig,
     RequiresPassedSpec, ResolvedRequiresPassed, ResultKeyConfig, StateMode, StateSettings,
     StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
+};
+pub use step_result_key::{
+    collect_result_key_validation_errors, has_configured_result_key, StepResultKeyConfig,
 };
 
 pub use workflow_resolver::{

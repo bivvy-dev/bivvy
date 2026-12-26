@@ -7,6 +7,7 @@ use crate::checks::{Check, SatisfactionCondition};
 use crate::config::connect_guard::UrlSource;
 use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
 use crate::config::state::{RequiresPassedConfig, StateSettings};
+use crate::config::step_result_key::StepResultKeyConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -616,6 +617,11 @@ pub struct ExecutionConfig {
     /// to exclude matching paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "input_globs")]
     pub input_files: Vec<String>,
+
+    /// Environment variables and commands that join this step's result key only,
+    /// when `settings.state.mode` is `tree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<StepResultKeyConfig>,
 }
 
 /// Fields related to environment variable management.
@@ -1143,6 +1149,10 @@ pub struct StepOverride {
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
 
+    /// Override `result_key` for this step in this workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<StepResultKeyConfig>,
+
     /// Override `requires_passed` gate for this step in this workflow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_passed: Option<RequiresPassedConfig>,
@@ -1548,6 +1558,10 @@ pub struct StepEnvironmentOverride {
     /// Override `input_files` globs for tree-keyed step result evaluation.
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
+
+    /// Override `result_key` for this step in this environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<StepResultKeyConfig>,
 
     /// Override `requires_passed` gate for this step in this environment.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -132,6 +132,7 @@ At minimum, a step needs either `command` or `template`.
 | `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off) |
 | `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off) |
 | `input_files` | list | `[]` | File globs (with optional `!` exclusions) judged against the shared baseline when `settings.state.mode` is `tree` (alias `input_globs`) |
+| `result_key` | object | - | Extra inputs for this step's recorded result: `env` (variable names), `commands` (their output counts), and `files` (default `true`; `false` ignores file changes). See [Result Key Inputs](../configuration/steps.md#result-key-inputs-result_key). |
 | `requires_passed` | list \| object | - | Named steps that must have passed on their current inputs before this step may run (checked on every run including `--only`; hard by default unless `{ steps: [...], hard: false }`) |
 | `reuse_recorded_result` | bool | mode default | Return a recorded passing result from tree-keyed state without re-running when this step's inputs already passed |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
@@ -254,6 +255,7 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `after_always` | bool | - | Override step's `after_always` flag |
 | `slot_weight` | int \| `"all"` | - | Override step's `slot_weight`. `weight` is another name for this field. |
 | `input_files` | list | - | Override the files that affect the step's recorded result (alias `input_globs`) |
+| `result_key` | object | - | Replace the step's `result_key` |
 | `requires_passed` | list \| object | - | Override the steps that must have passed first |
 | `reuse_recorded_result` | bool | - | Override whether a recorded pass is reused |
 
@@ -342,6 +344,7 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional - only sp
 | `no_output_timeout` | int \| string | Override no-output watchdog limit (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off) |
 | `slot_weight` | int \| `"all"` | Override machine-wide run slots the step uses. `weight` is another name for this field. |
 | `input_files` | list | Override the files that affect the step's recorded result (alias `input_globs`) |
+| `result_key` | object | Replace the step's `result_key` |
 | `requires_passed` | list \| object | Override the steps that must have passed first |
 | `reuse_recorded_result` | bool | Override whether a recorded pass is reused |
 

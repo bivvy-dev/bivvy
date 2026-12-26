@@ -15,6 +15,7 @@ use crate::config::StateSettings;
 use crate::error::{BivvyError, Result};
 use crate::steps::ResolvedStep;
 
+use super::declared_inputs::{prune_declared_input_scopes, DeclaredKeyInputs};
 use super::git_tree::{compute_inputs_hash, diff_tree_paths, matching_input_paths};
 
 /// Current on-disk schema version for `results.json`.
@@ -42,6 +43,9 @@ pub struct StepResultKey {
     /// Workflow name, when enabled in key config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    /// Deterministic SHA-256 hex digest of the inputs the step declares under `result_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_inputs_hash: Option<String>,
 }
 
 impl StepResultKey {
@@ -53,7 +57,17 @@ impl StepResultKey {
         hash_field(&mut hasher, b"settings", self.settings_hash.as_deref());
         hash_field(&mut hasher, b"environment", self.environment.as_deref());
         hash_field(&mut hasher, b"workflow", self.workflow.as_deref());
+        if let Some(ref declared) = self.declared_inputs_hash {
+            hash_field(&mut hasher, b"declared_inputs", Some(declared));
+        }
         hex::encode(hasher.finalize())
+    }
+
+    pub(super) fn without_declared_inputs(&self) -> Self {
+        Self {
+            declared_inputs_hash: None,
+            ..self.clone()
+        }
     }
 }
 
@@ -344,18 +358,9 @@ impl TreeResultStore {
             if let Some(current_hash) =
                 compute_inputs_hash(project_root, current_tree, input_globs, subpath_prefix)
             {
-                let latest_match = scope
-                    .trees
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry.inputs_hash.as_deref() == Some(current_hash.as_str())
-                    })
-                    .max_by(|(tree_a, entry_a), (tree_b, entry_b)| {
-                        entry_a
-                            .recorded_at
-                            .cmp(&entry_b.recorded_at)
-                            .then_with(|| tree_a.cmp(tree_b))
-                    });
+                let latest_match = latest_entry(scope.trees.iter().filter(|(_, entry)| {
+                    entry.inputs_hash.as_deref() == Some(current_hash.as_str())
+                }));
                 if let Some((matched_tree, entry)) = latest_match {
                     if entry.outcome == TreeStepOutcome::Passed {
                         return TreeEvaluation::PassedMatchingInputs {
@@ -368,6 +373,35 @@ impl TreeResultStore {
         }
 
         baseline_eval.unwrap_or(TreeEvaluation::NoBaseline)
+    }
+
+    /// Evaluate a step whose declared inputs alone decide whether its result still counts.
+    ///
+    /// The declared inputs are part of `key`, so the latest result recorded under
+    /// `key` applies to every tree.
+    pub fn evaluate_declared_inputs(
+        &self,
+        key: &StepResultKey,
+        current_tree: &str,
+    ) -> TreeEvaluation {
+        let latest = self
+            .scopes
+            .get(&key.scope_id())
+            .and_then(|scope| latest_entry(scope.trees.iter()));
+        let Some((tree, entry)) = latest else {
+            return TreeEvaluation::NoBaseline;
+        };
+        let (tree, entry) = (tree.clone(), entry.clone());
+        match entry.outcome {
+            TreeStepOutcome::Failed => TreeEvaluation::FailedExactTree { tree, entry },
+            TreeStepOutcome::Passed if tree == current_tree => {
+                TreeEvaluation::PassedExactTree { tree, entry }
+            }
+            TreeStepOutcome::Passed => TreeEvaluation::PassedMatchingInputs {
+                matched_tree: tree,
+                entry,
+            },
+        }
     }
 
     /// Record a passing step execution for `tree`, optionally updating the shared baseline.
@@ -511,6 +545,7 @@ impl TreeResultStore {
             if let Some(scope) = disk_scopes.get_mut(&scope_id) {
                 prune_scope_trees(scope, cap);
             }
+            prune_declared_input_scopes(&mut disk_scopes, &scope_id, cap);
         }
 
         let payload = DiskTreeResults {
@@ -537,6 +572,8 @@ pub struct KeyComputeInputs<'a> {
     pub step: &'a ResolvedStep,
     /// Effective input globs for this step (including any workflow override).
     pub input_files: &'a [String],
+    /// Inputs the step declares under `result_key`, if any.
+    pub declared_inputs: Option<&'a DeclaredKeyInputs>,
     /// Repository state settings controlling key dimensions.
     pub state_settings: &'a StateSettings,
     /// Project root directory for executing any configured `key.commands`.
@@ -555,9 +592,9 @@ pub struct KeyComputeInputs<'a> {
     pub platform_override: Option<&'a str>,
 }
 
-/// Compute a step's [`StepResultKey`] according to `settings.state.key`.
+/// Compute a step's [`StepResultKey`] according to `settings.state.key` and the step's `result_key`.
 ///
-/// Returns `None` if any command listed in `settings.state.key.commands` fails
+/// Returns `None` if any command listed in either one fails
 /// to execute or exits non-zero, ensuring the step runs rather than falsely reusing
 /// a stale result.
 pub fn compute_step_result_key(inputs: &KeyComputeInputs<'_>) -> Option<StepResultKey> {
@@ -592,12 +629,18 @@ pub fn compute_step_result_key(inputs: &KeyComputeInputs<'_>) -> Option<StepResu
         None
     };
 
+    let declared_inputs_hash = match inputs.declared_inputs {
+        Some(declared) => Some(declared.fingerprint(inputs.project_root)?),
+        None => None,
+    };
+
     Some(StepResultKey {
         step: inputs.step.name.clone(),
         platform,
         settings_hash,
         environment,
         workflow,
+        declared_inputs_hash,
     })
 }
 
@@ -682,7 +725,7 @@ fn compute_settings_hash(inputs: &KeyComputeInputs<'_>) -> Option<String> {
         hash_len(&mut hasher, b"key_commands", key_cfg.commands.len());
         for raw_cmd in &key_cfg.commands {
             let resolved = interpolate_if_needed(raw_cmd, &step_ctx);
-            let stdout = run_key_command(&resolved, inputs.project_root)?;
+            let stdout = run_key_command(&resolved, raw_cmd, inputs.project_root)?;
             hash_field(&mut hasher, b"kcmd", Some(&resolved));
             hash_field(&mut hasher, b"kout", Some(&stdout));
         }
@@ -691,7 +734,21 @@ fn compute_settings_hash(inputs: &KeyComputeInputs<'_>) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-fn run_key_command(command: &str, project_root: &Path) -> Option<String> {
+fn run_key_command(command: &str, configured: &str, project_root: &Path) -> Option<String> {
+    let output = key_command_output(command, configured, project_root, &HashMap::new())?;
+    Some(String::from_utf8_lossy(&output).trim().to_string())
+}
+
+/// Run a key command and return its raw standard output.
+///
+/// `configured` is the command as written in the config. Warnings show it instead
+/// of `command`, which can contain interpolated secrets.
+pub(super) fn key_command_output(
+    command: &str,
+    configured: &str,
+    project_root: &Path,
+    extra_env: &HashMap<String, String>,
+) -> Option<Vec<u8>> {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/C", command]);
@@ -704,6 +761,7 @@ fn run_key_command(command: &str, project_root: &Path) -> Option<String> {
 
     let output = cmd
         .current_dir(project_root)
+        .envs(extra_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -711,12 +769,11 @@ fn run_key_command(command: &str, project_root: &Path) -> Option<String> {
         .ok()?;
 
     if !output.status.success() {
-        tracing::warn!("Key command '{}' exited with non-zero status", command);
+        tracing::warn!("Key command '{configured}' exited with non-zero status");
         return None;
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(text.trim().to_string())
+    Some(output.stdout)
 }
 
 fn read_disk_scopes(path: &Path) -> HashMap<String, StepScopeData> {
@@ -802,10 +859,18 @@ fn prune_scope_trees(scope: &mut StepScopeData, max_entries: usize) {
     }
 
     let baseline_tree = scope.baseline.as_ref().map(|b| b.tree.clone());
+    let latest_declared_tree = scope
+        .key
+        .declared_inputs_hash
+        .as_ref()
+        .and_then(|_| latest_entry(scope.trees.iter()))
+        .map(|(tree, _)| tree.clone());
     let mut ranked: Vec<(String, DateTime<Utc>)> = scope
         .trees
         .iter()
-        .filter(|(tree, _)| baseline_tree.as_deref() != Some(tree.as_str()))
+        .filter(|(tree, _)| {
+            baseline_tree.as_ref() != Some(*tree) && latest_declared_tree.as_ref() != Some(*tree)
+        })
         .map(|(tree, entry)| (tree.clone(), entry.recorded_at))
         .collect();
 
@@ -817,28 +882,42 @@ fn prune_scope_trees(scope: &mut StepScopeData, max_entries: usize) {
     }
 }
 
+fn latest_entry<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a TreeResultEntry)>,
+) -> Option<(&'a String, &'a TreeResultEntry)> {
+    entries.max_by(|(tree_a, entry_a), (tree_b, entry_b)| {
+        entry_a
+            .recorded_at
+            .cmp(&entry_b.recorded_at)
+            .then_with(|| tree_a.cmp(tree_b))
+    })
+}
+
 fn short_oid(oid: &str) -> &str {
     oid.get(..12).unwrap_or(oid)
 }
 
-fn hash_len(hasher: &mut Sha256, tag: &[u8], len: usize) {
+pub(super) fn hash_len(hasher: &mut Sha256, tag: &[u8], len: usize) {
     hasher.update(tag);
     hasher.update(b":");
     hasher.update((len as u64).to_le_bytes());
 }
 
-fn hash_field(hasher: &mut Sha256, tag: &[u8], value: Option<&str>) {
-    hasher.update(tag);
+pub(super) fn hash_field(hasher: &mut Sha256, tag: &[u8], value: Option<&str>) {
     match value {
-        Some(v) => {
-            hasher.update(b":1:");
-            hasher.update((v.len() as u64).to_le_bytes());
-            hasher.update(v.as_bytes());
-        }
+        Some(v) => hash_bytes(hasher, tag, v.as_bytes()),
         None => {
+            hasher.update(tag);
             hasher.update(b":0");
         }
     }
+}
+
+pub(super) fn hash_bytes(hasher: &mut Sha256, tag: &[u8], value: &[u8]) {
+    hasher.update(tag);
+    hasher.update(b":1:");
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
 }
 
 fn hash_list(hasher: &mut Sha256, tag: &[u8], items: &[String]) {
@@ -896,6 +975,7 @@ mod tests {
             settings_hash: Some("hash1".to_string()),
             environment: None,
             workflow: None,
+            declared_inputs_hash: None,
         };
         let inputs = vec!["src/**".to_string()];
 
@@ -1018,6 +1098,7 @@ mod tests {
         let k1 = compute_step_result_key(&KeyComputeInputs {
             step: &step_a,
             input_files: &step_a.execution.input_files,
+            declared_inputs: None,
             state_settings: &settings,
             project_root: temp.path(),
             interpolation: &interp,
@@ -1032,6 +1113,7 @@ mod tests {
         let k_other_platform = compute_step_result_key(&KeyComputeInputs {
             step: &step_a,
             input_files: &step_a.execution.input_files,
+            declared_inputs: None,
             state_settings: &settings,
             project_root: temp.path(),
             interpolation: &interp,
@@ -1047,6 +1129,7 @@ mod tests {
         let k_other_cmd = compute_step_result_key(&KeyComputeInputs {
             step: &step_b,
             input_files: &step_b.execution.input_files,
+            declared_inputs: None,
             state_settings: &settings,
             project_root: temp.path(),
             interpolation: &interp,
@@ -1063,6 +1146,7 @@ mod tests {
         let k_with_env = compute_step_result_key(&KeyComputeInputs {
             step: &step_a,
             input_files: &step_a.execution.input_files,
+            declared_inputs: None,
             state_settings: &settings,
             project_root: temp.path(),
             interpolation: &interp,
@@ -1086,6 +1170,7 @@ mod tests {
         assert!(compute_step_result_key(&KeyComputeInputs {
             step: &step_a,
             input_files: &step_a.execution.input_files,
+            declared_inputs: None,
             state_settings: &failing_settings,
             project_root: temp.path(),
             interpolation: &interp,
@@ -1096,6 +1181,95 @@ mod tests {
             platform_override: None,
         })
         .is_none());
+    }
+
+    #[test]
+    fn scope_id_without_declared_inputs_keeps_matching_already_recorded_results() {
+        let key = StepResultKey {
+            step: "lint".to_string(),
+            platform: Some("linux-x86_64".to_string()),
+            settings_hash: Some("abc".to_string()),
+            environment: None,
+            workflow: None,
+            declared_inputs_hash: None,
+        };
+        assert_eq!(
+            key.scope_id(),
+            "d4a632055524ebbc8b87628e09227fe7debce0b0172154a8fadf3f7bcafdcc35"
+        );
+        assert!(!serde_json::to_string(&key)
+            .unwrap()
+            .contains("declared_inputs_hash"));
+
+        let declared = StepResultKey {
+            declared_inputs_hash: Some("def".to_string()),
+            ..key.clone()
+        };
+        assert_ne!(declared.scope_id(), key.scope_id());
+    }
+
+    #[test]
+    fn declared_inputs_evaluation_follows_the_latest_result_on_any_tree() {
+        let mut store = TreeResultStore::empty();
+        let key = StepResultKey {
+            step: "review".to_string(),
+            platform: None,
+            settings_hash: None,
+            environment: None,
+            workflow: None,
+            declared_inputs_hash: Some("diff".to_string()),
+        };
+        assert_eq!(
+            store.evaluate_declared_inputs(&key, "tree-a"),
+            TreeEvaluation::NoBaseline
+        );
+
+        store.record_pass(&key, "tree-a".to_string(), Duration::ZERO, Some(0), None);
+        assert!(matches!(
+            store.evaluate_declared_inputs(&key, "tree-a"),
+            TreeEvaluation::PassedExactTree { .. }
+        ));
+        assert!(matches!(
+            store.evaluate_declared_inputs(&key, "tree-b"),
+            TreeEvaluation::PassedMatchingInputs { .. }
+        ));
+
+        std::thread::sleep(Duration::from_millis(2));
+        store.record_failure(&key, "tree-b".to_string(), Duration::ZERO, Some(1));
+        for tree in ["tree-a", "tree-b", "tree-c"] {
+            assert!(!store.evaluate_declared_inputs(&key, tree).is_passed());
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_the_latest_failure_of_a_step_with_declared_inputs() {
+        let temp = TempDir::new().unwrap();
+        let mut store = TreeResultStore::load(temp.path().join("results.json"));
+        let key = StepResultKey {
+            step: "review".to_string(),
+            platform: None,
+            settings_hash: None,
+            environment: None,
+            workflow: None,
+            declared_inputs_hash: Some("diff".to_string()),
+        };
+
+        store.record_pass(
+            &key,
+            "main-tree".to_string(),
+            Duration::ZERO,
+            Some(0),
+            Some("main".to_string()),
+        );
+        store.save(1).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        store.record_failure(&key, "branch-tree".to_string(), Duration::ZERO, Some(1));
+        store.save(1).unwrap();
+
+        assert!(matches!(
+            store.evaluate_declared_inputs(&key, "main-tree"),
+            TreeEvaluation::FailedExactTree { .. }
+        ));
     }
 
     #[test]
@@ -1113,6 +1287,7 @@ mod tests {
             settings_hash: Some("abc".to_string()),
             environment: None,
             workflow: None,
+            declared_inputs_hash: None,
         };
         assert!(empty_on_corrupt.baseline(&key).is_none());
 
@@ -1160,6 +1335,7 @@ mod tests {
             settings_hash: Some("s1".to_string()),
             environment: None,
             workflow: None,
+            declared_inputs_hash: None,
         };
 
         store.record_pass(
@@ -1203,6 +1379,7 @@ mod tests {
             settings_hash: Some("hash-lint".to_string()),
             environment: None,
             workflow: None,
+            declared_inputs_hash: None,
         };
         let inputs = vec!["src/**".to_string()];
 

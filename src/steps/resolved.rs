@@ -7,7 +7,7 @@ use crate::checks::{Check, SatisfactionCondition};
 use crate::config::run_slots::SlotWeight;
 use crate::config::schema::{PromptConfig, StepEnvironmentOverride, TimeoutValue};
 use crate::config::state::ResolvedRequiresPassed;
-use crate::config::StepConfig;
+use crate::config::{StepConfig, StepResultKeyConfig};
 use crate::registry::template::Template;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,6 +43,9 @@ pub struct ResolvedExecution {
     /// Configured file globs used to judge changes against the shared baseline
     /// when `settings.state.mode` is `tree`.
     pub input_files: Vec<String>,
+
+    /// Environment variables and commands that join this step's result key only.
+    pub result_key: Option<StepResultKeyConfig>,
 
     /// Named steps that must have passed on their current inputs before this step may run.
     pub requires_passed: ResolvedRequiresPassed,
@@ -262,6 +265,7 @@ impl ResolvedStep {
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
                 input_files: config.execution.input_files.clone(),
+                result_key: config.execution.result_key.clone(),
                 requires_passed: config
                     .requires_passed
                     .as_ref()
@@ -336,6 +340,7 @@ impl ResolvedStep {
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
                 input_files: config.execution.input_files.clone(),
+                result_key: config.execution.result_key.clone(),
                 requires_passed: config
                     .requires_passed
                     .as_ref()
@@ -466,6 +471,9 @@ impl ResolvedStep {
         }
         if let Some(ref globs) = overrides.input_files {
             self.execution.input_files = globs.clone();
+        }
+        if let Some(ref result_key) = overrides.result_key {
+            self.execution.result_key = Some(result_key.clone());
         }
         if let Some(ref rp) = overrides.requires_passed {
             self.execution.requires_passed = rp.resolve();
@@ -1771,6 +1779,47 @@ mod tests {
         config.execution.input_files.clear();
         let empty = ResolvedStep::from_config("empty", &config, None);
         assert!(empty.execution.input_files.is_empty());
+    }
+
+    #[test]
+    fn result_key_propagates_from_config_template_and_environment_overrides() {
+        let keyed_by = |name: &str| StepResultKeyConfig {
+            env: vec![name.to_string()],
+            ..Default::default()
+        };
+        let config = StepConfig {
+            execution: ExecutionConfig {
+                command: Some("git status".to_string()),
+                result_key: Some(keyed_by("COMMIT_MESSAGE")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut resolved = ResolvedStep::from_config("review", &config, None);
+        assert_eq!(
+            resolved.execution.result_key,
+            Some(keyed_by("COMMIT_MESSAGE"))
+        );
+
+        let from_template =
+            ResolvedStep::from_template("review", &make_template(), &config, &HashMap::new(), None);
+        assert_eq!(
+            from_template.execution.result_key,
+            Some(keyed_by("COMMIT_MESSAGE"))
+        );
+
+        resolved.apply_environment_overrides(&StepEnvironmentOverride::default());
+        assert_eq!(
+            resolved.execution.result_key,
+            Some(keyed_by("COMMIT_MESSAGE"))
+        );
+
+        resolved.apply_environment_overrides(&StepEnvironmentOverride {
+            result_key: Some(keyed_by("CI_MESSAGE")),
+            ..Default::default()
+        });
+        assert_eq!(resolved.execution.result_key, Some(keyed_by("CI_MESSAGE")));
     }
 
     #[test]
