@@ -27,6 +27,7 @@
 
 pub mod mask;
 pub mod pattern;
+pub(crate) mod relay;
 
 pub use mask::{MaskingWriter, OutputMasker};
 pub use pattern::{SecretMatcher, SecretPattern, BUILTIN_PATTERNS};

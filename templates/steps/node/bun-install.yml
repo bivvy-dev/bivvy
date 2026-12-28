@@ -12,15 +12,19 @@ step:
   command: "bun install"
   requires:
     - node
+  input_files:
+    - "**/package.json"
+    - "bun.lock"
+    - "bun.lockb"
+    - "bunfig.toml"
+    - ".npmrc"
+    - "!**/node_modules/**"
   checks:
     - type: presence
       target: node_modules
+      kind: file
     - type: change
-      target: package.json
-      on_change: proceed
-    - type: change
-      target: bun.lockb
-      on_change: proceed
+      target: "."
 
 environment_impact:
   path_additions:

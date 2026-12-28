@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
+const MIN_MASKED_LINE_LENGTH: usize = 8;
+
 /// Masks secret values in output streams.
 ///
 /// # Example
@@ -57,12 +59,21 @@ impl OutputMasker {
 
     /// Register a secret value to be masked.
     ///
-    /// Empty strings are ignored.
+    /// Empty strings are ignored. Each line of a multi-line value is also masked
+    /// on its own when it has at least 8 characters.
     pub fn add_secret(&mut self, value: impl Into<String>) {
         let value = value.into();
-        if !value.is_empty() {
-            self.secrets.insert(value, self.mask.clone());
+        if value.is_empty() {
+            return;
         }
+        if value.contains('\n') {
+            for line in value.lines().map(str::trim) {
+                if line.chars().count() >= MIN_MASKED_LINE_LENGTH {
+                    self.secrets.insert(line.to_string(), self.mask.clone());
+                }
+            }
+        }
+        self.secrets.insert(value, self.mask.clone());
     }
 
     /// Register multiple secret values.
@@ -82,6 +93,38 @@ impl OutputMasker {
             result = result.replace(secret, mask);
         }
         result
+    }
+
+    /// Return how much of `text` can be masked and shown before more text follows.
+    ///
+    /// The rest may be the start of a secret, or belongs to one that may be.
+    pub(super) fn settled_length(&self, text: &str) -> usize {
+        let may_start_a_secret = |rest: &str| {
+            self.secrets
+                .keys()
+                .any(|secret| secret.len() > rest.len() && secret.starts_with(rest))
+        };
+        let mut end = text
+            .char_indices()
+            .map(|(start, _)| start)
+            .find(|start| may_start_a_secret(&text[*start..]))
+            .unwrap_or(text.len());
+        while let Some(start) = self.start_of_secret_across(text, end) {
+            end = start;
+        }
+        end
+    }
+
+    fn start_of_secret_across(&self, text: &str, position: usize) -> Option<usize> {
+        self.secrets
+            .keys()
+            .flat_map(|secret| {
+                text.match_indices(secret.as_str())
+                    .map(|(start, found)| (start, start + found.len()))
+            })
+            .filter(|(start, end)| *start < position && *end > position)
+            .map(|(start, _)| start)
+            .min()
     }
 
     /// Get the number of registered secrets.
@@ -146,7 +189,6 @@ impl<W: Write> Write for MaskingWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.buffer.extend_from_slice(buf);
 
-        // Process complete lines.
         while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
@@ -183,9 +225,6 @@ mod tests {
         let mut output: Vec<u8> = Vec::new();
         {
             let mut writer = masker.writer(&mut output);
-            // Write an invalid UTF-8 byte followed by a newline, then a
-            // line containing the secret. The secret must still be masked
-            // and the invalid byte must not bleed into the masked line.
             writer.write_all(&[0xff, b'\n']).unwrap();
             writer.write_all(b"contains topsecret value\n").unwrap();
             writer.flush().unwrap();
@@ -321,6 +360,30 @@ mod tests {
     fn default_is_new() {
         let masker = OutputMasker::default();
         assert_eq!(masker.secret_count(), 0);
+    }
+
+    #[test]
+    fn masks_a_multi_line_secret_printed_whole_or_in_part() {
+        let mut masker = OutputMasker::with_mask("***");
+        masker.add_secret("{\n  first-long-line\n  short\n  1234567\n  12345678\n}\n");
+
+        assert_eq!(
+            masker.mask("key: {\n  first-long-line\n  short\n  1234567\n  12345678\n}\n."),
+            "key: ***."
+        );
+        assert_eq!(
+            masker.mask("fn main() {\n  first-long-line; 12345678\n}"),
+            "fn main() {\n  ***; ***\n}"
+        );
+        assert_eq!(masker.mask("short 1234567"), "short 1234567");
+    }
+
+    #[test]
+    fn masks_a_very_short_secret_everywhere() {
+        let mut masker = OutputMasker::with_mask("***");
+        masker.add_secret("1");
+
+        assert_eq!(masker.mask("version 1.21"), "version ***.2***");
     }
 
     #[test]

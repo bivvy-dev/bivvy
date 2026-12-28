@@ -12,19 +12,35 @@ step:
   command: "dotnet restore"
   requires:
     - dotnet
+  input_files:
+    - "**/*.csproj"
+    - "**/*.fsproj"
+    - "**/*.vbproj"
+    - "*.sln"
+    - "*.slnx"
+    - "**/Directory.Build.props"
+    - "**/Directory.Build.targets"
+    - "**/Directory.Packages.props"
+    - "global.json"
+    - "**/nuget.config"
+    - "**/NuGet.config"
+    - "**/NuGet.Config"
+    - "**/packages.lock.json"
+    - "!**/bin/**"
+    - "!**/obj/**"
   checks:
     - type: execution
-      command: "dotnet restore --no-restore 2>&1 | grep -q 'Nothing to do"
+      command: |
+        projects=$(cat ./*.sln ./*.slnx 2> /dev/null | grep -Eo '"[^"]+\.(cs|fs|vb)proj"' | tr -d '"' | tr '\\' /)
+        [ -n "$projects" ] || projects=$(find . -maxdepth 1 -name '*.??proj')
+        [ -n "$projects" ] && printf '%s\n' "$projects" | while IFS= read -r project; do
+          name=$(basename "$project" | sed 's/\.[^.]*$//')
+          test -f "$(dirname "$project")/obj/project.assets.json" && continue
+          find . -path "*/obj/$name/project.assets.json" | grep -q . || exit 1
+        done
       validation: success
     - type: change
-      target: "*.csproj"
-      on_change: proceed
-    - type: change
-      target: "*.sln"
-      on_change: proceed
-    - type: change
-      target: Directory.Build.props
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "NuGet packages are cached in ~/.nuget/packages"

@@ -36,6 +36,21 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     DIST="${dist_dir}"
     ISSUES=0
 
@@ -45,22 +60,18 @@ step:
     fi
 
     echo "=== Node.js Artifact Audit: $DIST ==="
-
-    # 1. Source maps
-    MAPS=$(find "$DIST" -type f -name "*.map" 2>/dev/null || true)
+    MAPS=$(find "$DIST" -type f -name "*.map")
     if [ -n "$MAPS" ]; then
       COUNT=$(echo "$MAPS" | wc -l | tr -d ' ')
       echo "FAIL: Found $COUNT source map file(s):"
-      echo "$MAPS" | head -20
+      head -n 20 <<< "$MAPS"
       if [ "${fail_on_sourcemaps}" = "true" ]; then
         ISSUES=$((ISSUES + 1))
       fi
     else
       echo "PASS: No source map files found"
     fi
-
-    # 2. Leaked .env / dotenv files
-    ENVFILES=$(find "$DIST" -type f \( -name ".env" -o -name ".env.*" -o -name "*.env" \) ! -name ".env.example" ! -name ".env.sample" ! -name ".env.template" 2>/dev/null || true)
+    ENVFILES=$(find "$DIST" -type f \( -name ".env" -o -name ".env.*" -o -name "*.env" \) ! -name ".env.example" ! -name ".env.sample" ! -name ".env.template")
     if [ -n "$ENVFILES" ]; then
       echo "FAIL: Found .env file(s) in build output:"
       echo "$ENVFILES"
@@ -68,38 +79,30 @@ step:
     else
       echo "PASS: No .env files found"
     fi
-
-    # 3. Secrets patterns in JS/JSON files
-    SECRETS=$(grep -rlE '(PRIVATE_KEY|_SECRET=|_TOKEN=|_PASSWORD=|api[_-]?key|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' "$DIST" --include="*.js" --include="*.json" --include="*.mjs" --include="*.cjs" 2>/dev/null || true)
+    SECRETS=$(list -rlE '(PRIVATE_KEY|_SECRET=|_TOKEN=|_PASSWORD=|api[_-]?key|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' "$DIST" --include="*.js" --include="*.json" --include="*.mjs" --include="*.cjs")
     if [ -n "$SECRETS" ]; then
       COUNT=$(echo "$SECRETS" | wc -l | tr -d ' ')
       echo "FAIL: Found $COUNT file(s) with potential secrets:"
-      echo "$SECRETS" | head -20
+      head -n 20 <<< "$SECRETS"
       if [ "${fail_on_secrets}" = "true" ]; then
         ISSUES=$((ISSUES + 1))
       fi
     else
       echo "PASS: No secret patterns detected"
     fi
-
-    # 4. node_modules leaked into build
     if [ -d "$DIST/node_modules" ]; then
       echo "FAIL: node_modules directory found in build output"
       ISSUES=$((ISSUES + 1))
     else
       echo "PASS: No node_modules in build output"
     fi
-
-    # 5. .git directory leaked into build
     if [ -d "$DIST/.git" ]; then
       echo "FAIL: .git directory found in build output"
       ISSUES=$((ISSUES + 1))
     else
       echo "PASS: No .git directory in build output"
     fi
-
-    # 6. TypeScript source files in build output
-    TSFILES=$(find "$DIST" -type f -name "*.ts" ! -name "*.d.ts" 2>/dev/null || true)
+    TSFILES=$(find "$DIST" -type f -name "*.ts" ! -name "*.d.ts")
     if [ -n "$TSFILES" ]; then
       COUNT=$(echo "$TSFILES" | wc -l | tr -d ' ')
       echo "WARN: Found $COUNT TypeScript source file(s) in build output"
@@ -114,35 +117,7 @@ step:
     fi
   requires:
     - node
-  precondition:
-    type: execution
-    command: "test -d ${dist_dir}"
-    validation: success
-  checks:
-    - type: change
-      target: package.json
-      on_change: proceed
-    - type: change
-      target: vite.config.js
-      on_change: proceed
-    - type: change
-      target: vite.config.ts
-      on_change: proceed
-    - type: change
-      target: webpack.config.js
-      on_change: proceed
-    - type: change
-      target: next.config.js
-      on_change: proceed
-    - type: change
-      target: next.config.mjs
-      on_change: proceed
-    - type: change
-      target: next.config.ts
-      on_change: proceed
-    - type: change
-      target: tsconfig.json
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

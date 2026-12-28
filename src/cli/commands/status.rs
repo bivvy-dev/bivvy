@@ -1401,6 +1401,7 @@ fn json_requirement_status(status: &RequirementStatus) -> (&'static str, Option<
                 .clone()
                 .or_else(|| Some("not installed".to_string())),
         ),
+        RequirementStatus::NoAccess { hint } => ("warning", Some(hint.clone())),
         RequirementStatus::Unknown => ("unknown", Some("unknown requirement".to_string())),
     }
 }
@@ -1438,6 +1439,10 @@ fn format_requirement_status(theme: &BivvyTheme, status: &RequirementStatus) -> 
                 theme.error.apply_to(hint).to_string(),
             )
         }
+        RequirementStatus::NoAccess { hint } => (
+            theme.warning.apply_to("⚠").to_string(),
+            theme.warning.apply_to(hint).to_string(),
+        ),
         RequirementStatus::Unknown => (
             theme.dim.apply_to("?").to_string(),
             theme.dim.apply_to("unknown requirement").to_string(),

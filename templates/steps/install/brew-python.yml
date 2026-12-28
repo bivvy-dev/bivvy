@@ -12,7 +12,7 @@ step:
     - brew
   check:
     type: execution
-    command: "python3 --version"
+    command: "brew list --versions python"
     validation: success
 
 environment_impact:

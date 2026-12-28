@@ -19,7 +19,7 @@
 # Template Metadata
 # --------------------------------------------------------------------------
 
-# Template name — must be unique within its source
+# Template name - must be unique within its source
 # Type: string (required)
 name: my-custom-template
 
@@ -55,7 +55,7 @@ platforms:
 # Auto-Detection Rules
 # --------------------------------------------------------------------------
 # When `bivvy init` runs, it checks these rules to suggest this template.
-# Multiple rules act as OR — any match triggers suggestion.
+# Multiple rules act as OR - any match triggers suggestion.
 # Type: list (optional)
 detects:
   # Suggest if this file exists in the project
@@ -69,10 +69,11 @@ detects:
 
 
 # --------------------------------------------------------------------------
-# Template Inputs — parameterize the template
+# Template Inputs - parameterize the template
 # --------------------------------------------------------------------------
 # Inputs let users customize template behavior without editing it.
-# Referenced in commands via ${input_name} interpolation.
+# Use them as ${input_name} in commands, in the targets of presence and change
+# checks, and in input_files.
 # Type: map (optional)
 inputs:
 
@@ -81,7 +82,7 @@ inputs:
     # Human-readable description
     # Type: string (required)
     description: "Name of the database to create"
-    # Input type: string | number | boolean | enum
+    # Input type: string | number | boolean | enum | path
     # Type: string (required)
     type: string
     # Whether this input must be provided
@@ -117,12 +118,31 @@ inputs:
       - mysql
       - sqlite
 
+  # --- Path input (a file or folder inside the project) ---
+  output:
+    description: "Folder that the build creates"
+    type: path
+    required: true
+    # Value to show when a required input is missing
+    # Type: string (optional)
+    example: apps/web/dist
+
+  # --- Input that Bivvy asks for in a terminal when it is not set ---
+  region:
+    description: "Region to use"
+    type: string
+    required: true
+    # Type: question, type (select | input | confirm | multiselect), and options
+    prompt:
+      question: "Which region?"
+      type: input
+
 
 # --------------------------------------------------------------------------
-# Step Definition — what the template actually does
+# Step Definition - what the template actually does
 # --------------------------------------------------------------------------
-# The step configuration this template provides. Same fields as an inline
-# step, but only the subset relevant to templates.
+# The step configuration this template provides. These fields work as in a step.
+# A project step can replace each of them. Other step fields are ignored here.
 step:
 
   # Display title (supports ${input} interpolation)
@@ -137,7 +157,7 @@ step:
   # Type: string (optional)
   command: "createdb ${database_name} -p ${port}"
 
-  # Checks — detect if step is already done
+  # Checks - detect if step is already done
   # Types: presence, execution, change, all, any
   checks:
     - type: execution
@@ -151,6 +171,47 @@ step:
       kind: glob
       on_change: proceed
 
+  # Conditions that decide alone whether the work is done. When set, check and
+  # checks are not used.
+  # Type: list of checks (optional)
+  # satisfied_when:
+  #   - type: presence
+  #     target: ".setup-complete"
+
+  # Check that must pass before the step runs. If it doesn't, the step is blocked.
+  # Type: Check (optional)
+  precondition:
+    type: presence
+    target: db/schema.rb
+
+  # Tools the step needs (the field is called `requires` here, not `tools`)
+  # Type: list of strings
+  requires:
+    - postgres
+
+  # Files that affect the step. When one changes, the step runs again.
+  # Type: list of patterns (optional - omit to count all project files)
+  input_files:
+    - db/schema.rb
+    - "db/migrate/**"
+
+  # Variables and commands that affect the step too
+  # Type: object (optional)
+  # result_key:
+  #   commands: ["psql --version"]
+
+  # Steps that must have passed first
+  # Type: list of step names (optional)
+  # requires_passed: [lint]
+
+  # Run every time, whatever the checks say
+  # Default: false
+  # force: true
+
+  # Run again when the last pass is older than this
+  # Type: string (optional - omit so a pass does not expire)
+  # rerun_window: "24h"
+
   # Step-level environment variables
   # Type: map of string → string
   env:
@@ -158,7 +219,7 @@ step:
 
 
 # --------------------------------------------------------------------------
-# Environment Impact — inform users of side effects
+# Environment Impact - inform users of side effects
 # --------------------------------------------------------------------------
 # Describes how this step affects the user's shell environment.
 # Bivvy uses this to prompt for shell refresh when needed.

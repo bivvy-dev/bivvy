@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::checks::{change, Check};
+use crate::checks::{change, change_target, Check};
 use crate::config::{
     load_config, load_for_run_with_trust_and_warnings, load_included_workflow_files,
     load_project_config, resolve_workflow, BivvyConfig, ExtendsResolver, RemoteTrust,
@@ -271,6 +271,13 @@ impl SnapshotCommand {
                     continue;
                 };
 
+                if change_target::compares_own_inputs(target, *kind, &self.project_root) {
+                    ui.warning(&format!(
+                        "Step '{step_name}' compares '{target}' with its last run, so it has no snapshot."
+                    ));
+                    continue;
+                }
+
                 let config_hash = check.config_hash();
                 let key = match (scope, active_workflow) {
                     (crate::checks::SnapshotScope::Workflow, Some(wf)) => {
@@ -370,7 +377,7 @@ fn collect_change_checks(step: &crate::config::StepConfig) -> Vec<Check> {
     if let Some(ref check) = step.execution.check {
         collect_change_checks_recursive(check, &mut checks);
     }
-    for check in &step.execution.checks {
+    for check in step.execution.checks.iter().flatten() {
         collect_change_checks_recursive(check, &mut checks);
     }
     if let Some(ref precondition) = step.execution.precondition {
@@ -401,7 +408,7 @@ mod tests {
     fn collect_change_checks_finds_nested() {
         let step = crate::config::StepConfig {
             execution: crate::config::ExecutionConfig {
-                checks: vec![
+                checks: Some(vec![
                     Check::Presence {
                         name: None,
                         target: Some("node_modules".to_string()),
@@ -420,7 +427,7 @@ mod tests {
                         size_limit: Default::default(),
                         scope: Default::default(),
                     },
-                ],
+                ]),
                 ..Default::default()
             },
             ..Default::default()

@@ -44,14 +44,11 @@ pub fn parse_interpolation(input: &str) -> Vec<Segment> {
         if c == '$' {
             match chars.peek() {
                 Some('$') => {
-                    // Escaped: $$ becomes $
                     chars.next();
                     if chars.peek() == Some(&'{') {
-                        // $${...} -> literal ${...}
-                        chars.next(); // consume {
+                        chars.next();
                         current_literal.push('$');
                         current_literal.push('{');
-                        // Read until closing brace
                         while let Some(&c) = chars.peek() {
                             chars.next();
                             current_literal.push(c);
@@ -64,15 +61,12 @@ pub fn parse_interpolation(input: &str) -> Vec<Segment> {
                     }
                 }
                 Some('{') => {
-                    // Start of variable
-                    chars.next(); // consume {
+                    chars.next();
 
-                    // Flush current literal
                     if !current_literal.is_empty() {
                         segments.push(Segment::Literal(std::mem::take(&mut current_literal)));
                     }
 
-                    // Read variable name until }
                     let mut var_name = String::new();
                     while let Some(&c) = chars.peek() {
                         if c == '}' {
@@ -97,7 +91,6 @@ pub fn parse_interpolation(input: &str) -> Vec<Segment> {
         }
     }
 
-    // Flush remaining literal
     if !current_literal.is_empty() {
         segments.push(Segment::Literal(current_literal));
     }
@@ -205,6 +198,14 @@ impl InterpolationContext {
         let mut ctx = self.clone();
         ctx.inputs = inputs.clone();
         ctx
+    }
+
+    /// Return the names and values that a project, its prompts and its templates give,
+    /// without environment variables and built-in variables.
+    pub fn given_values(&self) -> impl Iterator<Item = (&String, &String)> {
+        [&self.prompts, &self.preferences, &self.vars, &self.inputs]
+            .into_iter()
+            .flatten()
     }
 
     /// Resolve a variable name to its value.
@@ -443,21 +444,17 @@ mod tests {
         ctx.vars.insert("var".to_string(), "from_vars".to_string());
         ctx.env.insert("var".to_string(), "from_env".to_string());
 
-        // Prompts have highest priority
         let result = resolve_string("${var}", &ctx).unwrap();
         assert_eq!(result, "from_prompt");
 
-        // Remove prompts, should use preferences
         ctx.prompts.clear();
         let result = resolve_string("${var}", &ctx).unwrap();
         assert_eq!(result, "from_prefs");
 
-        // Remove preferences, should use vars
         ctx.preferences.clear();
         let result = resolve_string("${var}", &ctx).unwrap();
         assert_eq!(result, "from_vars");
 
-        // Remove vars, should use env
         ctx.vars.clear();
         let result = resolve_string("${var}", &ctx).unwrap();
         assert_eq!(result, "from_env");
@@ -470,7 +467,6 @@ mod tests {
             .insert("my_var".to_string(), "from_vars".to_string());
         ctx.env.insert("my_var".to_string(), "from_env".to_string());
 
-        // vars should win over env
         let result = resolve_string("${my_var}", &ctx).unwrap();
         assert_eq!(result, "from_vars");
     }
@@ -603,7 +599,6 @@ mod tests {
 
         let scoped = ctx.with_step_inputs(&inputs);
         assert_eq!(scoped.inputs.get("bump"), Some(&"patch".to_string()));
-        // Original context is unchanged
         assert!(ctx.inputs.is_empty());
     }
 }

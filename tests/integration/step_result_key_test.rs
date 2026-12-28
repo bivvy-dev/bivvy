@@ -335,11 +335,15 @@ workflows:
     let repos = project.home.join(".bivvy/repos");
     let results: Vec<String> = fs::read_dir(repos)
         .unwrap()
-        .filter_map(|entry| fs::read_to_string(entry.unwrap().path().join("results.json")).ok())
+        .filter_map(|entry| {
+            fs::read_to_string(entry.unwrap().path().join("step-results.json")).ok()
+        })
         .collect();
     assert_eq!(results.len(), 1);
-    assert!(results[0].contains("declared_inputs_hash"));
+    let saved: Value = serde_json::from_str(&results[0]).unwrap();
+    assert_eq!(saved["steps"]["review"].as_object().unwrap().len(), 1);
     assert!(!results[0].contains("fake-message-value-456"));
+    assert!(!results[0].contains("fake-ref-value-123"));
 }
 
 #[test]

@@ -9,6 +9,7 @@
 //! a flat error string, so they appear in the same report shape as any
 //! other lint finding.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -20,14 +21,19 @@ use crate::config::{
     BivvyConfig, ConfigPaths, Discovery, ExtendsResolver, RemoteTrust, StepConfig, WorkflowFile,
 };
 use crate::error::{BivvyError, Result};
+use crate::lint::rules::{
+    ChangeCheckSettingsRule, TemplateCommandOverrideRule, UnusedTemplateCheckRule,
+};
 use crate::lint::{
     parse_error_to_diagnostic, CircularRequirementDepRule, FileCard, Fix, FixEngine,
     HumanFormatter, HumanReport, InstallTemplateMissingRule, JsonFormatter, LintDiagnostic,
     LintFormatter, RuleId, RuleRegistry, SarifFormatter, ServiceRequirementWithoutHintRule,
     Severity, TemplateInputsRule, UndefinedTemplateRule, UnknownRequirementRule,
+    UnusableInstallTemplateRule, UnusedInstallCommandRule,
 };
 use crate::registry::Registry;
 use crate::requirements::registry::RequirementRegistry;
+use crate::steps::config_with_template_defaults;
 use crate::ui::{OutputMode, UserInterface};
 
 use super::dispatcher::{Command, CommandResult};
@@ -142,7 +148,8 @@ impl LintCommand {
     fn run_rules(
         &self,
         registry: &RuleRegistry,
-        config: &crate::config::BivvyConfig,
+        config: &BivvyConfig,
+        with_template_fields: &BivvyConfig,
     ) -> Vec<LintDiagnostic> {
         let allow: Option<HashSet<String>> = if self.args.rule.is_empty() {
             None
@@ -162,7 +169,12 @@ impl LintCommand {
             if deny.contains(&id) {
                 continue;
             }
-            diagnostics.extend(rule.check(config));
+            let checked = if rule.checks_template_fields() {
+                with_template_fields
+            } else {
+                config
+            };
+            diagnostics.extend(rule.check(checked));
         }
         diagnostics
     }
@@ -1054,12 +1066,27 @@ impl Command for LintCommand {
 
         let mut rule_registry = RuleRegistry::with_builtins();
 
+        let mut with_template_fields = Cow::Borrowed(&config);
         if let Some(template_registry) = self.load_template_registry(&config, ui)? {
+            with_template_fields =
+                Cow::Owned(config_with_template_defaults(&config, &template_registry));
+            rule_registry.register(Box::new(TemplateCommandOverrideRule::new(
+                template_registry.clone(),
+            )));
+            rule_registry.register(Box::new(UnusedTemplateCheckRule::new(
+                template_registry.clone(),
+            )));
             rule_registry.register(Box::new(UndefinedTemplateRule::new(
+                template_registry.clone(),
+            )));
+            rule_registry.register(Box::new(UnusableInstallTemplateRule::new(
+                RequirementRegistry::new().with_custom(&config.requirements),
                 template_registry.clone(),
             )));
             rule_registry.register(Box::new(TemplateInputsRule::new(template_registry)));
         }
+
+        rule_registry.register(Box::new(ChangeCheckSettingsRule::new(&self.project_root)));
 
         let make_req_registry = || RequirementRegistry::new().with_custom(&config.requirements);
         rule_registry.register(Box::new(UnknownRequirementRule::new(make_req_registry())));
@@ -1069,11 +1096,12 @@ impl Command for LintCommand {
         rule_registry.register(Box::new(InstallTemplateMissingRule::new(
             make_req_registry(),
         )));
+        rule_registry.register(Box::new(UnusedInstallCommandRule::new(make_req_registry())));
         rule_registry.register(Box::new(ServiceRequirementWithoutHintRule::new(
             make_req_registry(),
         )));
 
-        let mut diagnostics = self.run_rules(&rule_registry, &config);
+        let mut diagnostics = self.run_rules(&rule_registry, &config, &with_template_fields);
 
         if self.args.fix {
             let fixes: Vec<Fix> = diagnostics
@@ -1094,7 +1122,7 @@ impl Command for LintCommand {
                 let result = engine.apply_fixes(&diagnostics, &fixes);
                 if result.applied > 0 {
                     ui.success(&format!("Applied {} fix(es)", result.applied));
-                    diagnostics = self.run_rules(&rule_registry, &config);
+                    diagnostics = self.run_rules(&rule_registry, &config, &with_template_fields);
                 }
             }
         }

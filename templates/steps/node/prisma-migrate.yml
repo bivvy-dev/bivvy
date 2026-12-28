@@ -12,16 +12,17 @@ step:
   command: "npx prisma migrate dev"
   requires:
     - node
-  precondition:
-    type: presence
-    target: prisma/schema.prisma
+  input_files:
+    - "*.prisma"
+    - "prisma/**/*.prisma"
+    - "prisma/migrations/**"
+    - "prisma.config.*"
   checks:
+    - type: execution
+      command: 'npx prisma migrate status'
+      validation: success
     - type: change
-      target: prisma/schema.prisma
-      on_change: proceed
-    - type: change
-      target: prisma/migrations
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Applies pending migrations and regenerates Prisma Client"

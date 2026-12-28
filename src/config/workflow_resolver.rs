@@ -2,13 +2,13 @@
 //!
 //! Workflows can include other workflows via `{ workflow: <name> }` entries in
 //! their `steps` list. This module expands nested workflows into a deduplicated
-//! execution list while tracking each step's inclusion chain so that workflow
-//! settings, environment variables, overrides, and force directives apply with
-//! outer-overrides-inner precedence.
+//! execution list while tracking each step's inclusion chain. A workflow's own
+//! settings and environment variables apply only to the steps it lists itself;
+//! overrides and force lists name a step, so they also reach included steps.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::config::schema::{BivvyConfig, StepOverride, WorkflowConfig, WorkflowStepEntry};
+use crate::config::schema::{BivvyConfig, StepOverride, WorkflowStepEntry};
 use crate::error::{BivvyError, Result};
 
 /// A single step resolved from a workflow (including nested included workflows)
@@ -22,11 +22,13 @@ pub struct ResolvedWorkflowStep {
     pub workflow_chain: Vec<String>,
     /// Effective `StepOverride` merged along `workflow_chain`.
     pub step_override: Option<StepOverride>,
-    /// Effective `non_interactive` setting resolved along `workflow_chain`.
+    /// Whether the step runs without asking: its override, or else the setting of
+    /// the workflow that lists it.
     pub non_interactive: bool,
-    /// Effective workflow default `after_always` setting resolved along `workflow_chain`.
+    /// The `after_always` setting of the workflow that lists the step.
     pub after_always_default: Option<bool>,
-    /// Whether any workflow in `workflow_chain` forces this step.
+    /// Whether the workflow that lists the step sets `force_all`, or any workflow in
+    /// `workflow_chain` names the step in `force`.
     pub forced: bool,
 }
 
@@ -53,7 +55,7 @@ impl ResolvedWorkflow {
             .collect()
     }
 
-    /// Whether the named step runs non-interactively according to its workflow chain.
+    /// Whether the named step runs without asking anything.
     pub fn step_non_interactive(&self, step_name: &str) -> bool {
         self.steps
             .iter()
@@ -61,8 +63,7 @@ impl ResolvedWorkflow {
             .is_some_and(|s| s.non_interactive)
     }
 
-    /// Workflow-level default `after_always` setting for the named step, if set
-    /// by any workflow in its inclusion chain (outermost explicit value wins).
+    /// The `after_always` setting of the workflow that lists the named step, if set.
     pub fn step_after_always_default(&self, step_name: &str) -> Option<bool> {
         self.steps
             .iter()
@@ -78,7 +79,7 @@ impl ResolvedWorkflow {
             .map(|s| s.workflow_chain.as_slice())
     }
 
-    /// Set of step names forced by any workflow in their inclusion chain.
+    /// Names of the steps that a workflow forces.
     pub fn forced_steps(&self) -> HashSet<String> {
         self.steps
             .iter()
@@ -128,14 +129,12 @@ impl WorkflowTreeNode {
 /// reachable through more than one path, it appears once at its first
 /// occurrence and inherits workflow modifiers from that first inclusion chain.
 ///
-/// Precedence along a step's inclusion chain `[outer, ..., inner]`:
-/// - `settings.non_interactive`: outermost explicit `Some(bool)` wins; defaults
-///   to `false` if unset throughout the chain.
-/// - `overrides` and `auto_run_steps`: at each workflow level, per-step
-///   `overrides.<step>` takes precedence over `auto_run_steps`; across levels,
-///   outer workflows override inner workflows field-by-field.
-/// - `force` / `force_all`: monotonic; a step is forced if any workflow in its
-///   inclusion chain has `force_all: true` or lists the step in `force`.
+/// For a step with the inclusion chain `[outer, ..., inner]`:
+/// - `settings`, `auto_run_steps` and `force_all` come only from `inner`, the
+///   workflow that lists the step. What it leaves unset comes from the project
+///   defaults, never from a workflow that includes it.
+/// - `overrides.<step>` and `force: [<step>]` count at every level. For each field,
+///   and for each variable in `env`, the outermost workflow that sets it wins.
 ///
 /// # Errors
 ///
@@ -305,64 +304,36 @@ fn resolve_step_for_chain(
     step_name: &str,
     chain: &[String],
 ) -> ResolvedWorkflowStep {
-    let mut merged_override = StepOverride::default();
-    let mut non_interactive: Option<bool> = None;
-    let mut after_always_default: Option<bool> = None;
-    let mut forced = false;
+    let workflows = || chain.iter().filter_map(|name| config.workflows.get(name));
+    let writer = workflows().next_back();
+    let settings = writer.and_then(|workflow| workflow.settings.as_ref());
 
-    for wf_name in chain.iter().rev() {
-        if let Some(wf) = config.workflows.get(wf_name) {
-            let level_override = workflow_step_override(wf, step_name);
-            merged_override = merge_step_override(merged_override, level_override);
-            if wf.force_all || wf.force.iter().any(|f| f == step_name) {
-                forced = true;
-            }
-        }
-    }
-
-    for wf_name in chain {
-        if let Some(settings) = config
-            .workflows
-            .get(wf_name)
-            .and_then(|wf| wf.settings.as_ref())
-        {
-            if non_interactive.is_none() {
-                non_interactive = settings.non_interactive;
-            }
-            if after_always_default.is_none() {
-                after_always_default = settings.after_always;
-            }
-            if non_interactive.is_some() && after_always_default.is_some() {
-                break;
-            }
-        }
-    }
-
-    let step_override = if is_empty_override(&merged_override) {
-        None
-    } else {
-        Some(merged_override)
-    };
+    let mut step_override = workflows()
+        .rev()
+        .filter_map(|workflow| workflow.overrides.get(step_name).cloned())
+        .fold(StepOverride::default(), merge_step_override);
+    let non_interactive = step_override
+        .non_interactive
+        .or(settings.and_then(|settings| settings.non_interactive))
+        .unwrap_or(false);
+    step_override.auto_run = step_override
+        .auto_run
+        .or(writer.and_then(|workflow| workflow.auto_run_steps));
 
     ResolvedWorkflowStep {
         name: step_name.to_string(),
         workflow_chain: chain.to_vec(),
-        step_override,
-        non_interactive: non_interactive.unwrap_or(false),
-        after_always_default,
-        forced,
+        step_override: (!is_empty_override(&step_override)).then_some(step_override),
+        non_interactive,
+        after_always_default: settings.and_then(|settings| settings.after_always),
+        forced: writer.is_some_and(|workflow| workflow.force_all)
+            || workflows().any(|workflow| workflow.force.iter().any(|name| name == step_name)),
     }
-}
-
-fn workflow_step_override(wf: &WorkflowConfig, step_name: &str) -> StepOverride {
-    let mut ov = wf.overrides.get(step_name).cloned().unwrap_or_default();
-    if ov.auto_run.is_none() {
-        ov.auto_run = wf.auto_run_steps;
-    }
-    ov
 }
 
 fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverride {
+    let mut env = base.env;
+    env.extend(overlay.env);
     StepOverride {
         skip_prompt: overlay.skip_prompt || base.skip_prompt,
         required: overlay.required.or(base.required),
@@ -378,6 +349,8 @@ fn merge_step_override(base: StepOverride, overlay: StepOverride) -> StepOverrid
         result_key: overlay.result_key.or(base.result_key),
         requires_passed: overlay.requires_passed.or(base.requires_passed),
         reuse_recorded_result: overlay.reuse_recorded_result.or(base.reuse_recorded_result),
+        env,
+        non_interactive: overlay.non_interactive.or(base.non_interactive),
     }
 }
 
@@ -396,6 +369,8 @@ fn is_empty_override(ov: &StepOverride) -> bool {
         && ov.result_key.is_none()
         && ov.requires_passed.is_none()
         && ov.reuse_recorded_result.is_none()
+        && ov.env.is_empty()
+        && ov.non_interactive.is_none()
 }
 
 /// Detect all unique workflow inclusion cycles in `config.workflows`.
@@ -798,37 +773,104 @@ workflows:
     }
 
     #[test]
-    fn settings_non_interactive_precedence_and_scoping() {
+    fn non_interactive_applies_only_to_the_steps_a_workflow_writes() {
         let config = parse(
             r#"
 steps:
   outer-step: { command: "true" }
   inner-step: { command: "true" }
+  plain-step: { command: "true" }
 workflows:
   inner:
     steps: [inner-step]
     settings:
       non_interactive: true
-  outer-inherits:
+  plain:
+    steps: [plain-step]
+  outer-unset:
     steps:
       - outer-step
       - workflow: inner
-  outer-overrides-false:
+  outer-false:
     steps:
       - outer-step
       - workflow: inner
     settings:
       non_interactive: false
+  outer-true:
+    steps:
+      - outer-step
+      - workflow: plain
+    settings:
+      non_interactive: true
 "#,
         );
 
-        let inherited = resolve_workflow(&config, "outer-inherits").unwrap();
-        assert!(!inherited.step_non_interactive("outer-step"));
-        assert!(inherited.step_non_interactive("inner-step"));
+        for outer in ["outer-unset", "outer-false"] {
+            let resolved = resolve_workflow(&config, outer).unwrap();
+            assert!(!resolved.step_non_interactive("outer-step"), "{outer}");
+            assert!(resolved.step_non_interactive("inner-step"), "{outer}");
+        }
 
-        let overridden = resolve_workflow(&config, "outer-overrides-false").unwrap();
-        assert!(!overridden.step_non_interactive("outer-step"));
-        assert!(!overridden.step_non_interactive("inner-step"));
+        let resolved = resolve_workflow(&config, "outer-true").unwrap();
+        assert!(resolved.step_non_interactive("outer-step"));
+        assert!(!resolved.step_non_interactive("plain-step"));
+    }
+
+    #[test]
+    fn auto_run_steps_applies_only_to_the_steps_a_workflow_writes() {
+        let config = parse(
+            r#"
+steps:
+  outer-step: { command: "true" }
+  inner-step: { command: "true" }
+  plain-step: { command: "true" }
+workflows:
+  inner:
+    steps: [inner-step]
+    auto_run_steps: false
+  plain:
+    steps: [plain-step]
+  outer:
+    steps:
+      - outer-step
+      - workflow: inner
+      - workflow: plain
+    auto_run_steps: true
+"#,
+        );
+
+        let overrides = resolve_workflow(&config, "outer")
+            .unwrap()
+            .step_overrides_map();
+
+        assert_eq!(overrides["outer-step"].auto_run, Some(true));
+        assert_eq!(overrides["inner-step"].auto_run, Some(false));
+        assert!(!overrides.contains_key("plain-step"));
+    }
+
+    #[test]
+    fn auto_run_override_of_an_included_step_wins_over_its_workflow() {
+        let config = parse(
+            r#"
+steps:
+  inner-step: { command: "true" }
+workflows:
+  inner:
+    steps: [inner-step]
+    auto_run_steps: false
+  outer:
+    steps: [{ workflow: inner }]
+    overrides:
+      inner-step: { auto_run: true }
+"#,
+        );
+
+        let overrides = resolve_workflow(&config, "outer")
+            .unwrap()
+            .step_overrides_map();
+
+        assert_eq!(overrides["inner-step"].auto_run, Some(true));
     }
 
     #[test]
@@ -861,40 +903,220 @@ workflows:
         let resolved = resolve_workflow(&config, "outer").unwrap();
         let overrides = resolved.step_overrides_map();
 
-        // outer-step is unaffected by inner's auto_run_steps
         assert!(!overrides.contains_key("outer-step"));
 
-        // inner-b inherits inner's auto_run_steps: false
         assert_eq!(overrides["inner-b"].auto_run, Some(false));
 
-        // inner-a merges outer's rerun_window over inner's while preserving inner's auto_run and prompt_on_rerun
         assert_eq!(overrides["inner-a"].auto_run, Some(true));
         assert_eq!(overrides["inner-a"].prompt_on_rerun, Some(true));
         assert_eq!(overrides["inner-a"].rerun_window.as_deref(), Some("0"));
     }
 
     #[test]
-    fn force_is_scoped_and_monotonic() {
+    fn force_all_applies_only_to_the_steps_a_workflow_writes() {
         let config = parse(
             r#"
 steps:
   outer-step: { command: "true" }
   inner-step: { command: "true" }
+  plain-step: { command: "true" }
 workflows:
   inner:
     steps: [inner-step]
     force_all: true
+  plain:
+    steps: [plain-step]
   outer:
     steps:
       - outer-step
       - workflow: inner
+  outer-forced:
+    steps:
+      - outer-step
+      - workflow: plain
+    force_all: true
+"#,
+        );
+
+        let forced = |workflow| resolve_workflow(&config, workflow).unwrap().forced_steps();
+        assert_eq!(forced("outer"), HashSet::from(["inner-step".to_string()]));
+        assert_eq!(
+            forced("outer-forced"),
+            HashSet::from(["outer-step".to_string()])
+        );
+    }
+
+    #[test]
+    fn naming_an_included_step_in_force_forces_only_that_step() {
+        let config = parse(
+            r#"
+steps:
+  first: { command: "true" }
+  second: { command: "true" }
+  own: { command: "true" }
+workflows:
+  inner:
+    steps: [first, second]
+  middle:
+    steps: [{ workflow: inner }]
+  outer:
+    steps: [{ workflow: middle }, own]
+    force: [second]
+"#,
+        );
+
+        assert_eq!(
+            resolve_workflow(&config, "outer").unwrap().forced_steps(),
+            HashSet::from(["second".to_string()])
+        );
+    }
+
+    #[test]
+    fn outermost_override_wins_in_nested_includes() {
+        let config = parse(
+            r#"
+steps:
+  deep: { command: "true" }
+workflows:
+  inner:
+    steps: [deep]
+    settings: { non_interactive: true }
+    overrides:
+      deep:
+        env: { ONLY_INNER: inner, SHARED: inner }
+        non_interactive: true
+        after_always: true
+  middle:
+    steps: [{ workflow: inner }]
+    overrides:
+      deep:
+        env: { ONLY_MIDDLE: middle, SHARED: middle }
+        after_always: false
+  outer:
+    steps: [{ workflow: middle }]
+    overrides:
+      deep:
+        env: { SHARED: outer }
+        non_interactive: false
 "#,
         );
 
         let resolved = resolve_workflow(&config, "outer").unwrap();
-        let forced = resolved.forced_steps();
-        assert!(!forced.contains("outer-step"));
-        assert!(forced.contains("inner-step"));
+        let deep = &resolved.step_overrides_map()["deep"];
+
+        assert_eq!(
+            deep.env,
+            HashMap::from(
+                [
+                    ("ONLY_INNER", "inner"),
+                    ("ONLY_MIDDLE", "middle"),
+                    ("SHARED", "outer"),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+            )
+        );
+        assert_eq!(deep.after_always, Some(false));
+        assert!(!resolved.step_non_interactive("deep"));
+        assert!(resolve_workflow(&config, "middle")
+            .unwrap()
+            .step_non_interactive("deep"));
+    }
+
+    #[test]
+    fn settings_of_a_middle_workflow_reach_neither_the_outer_nor_the_inner_steps() {
+        let config = parse(
+            r#"
+steps:
+  outer-step: { command: "true" }
+  middle-step: { command: "true" }
+  inner-step: { command: "true" }
+workflows:
+  inner:
+    steps: [inner-step]
+  middle:
+    steps: [{ workflow: inner }, middle-step]
+    settings: { non_interactive: true, after_always: true }
+    auto_run_steps: false
+    force_all: true
+  outer:
+    steps: [{ workflow: middle }, outer-step]
+"#,
+        );
+
+        let resolved = resolve_workflow(&config, "outer").unwrap();
+        let settings = |name: &str| {
+            let step = resolved.steps.iter().find(|step| step.name == name);
+            let step = step.unwrap();
+            (
+                step.non_interactive,
+                step.after_always_default,
+                step.step_override.as_ref().and_then(|set| set.auto_run),
+                step.forced,
+            )
+        };
+
+        assert_eq!(settings("outer-step"), (false, None, None, false));
+        assert_eq!(
+            settings("middle-step"),
+            (true, Some(true), Some(false), true)
+        );
+        assert_eq!(settings("inner-step"), (false, None, None, false));
+    }
+
+    #[test]
+    fn overrides_and_force_come_from_the_first_path_to_a_shared_workflow() {
+        for (first, second) in [("left", "right"), ("right", "left")] {
+            let config = parse(&format!(
+                r#"
+steps:
+  shared-a: {{ command: "true" }}
+  shared-b: {{ command: "true" }}
+workflows:
+  common:
+    steps: [shared-a, shared-b]
+  left:
+    steps: [{{ workflow: common }}]
+    force: [shared-a]
+    overrides:
+      shared-a: {{ env: {{ SIDE: left }}, non_interactive: true }}
+  right:
+    steps: [{{ workflow: common }}]
+    force: [shared-b]
+    overrides:
+      shared-a: {{ env: {{ SIDE: right, ONLY_RIGHT: right }} }}
+  outer:
+    steps: [{{ workflow: {first} }}, {{ workflow: {second} }}]
+"#
+            ));
+
+            let resolved = resolve_workflow(&config, "outer").unwrap();
+            let forced = if first == "left" {
+                "shared-a"
+            } else {
+                "shared-b"
+            };
+            assert_eq!(resolved.forced_steps(), HashSet::from([forced.to_string()]));
+            assert_eq!(
+                resolved.step_overrides_map()["shared-a"].env,
+                config.workflows[first].overrides["shared-a"].env
+            );
+            assert_eq!(resolved.step_non_interactive("shared-a"), first == "left");
+        }
+    }
+
+    #[test]
+    fn env_and_non_interactive_overrides_are_not_empty() {
+        let env = StepOverride {
+            env: HashMap::from([("NAME".to_string(), "value".to_string())]),
+            ..Default::default()
+        };
+        let asks = StepOverride {
+            non_interactive: Some(false),
+            ..Default::default()
+        };
+
+        assert!(!is_empty_override(&env));
+        assert!(!is_empty_override(&asks));
     }
 
     #[test]
@@ -1086,7 +1308,7 @@ workflows:
     }
 
     #[test]
-    fn resolve_workflow_propagates_after_always_defaults_and_overrides_across_includes() {
+    fn after_always_setting_applies_only_to_the_steps_a_workflow_writes() {
         let config = parse(
             r#"
 steps:
@@ -1108,6 +1330,7 @@ workflows:
   outer_overrides:
     steps:
       - workflow: inner
+      - step-c
     settings:
       after_always: false
     overrides:
@@ -1126,7 +1349,8 @@ workflows:
         );
 
         let overridden = resolve_workflow(&config, "outer_overrides").unwrap();
-        assert_eq!(overridden.step_after_always_default("step-a"), Some(false));
+        assert_eq!(overridden.step_after_always_default("step-a"), Some(true));
+        assert_eq!(overridden.step_after_always_default("step-c"), Some(false));
         assert_eq!(
             overridden.step_overrides_map()["step-b"].after_always,
             Some(false)
@@ -1211,9 +1435,7 @@ workflows:
       - workflow: inner
     overrides:
       test:
-        requires_passed:
-          steps: [lint, review]
-          hard: false
+        requires_passed: [lint, review]
         reuse_recorded_result: true
 "#,
         );
@@ -1221,20 +1443,17 @@ workflows:
         let inherited = resolve_workflow(&config, "outer_inherits").unwrap();
         let inherited_map = inherited.step_overrides_map();
         assert_eq!(
-            inherited_map["test"]
-                .requires_passed
-                .as_ref()
-                .unwrap()
-                .steps(),
-            &["lint".to_string()]
+            inherited_map["test"].requires_passed,
+            Some(vec!["lint".to_string()])
         );
         assert_eq!(inherited_map["test"].reuse_recorded_result, Some(false));
 
         let overridden = resolve_workflow(&config, "outer_overrides").unwrap();
         let overridden_map = overridden.step_overrides_map();
-        let rp = overridden_map["test"].requires_passed.as_ref().unwrap();
-        assert_eq!(rp.steps(), &["lint".to_string(), "review".to_string()]);
-        assert!(!rp.is_hard());
+        assert_eq!(
+            overridden_map["test"].requires_passed,
+            Some(vec!["lint".to_string(), "review".to_string()])
+        );
         assert_eq!(overridden_map["test"].reuse_recorded_result, Some(true));
     }
 

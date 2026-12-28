@@ -36,6 +36,7 @@
 //! 6. Local overrides (`.bivvy/config.local.yml`)
 
 pub mod address_refusal;
+pub mod change_checks;
 pub mod connect_guard;
 pub mod discovery;
 pub mod entry_origin;
@@ -50,6 +51,7 @@ pub mod redirect_guard;
 pub mod remote;
 pub mod remote_sources;
 pub mod remote_trust;
+pub mod requires_passed;
 pub mod run_slots;
 pub mod schema;
 pub mod scripts;
@@ -60,6 +62,8 @@ pub mod validator;
 pub mod vars;
 pub mod workflow_resolver;
 
+pub use change_checks::collect_change_check_errors;
+pub use requires_passed::collect_requires_passed_validation_errors;
 pub use run_slots::{
     parse_wait_timeout, ByteSize, DiskFloorConfig, LoadLimitConfig, ResourceLimitAction,
     RunSlotsSettings, SlotWeight, SlotWeightKeyword,
@@ -74,14 +78,11 @@ pub use schema::{
     WorkflowStepEntry,
 };
 pub use state::{
-    collect_requires_passed_validation_errors, collect_state_validation_errors,
-    has_configured_input_files, has_configured_requires_passed,
-    has_configured_reuse_recorded_result, validate_input_pattern, RequiresPassedConfig,
-    RequiresPassedSpec, ResolvedRequiresPassed, ResultKeyConfig, StateMode, StateSettings,
-    StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
+    collect_state_validation_errors, validate_input_pattern, ResultKeyConfig, StateMode,
+    StateSettings, StateValidationIssue, DEFAULT_MAX_TREE_ENTRIES,
 };
 pub use step_result_key::{
-    collect_result_key_validation_errors, has_configured_result_key, StepResultKeyConfig,
+    collect_ignored_input_files_warnings, collect_result_key_validation_errors, StepResultKeyConfig,
 };
 
 pub use workflow_resolver::{

@@ -1,5 +1,5 @@
 name: apt-install
-description: "Install system packages using APT"
+description: "Install system packages using APT. Runs whenever the list of installed packages changes, so it can ask for your password. After an install that changed the list, the next run installs once more"
 category: system
 version: "1.0.0"
 platforms: [linux]
@@ -10,7 +10,10 @@ step:
   title: "Install system packages"
   description: "Install packages using APT package manager"
   command: "sudo apt-get install -y"
-
+  result_key:
+    files: false
+    commands:
+      - dpkg-query -W
 
 environment_impact:
   note: "System packages are installed globally"

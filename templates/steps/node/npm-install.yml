@@ -14,15 +14,18 @@ step:
     - node
   env:
     NODE_ENV: development
+  input_files:
+    - "**/package.json"
+    - "package-lock.json"
+    - "npm-shrinkwrap.json"
+    - ".npmrc"
+    - "!**/node_modules/**"
   checks:
     - type: presence
       target: node_modules
+      kind: file
     - type: change
-      target: package.json
-      on_change: proceed
-    - type: change
-      target: "package-lock.json"
-      on_change: proceed
+      target: "."
 
 environment_impact:
   path_additions:

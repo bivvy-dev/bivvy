@@ -7,12 +7,12 @@ platforms: [macos, linux]
 step:
   title: "Install Ruby"
   description: "Install the project's Ruby version using mise"
-  command: "mise install ruby"
+  command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=ruby mise install ruby"
   requires:
     - mise
   check:
     type: execution
-    command: "mise where ruby"
+    command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=ruby mise where ruby"
     validation: success
 
 environment_impact:

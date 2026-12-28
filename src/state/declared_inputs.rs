@@ -1,11 +1,9 @@
 //! Inputs a single step declares for its own tree-keyed result key.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::config::interpolation::{interpolate_if_needed, InterpolationContext};
@@ -13,7 +11,8 @@ use crate::config::StepResultKeyConfig;
 use crate::steps::executor::build_step_env_lenient;
 use crate::steps::ResolvedStep;
 
-use super::tree_results::{hash_bytes, hash_field, hash_len, key_command_output, StepScopeData};
+use super::hashing::{hash_bytes, hash_field, hash_len};
+use super::key_inputs::key_command_output;
 
 /// One step's `result_key`, bound to the layers that make up the step's environment.
 ///
@@ -29,10 +28,20 @@ pub struct DeclaredKeyInputs {
     process_env: HashMap<String, String>,
 }
 
+/// A key command as written in the config and as it runs.
 #[derive(Clone)]
-struct DeclaredCommand {
+pub(super) struct DeclaredCommand {
     configured: String,
     interpolated: String,
+}
+
+impl DeclaredCommand {
+    pub(super) fn new(configured: &str, interpolation: &InterpolationContext) -> Self {
+        Self {
+            configured: configured.to_string(),
+            interpolated: interpolate_if_needed(configured, interpolation),
+        }
+    }
 }
 
 impl fmt::Debug for DeclaredKeyInputs {
@@ -60,10 +69,7 @@ impl DeclaredKeyInputs {
             commands: config
                 .commands
                 .iter()
-                .map(|command| DeclaredCommand {
-                    configured: command.clone(),
-                    interpolated: interpolate_if_needed(command, &step_interpolation),
-                })
+                .map(|command| DeclaredCommand::new(command, &step_interpolation))
                 .collect(),
             files: config.files,
             step: step.clone(),
@@ -77,11 +83,21 @@ impl DeclaredKeyInputs {
         self.files
     }
 
+    pub(super) fn runs_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
     /// Hash the current value of every declared input, running each declared
     /// command in `project_root` with the step's environment.
     ///
     /// Returns `None` if a command cannot run or exits non-zero.
     pub fn fingerprint(&self, project_root: &Path) -> Option<String> {
+        self.try_fingerprint(project_root).ok()
+    }
+
+    /// Hash the same values as [`Self::fingerprint`], or return why they can't be read.
+    /// The reason names a command as it is written in the config.
+    pub(super) fn try_fingerprint(&self, project_root: &Path) -> Result<String, String> {
         let step_env = build_step_env_lenient(
             &self.step,
             project_root,
@@ -95,22 +111,42 @@ impl DeclaredKeyInputs {
             Some(if self.files { "true" } else { "false" }),
         );
         hash_env_values(&mut hasher, &self.env_names, &step_env);
-        hash_len(&mut hasher, b"commands", self.commands.len());
-        for command in &self.commands {
-            let output = key_command_output(
-                &command.interpolated,
-                &command.configured,
-                project_root,
-                &step_env,
-            )?;
-            hash_field(&mut hasher, b"command", Some(&command.interpolated));
-            hash_bytes(&mut hasher, b"output", &output);
-        }
-        Some(hex::encode(hasher.finalize()))
+        hash_key_commands(&mut hasher, &self.commands, project_root, &step_env)?;
+        Ok(hex::encode(hasher.finalize()))
     }
 }
 
-fn hash_env_values(hasher: &mut Sha256, names: &[String], step_env: &HashMap<String, String>) {
+pub(super) fn hash_key_commands(
+    hasher: &mut Sha256,
+    commands: &[DeclaredCommand],
+    project_root: &Path,
+    step_env: &HashMap<String, String>,
+) -> Result<(), String> {
+    hash_len(hasher, b"commands", commands.len());
+    for command in commands {
+        let output = key_command_output(
+            &command.interpolated,
+            &command.configured,
+            project_root,
+            step_env,
+        )
+        .ok_or_else(|| {
+            format!(
+                "key command '{}' failed; fix the command so earlier results can be compared",
+                command.configured
+            )
+        })?;
+        hash_field(hasher, b"command", Some(&command.interpolated));
+        hash_bytes(hasher, b"output", &output);
+    }
+    Ok(())
+}
+
+pub(super) fn hash_env_values(
+    hasher: &mut Sha256,
+    names: &[String],
+    step_env: &HashMap<String, String>,
+) {
     let mut sorted_names: Vec<&str> = names.iter().map(String::as_str).collect();
     sorted_names.sort_unstable();
     sorted_names.dedup();
@@ -122,47 +158,11 @@ fn hash_env_values(hasher: &mut Sha256, names: &[String], step_env: &HashMap<Str
     }
 }
 
-/// Keep only the `max_scopes` most recently used declared-input scopes that
-/// differ from `touched_scope_id` in nothing but their declared inputs.
-pub(super) fn prune_declared_input_scopes(
-    scopes: &mut HashMap<String, StepScopeData>,
-    touched_scope_id: &str,
-    max_scopes: usize,
-) {
-    let Some(touched) = scopes.get(touched_scope_id) else {
-        return;
-    };
-    if touched.key.declared_inputs_hash.is_none() {
-        return;
-    }
-    let shared_key = touched.key.without_declared_inputs();
-
-    let mut siblings: Vec<(String, Option<DateTime<Utc>>)> = scopes
-        .iter()
-        .filter(|(_, scope)| {
-            scope.key.declared_inputs_hash.is_some()
-                && scope.key.without_declared_inputs() == shared_key
-        })
-        .map(|(id, scope)| (id.clone(), last_recorded_at(scope)))
-        .collect();
-    siblings.sort_by_key(|(id, recorded_at)| Reverse((*recorded_at, id.clone())));
-
-    for (id, _) in siblings.into_iter().skip(max_scopes) {
-        scopes.remove(&id);
-    }
-}
-
-fn last_recorded_at(scope: &StepScopeData) -> Option<DateTime<Utc>> {
-    scope.trees.values().map(|entry| entry.recorded_at).max()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::StepConfig;
-    use crate::state::tree_results::{StepResultKey, TreeResultStore};
     use std::fs;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     fn review_step(config_yaml: &str) -> ResolvedStep {
@@ -253,37 +253,5 @@ mod tests {
         assert_eq!(first, fingerprint());
         fs::write(&diff_file, "[review]\nlevel = strict\n").unwrap();
         assert_ne!(first, fingerprint());
-    }
-
-    #[test]
-    fn saving_keeps_only_the_most_recent_declared_input_scopes_per_step() {
-        let temp = TempDir::new().unwrap();
-        let mut store = TreeResultStore::load(temp.path().join("results.json"));
-        let key_for = |step: &str, declared: Option<&str>| StepResultKey {
-            step: step.to_string(),
-            platform: None,
-            settings_hash: None,
-            environment: None,
-            workflow: None,
-            declared_inputs_hash: declared.map(str::to_string),
-        };
-        let mut record = |key: &StepResultKey| {
-            store.record_pass(key, "tree".to_string(), Duration::ZERO, Some(0), None);
-            store.save(2).unwrap();
-            std::thread::sleep(Duration::from_millis(2));
-        };
-
-        record(&key_for("review", None));
-        record(&key_for("audit", Some("oldest")));
-        for declared in ["oldest", "middle", "newest"] {
-            record(&key_for("review", Some(declared)));
-        }
-
-        let is_recorded = |key: StepResultKey| store.tree_entry(&key, "tree").is_some();
-        assert!(!is_recorded(key_for("review", Some("oldest"))));
-        assert!(is_recorded(key_for("review", Some("middle"))));
-        assert!(is_recorded(key_for("review", Some("newest"))));
-        assert!(is_recorded(key_for("review", None)));
-        assert!(is_recorded(key_for("audit", Some("oldest"))));
     }
 }

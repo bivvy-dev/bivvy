@@ -1,5 +1,5 @@
 name: remix-build
-description: "Set up a Remix application"
+description: "Set up a Remix application. Skipped while build/index.js exists and no project file changed. If you replace the command, set checks for its output too"
 category: node
 version: "1.0.0"
 platforms: [macos, linux, windows]
@@ -12,18 +12,15 @@ step:
   command: "npx remix build"
   requires:
     - node
+  input_files:
+    - "!build/**"
+    - "!public/build/**"
   checks:
     - type: presence
-      target: build
+      target: build/index.js
+      kind: file
     - type: change
-      target: remix.config.js
-      on_change: proceed
-    - type: change
-      target: remix.config.ts
-      on_change: proceed
-    - type: change
-      target: app/root.tsx
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Generates server and client build output"

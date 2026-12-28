@@ -65,9 +65,7 @@ impl AddCommand {
     fn format_step_block(step_name: &str, template_name: &str, template: &Template) -> String {
         let mut block = format!("  {}:\n    template: {}\n", step_name, template_name);
 
-        if let Some(ref cmd) = template.step.command {
-            block.push_str(&format!("    # command: {}\n", cmd));
-        }
+        block.push_str(&template.config_comments());
 
         block
     }
@@ -742,5 +740,16 @@ workflows:
         mock.assert_calls(0);
         let unchanged = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
         assert!(!unchanged.contains("company-bootstrap"));
+    }
+
+    #[test]
+    fn step_block_shows_the_inputs_the_step_has_to_set() {
+        let templates = crate::registry::BuiltinLoader::new().unwrap();
+        let block =
+            |name: &str| AddCommand::format_step_block(name, name, templates.get(name).unwrap());
+
+        assert!(block("turbo-build")
+            .ends_with("    # Needed, with your own value: inputs: { output: apps/web/dist }\n"));
+        assert!(!block("cargo-build").contains("inputs"));
     }
 }

@@ -54,9 +54,6 @@ impl fmt::Display for TerminationReason {
 /// `/dev/tty` is unavailable (non-TTY, CI, piped environments).
 #[cfg(unix)]
 pub(crate) fn claim_foreground() {
-    // SAFETY: libc calls to open/close /dev/tty and set the foreground
-    // process group. SIGTTOU is already ignored (main.rs) so tcsetpgrp
-    // won't suspend us even if we're currently backgrounded.
     unsafe {
         let tty_fd = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR);
         if tty_fd >= 0 {
@@ -71,7 +68,6 @@ pub(crate) fn claim_foreground() {
 #[cfg(unix)]
 pub(crate) fn drain_input() {
     use std::io::Read;
-    // Set stdin to non-blocking, read and discard, restore blocking
     unsafe {
         let fd = libc::STDIN_FILENO;
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -318,8 +314,21 @@ pub fn execute(command: &str, options: &CommandOptions) -> Result<CommandResult>
 /// Stdin is redirected from `/dev/null` - check commands should not
 /// interact with the terminal.
 pub fn execute_check(command: &str, cwd: Option<&Path>) -> bool {
+    execute_check_with_path(command, cwd, None)
+}
+
+/// Execute a check command like [`execute_check`], with `search_path` as its PATH.
+pub fn execute_check_with_path(
+    command: &str,
+    cwd: Option<&Path>,
+    search_path: Option<&str>,
+) -> bool {
     let options = CommandOptions {
         cwd: cwd.map(|p| p.to_path_buf()),
+        env: search_path
+            .map(|path| ("PATH".to_string(), path.to_string()))
+            .into_iter()
+            .collect(),
         capture_stdout: true,
         capture_stderr: true,
         stdin_null: true,

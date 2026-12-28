@@ -983,7 +983,7 @@ workflows:
 }
 
 #[test]
-fn change_check_snapshots_stay_isolated_per_worktree_in_tree_mode() {
+fn change_check_without_a_baseline_reuses_a_pass_from_another_worktree() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let main_repo = temp.path().join("repo-main");
@@ -1063,15 +1063,15 @@ workflows:
     let json_wt_b = parse_json_stdout(&out_wt_b);
     assert_eq!(
         find_step(&json_wt_b, "install-deps")["ran"],
-        true,
-        "change check baseline must remain scoped to each worktree even on an identical tree"
+        false,
+        "a pass for the same inputs counts when the change check has no baseline"
     );
     assert_eq!(
         find_step(&json_wt_b, "rust-tests")["ran"],
         false,
         "tree-keyed step with unchanged inputs must still be reused"
     );
-    assert_eq!(read_run_count(&install_count), 2);
+    assert_eq!(read_run_count(&install_count), 1);
     assert_eq!(read_run_count(&tests_count), 1);
 
     let out_wt_b_rerun = bivvy_cmd(&wt_b, &home)
@@ -1082,8 +1082,23 @@ workflows:
     let json_wt_b_rerun = parse_json_stdout(&out_wt_b_rerun);
     assert_eq!(find_step(&json_wt_b_rerun, "install-deps")["ran"], false);
     assert_eq!(find_step(&json_wt_b_rerun, "rust-tests")["ran"], false);
-    assert_eq!(read_run_count(&install_count), 2);
+    assert_eq!(read_run_count(&install_count), 1);
     assert_eq!(read_run_count(&tests_count), 1);
+
+    fs::write(wt_b.join("Cargo.toml"), "[package]\nname = \"changed\"\n").unwrap();
+    let (changed_code, changed) = run_json(&wt_b, &home, &[]);
+    assert_eq!(changed_code, Some(0));
+    assert_eq!(find_step(&changed, "install-deps")["ran"], true);
+    assert_eq!(read_run_count(&install_count), 2);
+
+    let (main_code, main) = run_json(&main_repo, &home, &[]);
+    assert_eq!(main_code, Some(0));
+    assert_eq!(
+        find_step(&main, "install-deps")["ran"],
+        false,
+        "a run in another worktree must not move this worktree's change baseline"
+    );
+    assert_eq!(read_run_count(&install_count), 2);
 }
 
 #[test]
@@ -1396,19 +1411,15 @@ workflows:
 
 #[cfg(unix)]
 #[test]
-fn cli_mid_run_non_input_edit_records_starting_tree_only_and_sets_baseline() {
+fn cli_mid_run_non_input_edit_still_records_a_pass() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
-    let wt_feat = temp.path().join("wt-feat");
-    let counts = temp.path().join("counts");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&counts).unwrap();
-
-    let run_count = counts.join("runs.log");
+    let run_count = temp.path().join("runs.log");
     let started_flag = temp.path().join("started");
     let release_flag = temp.path().join("release");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
 
     let config = format!(
         r#"
@@ -1431,134 +1442,20 @@ workflows:
     );
     init_tree_repo(&repo, &home, &config);
 
-    let main_starting_tree = run_git(&repo, &home, &["rev-parse", "HEAD^{tree}"]);
-
     let child = spawn_bivvy_run(&repo, &home, &["run", "--non-interactive", "--json"]);
-    wait_until(Duration::from_secs(10), "main step start marker", || {
+    wait_until(Duration::from_secs(10), "step start marker", || {
         started_flag.exists()
     });
     fs::write(repo.join("docs/guide.md"), "# Guide edited mid-run\n").unwrap();
     fs::write(&release_flag, "go\n").unwrap();
+    let first_out = child.wait_with_output().unwrap();
+    assert_eq!(first_out.status.code(), Some(0));
 
-    let main_out = child.wait_with_output().unwrap();
-    assert_eq!(main_out.status.code(), Some(0));
-    assert_eq!(
-        find_step(&parse_json_stdout(&main_out), "verify")["ran"],
-        true
-    );
+    let (second_code, second) = run_json(&repo, &home, &[]);
 
-    let main_after_tree = bivvy::state::git_tree::capture_worktree_tree(&repo).unwrap();
-    assert_ne!(main_after_tree, main_starting_tree);
-
-    let repos_dir = home.join(".bivvy").join("repos");
-    let results_path = fs::read_dir(&repos_dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|entry| entry.path().join("results.json")))
-        .find(|p| p.exists())
-        .expect("results.json must exist in repo state dir");
-
-    let read_scope = || -> serde_json::Value {
-        let raw = fs::read_to_string(&results_path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        parsed["scopes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()
-            .clone()
-    };
-
-    let scope_after_main = read_scope();
-    assert_eq!(
-        scope_after_main["baseline"]["tree"].as_str(),
-        Some(main_starting_tree.as_str()),
-        "clean main starting tree must become shared baseline even after mid-run non-input edit"
-    );
-    assert_eq!(
-        scope_after_main["trees"][&main_starting_tree]["outcome"].as_str(),
-        Some("passed")
-    );
-    assert!(
-        scope_after_main["trees"].get(&main_after_tree).is_none(),
-        "post-run edited tree must not be recorded in exact-tree results"
-    );
-
-    run_git(
-        &repo,
-        &home,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat",
-            wt_feat.to_str().unwrap(),
-            "main",
-        ],
-    );
-    fs::write(wt_feat.join("src/lib.rs"), "pub fn feat_v1() {}\n").unwrap();
-    let feat_starting_tree = bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap();
-
-    fs::remove_file(&started_flag).unwrap();
-    fs::remove_file(&release_flag).unwrap();
-
-    let feat_child = spawn_bivvy_run(&wt_feat, &home, &["run", "--non-interactive", "--json"]);
-    wait_until(Duration::from_secs(10), "feat step start marker", || {
-        started_flag.exists()
-    });
-    fs::write(
-        wt_feat.join("docs/guide.md"),
-        "# Feat guide edited mid-run\n",
-    )
-    .unwrap();
-    fs::write(&release_flag, "go\n").unwrap();
-
-    let feat_out = feat_child.wait_with_output().unwrap();
-    assert_eq!(feat_out.status.code(), Some(0));
-    assert_eq!(
-        find_step(&parse_json_stdout(&feat_out), "verify")["ran"],
-        true
-    );
-
-    let feat_after_tree = bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap();
-    assert_ne!(feat_after_tree, feat_starting_tree);
-
-    let scope_after_feat = read_scope();
-    assert_eq!(
-        scope_after_feat["trees"][&feat_starting_tree]["outcome"].as_str(),
-        Some("passed")
-    );
-    assert!(
-        scope_after_feat["trees"].get(&feat_after_tree).is_none(),
-        "feature branch edited tree must not be recorded as passed"
-    );
-
-    let feat_rerun_out = bivvy_cmd(&wt_feat, &home)
-        .args(["run", "--non-interactive", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(feat_rerun_out.status.code(), Some(0));
-    assert_eq!(
-        find_step(&parse_json_stdout(&feat_rerun_out), "verify")["ran"],
-        true,
-        "edited feature tree must re-run because only the starting tree was recorded"
-    );
-
-    fs::write(wt_feat.join("docs/guide.md"), "# Guide v1\n").unwrap();
-    assert_eq!(
-        bivvy::state::git_tree::capture_worktree_tree(&wt_feat).unwrap(),
-        feat_starting_tree
-    );
-    let feat_reverted_out = bivvy_cmd(&wt_feat, &home)
-        .args(["run", "--non-interactive", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(feat_reverted_out.status.code(), Some(0));
-    assert_eq!(
-        find_step(&parse_json_stdout(&feat_reverted_out), "verify")["ran"],
-        false,
-        "reverting to starting feature tree must reuse the recorded starting-tree pass"
-    );
+    assert_eq!(second_code, Some(0));
+    assert_eq!(find_step(&second, "verify")["ran"], false);
+    assert_eq!(read_run_count(&run_count), 1);
 }
 
 fn run_json(repo: &Path, home: &Path, extra_args: &[&str]) -> (Option<i32>, serde_json::Value) {
@@ -1722,7 +1619,7 @@ workflows:
 }
 
 #[test]
-fn fresh_in_folder_mode_still_skips_steps_inside_rerun_window() {
+fn fresh_in_folder_mode_reruns_steps_inside_rerun_window() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -1752,6 +1649,6 @@ workflows:
 
     let (fresh_code, fresh) = run_json(&repo, &home, &["--fresh"]);
     assert_eq!(fresh_code, Some(0));
-    assert_eq!(find_step(&fresh, "build")["ran"], false);
-    assert_eq!(read_run_count(&run_count), 1);
+    assert_eq!(find_step(&fresh, "build")["ran"], true);
+    assert_eq!(read_run_count(&run_count), 2);
 }

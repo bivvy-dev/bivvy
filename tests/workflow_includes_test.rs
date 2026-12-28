@@ -61,7 +61,6 @@ workflows:
     let gate_lines: Vec<&str> = gate_log.lines().collect();
     assert_eq!(gate_lines, vec!["fmt", "test-core", "test-cli", "lint"]);
 
-    // Included workflow remains runnable on its own.
     fs::remove_file(project.path().join("run.log")).unwrap();
     bivvy_cmd(project.path(), home.path())
         .args([
@@ -117,7 +116,6 @@ workflows:
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines, vec!["step-4", "step-3", "step-2", "step-1"]);
 
-    // Skipping an included workflow step cascades across the unified graph.
     fs::remove_file(project.path().join("order.log")).unwrap();
     bivvy_cmd(project.path(), home.path())
         .args([
@@ -179,7 +177,7 @@ workflows:
 }
 
 #[test]
-fn run_enforces_env_and_force_precedence_and_scoping() {
+fn run_keeps_the_env_and_force_settings_of_each_workflow() {
     let (project, home) = setup_project(
         r#"
 app_name: precedence-demo
@@ -224,13 +222,10 @@ workflows:
         .assert()
         .success();
 
-    // outer-step's presence check passed and outer did not set force_all, so it did not run.
     assert!(!project.path().join("outer.env").exists());
-    // inner-step ran because inner has force_all: true, and got outer's SHARED + inner's INNER_VAR.
     let inner_env = fs::read_to_string(project.path().join("inner.env")).unwrap();
-    assert_eq!(inner_env.trim(), "global|inner_env|outer_env|outer_env");
+    assert_eq!(inner_env.trim(), "global|inner_env|inner_env|");
 
-    // Re-running with --force-all executes outer-step without leaking INNER_VAR into it.
     bivvy_cmd(project.path(), home.path())
         .args(["run", "--non-interactive", "--force-all", "-w", "outer"])
         .assert()
@@ -351,13 +346,11 @@ workflows:
 "#,
     );
 
-    // Run once so status reflects completed steps.
     bivvy_cmd(project.path(), home.path())
         .args(["run", "--non-interactive", "-w", "commit-gate"])
         .assert()
         .success();
 
-    // bivvy list (human)
     let list_text = bivvy_cmd(project.path(), home.path())
         .args(["list"])
         .output()
@@ -370,7 +363,6 @@ workflows:
     );
     assert!(list_stdout.contains("workflow: common"), "{list_stdout}");
 
-    // bivvy list --json
     let list_json_out = bivvy_cmd(project.path(), home.path())
         .args(["list", "--json"])
         .output()
@@ -388,7 +380,6 @@ workflows:
     assert_eq!(gate["includes"][0]["includes"][0]["name"], "common");
     assert_eq!(gate["includes"][0]["includes"][0]["steps"][0], "build");
 
-    // bivvy status commit-gate (human)
     let status_wf_out = bivvy_cmd(project.path(), home.path())
         .args(["status", "commit-gate"])
         .output()
@@ -408,7 +399,6 @@ workflows:
         "{status_wf_stdout}"
     );
 
-    // bivvy status commit-gate --json
     let status_wf_json_out = bivvy_cmd(project.path(), home.path())
         .args(["status", "commit-gate", "--json"])
         .output()
@@ -434,7 +424,6 @@ workflows:
         "success"
     );
 
-    // bivvy status --json (no workflow argument)
     let status_all_json_out = bivvy_cmd(project.path(), home.path())
         .args(["status", "--json"])
         .output()
@@ -458,8 +447,9 @@ fn split_workflow_files_can_include_each_other() {
 description: "Rust tests"
 steps:
   test-core:
-    command: "printf 'test-core\n' >> split.log"
+    command: "printf 'test-core %s\n' \"$BIVVY_TEST_LEVEL\" >> split.log"
 workflow:
+  env: { BIVVY_TEST_LEVEL: rust-tests }
   steps:
     - test-core
 "#,
@@ -472,8 +462,9 @@ workflow:
 description: "Commit gate"
 steps:
   fmt:
-    command: "printf 'fmt\n' >> split.log"
+    command: "printf 'fmt %s\n' \"$BIVVY_TEST_LEVEL\" >> split.log"
 workflow:
+  env: { BIVVY_TEST_LEVEL: commit-gate }
   steps:
     - fmt
     - workflow: rust-tests
@@ -493,5 +484,5 @@ workflow:
 
     let log = fs::read_to_string(project.path().join("split.log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines, vec!["fmt", "test-core"]);
+    assert_eq!(lines, vec!["fmt commit-gate", "test-core rust-tests"]);
 }

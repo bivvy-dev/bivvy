@@ -2,25 +2,15 @@ name: docker-install
 description: "Install Docker"
 category: install
 version: "1.0.0"
-platforms: [macos, linux, windows]
+platforms: [linux]
 
 step:
   title: "Install Docker"
-  description: "Install Docker Desktop or Docker Engine"
-  command: |
-    if [ "$(uname)" = "Darwin" ]; then
-      echo "Download Docker Desktop from https://www.docker.com/products/docker-desktop/"
-      echo "Docker Desktop must be installed manually on macOS."
-      exit 1
-    elif command -v apt-get > /dev/null 2>&1; then
-      curl -fsSL https://get.docker.com | sh
-    else
-      echo "Visit https://docs.docker.com/engine/install/ for installation instructions."
-      exit 1
-    fi
+  description: "Install Docker Engine"
+  command: 'script="$(curl -fsSL https://get.docker.com)" && sh -c "$script"'
   check:
     type: execution
-    command: "docker info"
+    command: "docker --version"
     validation: success
 
 environment_impact:

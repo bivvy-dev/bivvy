@@ -26,6 +26,21 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     BUILD="${build_dir}"
     ISSUES=0
 
@@ -35,9 +50,7 @@ step:
     fi
 
     echo "=== Java Artifact Audit: $BUILD ==="
-
-    # Find JAR/WAR files
-    ARCHIVES=$(find "$BUILD" -maxdepth 2 -type f \( -name "*.jar" -o -name "*.war" -o -name "*.ear" \) ! -name "*-sources.jar" ! -name "*-javadoc.jar" 2>/dev/null || true)
+    ARCHIVES=$(find "$BUILD" -maxdepth 2 -type f \( -name "*.jar" -o -name "*.war" -o -name "*.ear" \) ! -name "*-sources.jar" ! -name "*-javadoc.jar")
 
     if [ -z "$ARCHIVES" ]; then
       echo "No JAR/WAR/EAR files found — nothing to audit."
@@ -47,55 +60,47 @@ step:
     while IFS= read -r ARCHIVE; do
       echo "--- Auditing: $(basename "$ARCHIVE") ---"
 
-      CONTENTS=$(jar tf "$ARCHIVE" 2>/dev/null || unzip -l "$ARCHIVE" 2>/dev/null || echo "")
-
-      # 1. Check for Java source files in artifact
-      if echo "$CONTENTS" | grep -qE '\.java$'; then
+      if command -v jar > /dev/null 2>&1; then
+        CONTENTS=$(jar tf "$ARCHIVE")
+      else
+        CONTENTS=$(unzip -Z1 "$ARCHIVE")
+      fi
+      if has -E '\.java$' <<< "$CONTENTS"; then
         echo "FAIL: Archive contains .java source files"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No source files in archive"
       fi
-
-      # 2. Check for .env or secrets files
-      if echo "$CONTENTS" | grep -qE '\.env$|credentials|secrets\.properties'; then
+      if has -E '\.env$|credentials|secrets\.properties' <<< "$CONTENTS"; then
         echo "FAIL: Archive contains potential secrets files"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No secrets files in archive"
       fi
-
-      # 3. Check for debug compilation (line number table present)
-      if command -v javap &>/dev/null; then
-        SAMPLE_CLASS=$(echo "$CONTENTS" | grep -m1 '\.class$' | sed 's/\.class$//' | tr '/' '.' || true)
-        if [ -n "$SAMPLE_CLASS" ]; then
-          if jar xf "$ARCHIVE" "$(echo "$CONTENTS" | grep -m1 '\.class$')" -C /tmp 2>/dev/null; then
-            if javap -v "/tmp/$(echo "$CONTENTS" | grep -m1 '\.class$')" 2>/dev/null | grep -q "LocalVariableTable"; then
-              echo "WARN: Classes compiled with full debug info (variable names visible)"
-            fi
-            rm -f "/tmp/$(echo "$CONTENTS" | grep -m1 '\.class$')" 2>/dev/null
-          fi
+      CLASSES=$(list '\.class$' <<< "$CONTENTS")
+      if [ -n "$CLASSES" ] && command -v javap > /dev/null 2>&1; then
+        SAMPLE_CLASS=$(sed -n '1s/\.class$//p' <<< "$CLASSES" | tr '/' '.')
+        CLASS_INFO=$(javap -v -classpath "$ARCHIVE" "$SAMPLE_CLASS" 2> /dev/null || true)
+        if has "LocalVariableTable" <<< "$CLASS_INFO"; then
+          echo "WARN: Classes compiled with full debug info (variable names visible)"
         fi
       fi
-
-      # 4. Check for .git directory
-      if echo "$CONTENTS" | grep -q '\.git/'; then
+      if has '\.git/' <<< "$CONTENTS"; then
         echo "FAIL: Archive contains .git directory"
         ISSUES=$((ISSUES + 1))
       fi
-
-      # 5. Check for application config with hardcoded secrets
-      if echo "$CONTENTS" | grep -qE 'application\.(properties|yml|yaml)$'; then
-        TEMP_DIR=$(mktemp -d)
-        CONFIG_FILE=$(echo "$CONTENTS" | grep -m1 -E 'application\.(properties|yml|yaml)$')
-        if unzip -p "$ARCHIVE" "$CONFIG_FILE" 2>/dev/null | grep -iqE '(password|secret|token|api.?key)\s*[=:]\s*[^$\{]'; then
-          echo "FAIL: Application config may contain hardcoded secrets"
-          ISSUES=$((ISSUES + 1))
-        else
-          echo "PASS: No hardcoded secrets in application config"
+      CONFIG_FILES=$(list -E 'application\.(properties|yml|yaml)$' <<< "$CONTENTS")
+      while IFS= read -r CONFIG_FILE; do
+        if [ -n "$CONFIG_FILE" ]; then
+          CONFIG=$(unzip -p "$ARCHIVE" "$CONFIG_FILE")
+          if has -iE '(password|secret|token|api.?key)\s*[=:]\s*[^[:space:]$\{]' <<< "$CONFIG"; then
+            echo "FAIL: $CONFIG_FILE may contain hardcoded secrets"
+            ISSUES=$((ISSUES + 1))
+          else
+            echo "PASS: No hardcoded secrets in $CONFIG_FILE"
+          fi
         fi
-        rm -rf "$TEMP_DIR"
-      fi
+      done <<< "$CONFIG_FILES"
 
     done <<< "$ARCHIVES"
 
@@ -108,20 +113,7 @@ step:
     fi
   requires:
     - java
-  precondition:
-    type: execution
-    command: "test -d ${build_dir}"
-    validation: success
-  checks:
-    - type: change
-      target: pom.xml
-      on_change: proceed
-    - type: change
-      target: build.gradle
-      on_change: proceed
-    - type: change
-      target: build.gradle.kts
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

@@ -48,9 +48,11 @@
 pub mod executor;
 pub mod resolved;
 pub mod sensitive;
+pub mod template_defaults;
+pub mod template_inputs;
 
 pub use executor::{
-    build_step_env, execute_step, CapturedStartingTree, ExecutionOptions, StepHookOutcome,
+    build_step_env, execute_step, ExecutionOptions, RunRecorder, SatisfiedBy, StepHookOutcome,
     StepResult, StepStatus, STEP_EXIT_CODE_ENV, STEP_NAME_ENV, STEP_OUTCOME_ENV,
 };
 pub use resolved::{
@@ -58,3 +60,4 @@ pub use resolved::{
     ResolvedScoping, ResolvedStep,
 };
 pub use sensitive::SensitiveStepHandler;
+pub use template_defaults::{config_with_template_defaults, with_template_defaults};

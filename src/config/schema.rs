@@ -6,7 +6,7 @@
 use crate::checks::{Check, SatisfactionCondition};
 use crate::config::connect_guard::UrlSource;
 use crate::config::run_slots::{RunSlotsSettings, SlotWeight};
-use crate::config::state::{RequiresPassedConfig, StateSettings};
+use crate::config::state::StateSettings;
 use crate::config::step_result_key::StepResultKeyConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -321,10 +321,10 @@ pub struct ExecutionSettings {
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
 
-    /// Global default rerun window for all steps.
-    /// Steps can override this with their own `rerun_window` field.
-    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`.
-    /// Default: `"4h"`.
+    /// Run every step again when its last pass is older than this. Same as
+    /// `defaults.rerun_window`, which wins when both are set.
+    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"` (an earlier pass is
+    /// never enough), `"forever"`. When not set, a pass does not expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_rerun_window: Option<String>,
 }
@@ -354,7 +354,7 @@ pub struct EnvVarSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_file: Option<PathBuf>,
 
-    /// Additional secret patterns to mask
+    /// Exact names of additional environment variables whose values are masked
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_env: Vec<String>,
 }
@@ -389,16 +389,17 @@ pub struct DefaultsSettings {
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_run: bool,
 
-    /// Whether to prompt the user before re-running a step that was recently
-    /// completed (within the rerun window). When false, recently-completed
-    /// steps are silently skipped. Default: false.
+    /// Whether to ask before skipping a step that passed recently. When false, the
+    /// step is skipped without asking. Has no effect when `settings.state.mode` is
+    /// `tree`. Default: false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub prompt_on_rerun: bool,
 
-    /// Default rerun window for all steps.
+    /// Run every step again when its last pass is older than this.
     /// Steps can override this with their own `rerun_window` field.
-    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`.
-    /// Default: `"4h"`.
+    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"` (an earlier pass is
+    /// never enough), `"forever"`. When not set, a pass does not expire,
+    /// and `prompt_on_rerun` treats the last 4 hours as recent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_window: Option<String>,
 
@@ -425,9 +426,8 @@ pub struct DefaultsSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_weight: Option<SlotWeight>,
 
-    /// Whether steps whose inputs already passed in tree-keyed state return their
-    /// recorded result without re-running. Defaults to `true` when
-    /// `settings.state.mode` is `tree` and `false` in `folder` mode.
+    /// Whether steps that already passed with the same inputs are skipped.
+    /// Default: `true`. Only `false` changes anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_recorded_result: Option<bool>,
 }
@@ -501,7 +501,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "RunSlotsSettings::is_default")]
     pub run_slots: RunSlotsSettings,
 
-    /// State storage mode and tree-keyed step result settings.
+    /// Where step results are kept, and what makes an earlier result stop counting.
     #[serde(default, skip_serializing_if = "StateSettings::is_default")]
     pub state: StateSettings,
 
@@ -584,12 +584,13 @@ pub struct ExecutionConfig {
 
     /// Multiple checks (implicit `all`).
     /// Mutually exclusive with `check`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checks: Vec<Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<Check>")]
+    pub checks: Option<Vec<Check>>,
 
     /// Precondition that must pass before the step runs.
     /// Unlike `check` (which skips when passing), a precondition
-    /// *fails* the step when it does not pass. `--force` does not bypass preconditions.
+    /// *blocks* the step when it does not pass. `--force` does not bypass preconditions.
     /// Uses the same check types as `check`/`checks` (presence, execution, change, combinators).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precondition: Option<Check>,
@@ -612,14 +613,19 @@ pub struct ExecutionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_output_timeout: Option<TimeoutValue>,
 
-    /// File globs whose changes relative to the shared baseline require re-running
-    /// this step when `settings.state.mode` is `tree`. Prefix a pattern with `!`
-    /// to exclude matching paths.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "input_globs")]
-    pub input_files: Vec<String>,
+    /// Files that affect this step. When one of them changes, an earlier pass stops
+    /// counting. Prefix a pattern with `!` to exclude matching paths. When empty, all
+    /// project files that are not ignored count.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "input_globs"
+    )]
+    #[schemars(with = "Vec<String>")]
+    pub input_files: Option<Vec<String>>,
 
-    /// Environment variables and commands that join this step's result key only,
-    /// when `settings.state.mode` is `tree`.
+    /// Environment variables and commands that also decide whether an earlier pass of
+    /// this step still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_key: Option<StepResultKeyConfig>,
 }
@@ -671,9 +677,10 @@ pub struct BehaviorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_run: Option<bool>,
 
-    /// Ask before re-running completed steps.
+    /// Ask before skipping this step when it passed recently.
     /// `None` means "use the global default" (`settings.defaults.prompt_on_rerun`).
-    /// `Some(true)` = prompt before re-running, `Some(false)` = silently skip.
+    /// `Some(true)` = ask, `Some(false)` = skip without asking.
+    /// Has no effect when `settings.state.mode` is `tree`.
     ///
     /// Also accepts the deprecated `prompt_if_complete` field name via serde alias.
     #[serde(
@@ -691,18 +698,19 @@ pub struct BehaviorConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub sensitive: bool,
 
-    /// How long a previous successful run counts as "recent enough" to
-    /// consider this step satisfied by execution history alone.
-    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`.
-    /// If not set, uses the global `default_rerun_window` setting (default: `"4h"`).
+    /// Run this step again when its last pass is older than this.
+    /// Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"` (an earlier pass is
+    /// never enough), `"forever"`. When not set, uses
+    /// `settings.defaults.rerun_window`. Without either, a pass does not expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_window: Option<String>,
 
-    /// Always re-run this step, bypassing its `check`, `checks`, and
-    /// `satisfied_when` evaluation. Equivalent to listing the step in
-    /// `--force` on every run. Preconditions still apply.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub force: bool,
+    /// Run this step every time, whatever its `check`, `checks`, `satisfied_when` and
+    /// earlier results say. Still asks when the step sets `confirm` or `sensitive`.
+    /// Preconditions and `requires_passed` still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub force: Option<bool>,
 
     /// Hold a worktree run lock while this step runs so active runs can be
     /// detected by `bivvy status` and stopped immediately by `bivvy cancel`.
@@ -714,9 +722,8 @@ pub struct BehaviorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
 
-    /// Return the recorded tree-keyed passing result without re-running when
-    /// this step's inputs already passed. `None` inherits `settings.defaults.reuse_recorded_result`
-    /// (which defaults to `true` when `settings.state.mode` is `tree`).
+    /// Whether this step is skipped when it already passed with the same inputs.
+    /// `None` inherits `settings.defaults.reuse_recorded_result` (default `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_recorded_result: Option<bool>,
 }
@@ -732,7 +739,7 @@ impl Default for BehaviorConfig {
             allow_failure: false,
             sensitive: false,
             rerun_window: None,
-            force: false,
+            force: None,
             run_lock: false,
             slot_weight: None,
             reuse_recorded_result: None,
@@ -822,7 +829,7 @@ pub struct StepConfig {
     /// Named steps that must have a recorded pass on their current inputs
     /// before this step may run (checked on every run including `--only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requires_passed: Option<RequiresPassedConfig>,
+    pub requires_passed: Option<Vec<String>>,
 
     /// System-level prerequisites this step requires (e.g., ruby, node, postgres-server).
     ///
@@ -838,8 +845,9 @@ pub struct StepConfig {
 
     /// Declarative satisfaction conditions.
     /// If all conditions pass, the step's purpose is already fulfilled.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub satisfied_when: Vec<SatisfactionCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<SatisfactionCondition>")]
+    pub satisfied_when: Option<Vec<SatisfactionCondition>>,
 
     /// Execution settings (command, checks, retry, sudo)
     #[serde(flatten)]
@@ -1046,16 +1054,16 @@ pub struct WorkflowConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<WorkflowSettings>,
 
-    /// Override auto_run for all steps in this workflow.
+    /// Override auto_run for the steps this workflow lists itself.
     /// Individual step overrides take precedence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_run_steps: Option<bool>,
 
-    /// Workflow-level environment variables
+    /// Environment variables for the steps this workflow lists itself
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
 
-    /// Workflow-level env file
+    /// Env file for the steps this workflow lists itself
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_file: Option<PathBuf>,
 
@@ -1065,9 +1073,8 @@ pub struct WorkflowConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub force: Vec<String>,
 
-    /// Force every step in this workflow, bypassing all checks and
-    /// step-level configuration. Equivalent to passing `--force-all`
-    /// every time this workflow runs.
+    /// Run every step this workflow lists itself without asking, whatever its checks
+    /// and earlier results say. Steps of included workflows are not forced.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_all: bool,
 }
@@ -1145,7 +1152,7 @@ pub struct StepOverride {
     #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
 
-    /// Override `input_files` globs for tree-keyed step result evaluation.
+    /// Override the files that affect this step.
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
 
@@ -1153,13 +1160,22 @@ pub struct StepOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_key: Option<StepResultKeyConfig>,
 
-    /// Override `requires_passed` gate for this step in this workflow.
+    /// Override the `requires_passed` list for this step in this workflow.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub requires_passed: Option<RequiresPassedConfig>,
+    pub requires_passed: Option<Vec<String>>,
 
     /// Override `reuse_recorded_result` for this step in this workflow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reuse_recorded_result: Option<bool>,
+
+    /// Environment variables for this step in this workflow. They replace the
+    /// step's own values; a value set in the shell still wins.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+
+    /// Override whether this step runs without asking anything in this workflow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_interactive: Option<bool>,
 }
 
 /// Workflow-level settings overrides
@@ -1167,19 +1183,18 @@ pub struct StepOverride {
 #[serde(default, deny_unknown_fields)]
 pub struct WorkflowSettings {
     /// Force non-interactive mode for this workflow.
-    /// `None` inherits from an included workflow (or defaults to `false`).
-    /// `Some(false)` explicitly overrides an included workflow's `non_interactive: true`.
+    /// Applies only to the steps this workflow lists itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_interactive: Option<bool>,
 
-    /// Default `after_always` setting for steps in this workflow.
-    /// `None` inherits from an included workflow or `settings.defaults.after_always`.
+    /// Default `after_always` setting for the steps this workflow lists itself.
+    /// `None` uses `settings.defaults.after_always`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_always: Option<bool>,
 }
 
 impl WorkflowSettings {
-    /// Effective `non_interactive` flag when not inheriting from another workflow.
+    /// Effective `non_interactive` flag.
     pub fn is_non_interactive(&self) -> bool {
         self.non_interactive.unwrap_or(false)
     }
@@ -1387,11 +1402,15 @@ pub struct CustomRequirement {
     /// How to check if this requirement is satisfied
     pub check: CustomRequirementCheck,
 
-    /// Template to use for installation
+    /// Command that installs the tool. Used instead of `install_template`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+
+    /// Template whose command installs the tool
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_template: Option<String>,
 
-    /// Human-readable install instructions
+    /// Install instructions to show. Never run
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
 }
@@ -1555,7 +1574,7 @@ pub struct StepEnvironmentOverride {
     #[serde(skip_serializing_if = "Option::is_none", alias = "weight")]
     pub slot_weight: Option<SlotWeight>,
 
-    /// Override `input_files` globs for tree-keyed step result evaluation.
+    /// Override the files that affect this step.
     #[serde(skip_serializing_if = "Option::is_none", alias = "input_globs")]
     pub input_files: Option<Vec<String>>,
 
@@ -1563,9 +1582,9 @@ pub struct StepEnvironmentOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_key: Option<StepResultKeyConfig>,
 
-    /// Override `requires_passed` gate for this step in this environment.
+    /// Override the `requires_passed` list for this step in this environment.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub requires_passed: Option<RequiresPassedConfig>,
+    pub requires_passed: Option<Vec<String>>,
 
     /// Override `reuse_recorded_result` for this step in this environment.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1607,7 +1626,10 @@ impl BivvyConfig {
                     })
                     .collect();
 
-                step.execution.checks.extend(change_checks);
+                step.execution
+                    .checks
+                    .get_or_insert_with(Vec::new)
+                    .extend(change_checks);
             }
         }
 
@@ -2621,7 +2643,7 @@ settings:
             command: "echo hello"
         "#;
         let config: StepConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(!config.behavior.force);
+        assert_eq!(config.behavior.force, None);
     }
 
     #[test]
@@ -2631,7 +2653,7 @@ settings:
             force: true
         "#;
         let config: StepConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(config.behavior.force);
+        assert_eq!(config.behavior.force, Some(true));
     }
 
     #[test]
@@ -2827,6 +2849,19 @@ requirements:
             &req.check,
             CustomRequirementCheck::ServiceReachable { command } if command.contains("curl")
         ));
+    }
+
+    #[test]
+    fn custom_requirement_with_install_command() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            "requirements: {graphviz: {check: {type: command_succeeds, command: dot -V}, install_command: get graphviz}}",
+        )
+        .unwrap();
+
+        let requirement = &config.requirements["graphviz"];
+        assert_eq!(requirement.install_command.as_deref(), Some("get graphviz"));
+        assert!(requirement.install_template.is_none());
+        assert!(requirement.install_hint.is_none());
     }
 
     #[test]
@@ -3253,11 +3288,12 @@ steps:
         assert!(warnings[0].contains("'watches' is deprecated"));
 
         let step = &config.steps["build"];
-        assert_eq!(step.execution.checks.len(), 2);
+        let checks = step.execution.checks.as_ref().unwrap();
+        assert_eq!(checks.len(), 2);
         assert!(step.watches.is_empty());
 
         for (i, expected_target) in ["Cargo.toml", "Cargo.lock"].iter().enumerate() {
-            match &step.execution.checks[i] {
+            match &checks[i] {
                 Check::Change { target, .. } => assert_eq!(target, expected_target),
                 other => panic!("Expected Change check, got {:?}", other),
             }
@@ -3280,9 +3316,10 @@ steps:
         config.migrate_deprecated_fields();
 
         let step = &config.steps["build"];
-        assert_eq!(step.execution.checks.len(), 2);
-        assert!(matches!(step.execution.checks[0], Check::Presence { .. }));
-        assert!(matches!(step.execution.checks[1], Check::Change { .. }));
+        let checks = step.execution.checks.as_ref().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(matches!(checks[0], Check::Presence { .. }));
+        assert!(matches!(checks[1], Check::Change { .. }));
     }
 
     #[test]
@@ -3319,6 +3356,19 @@ workflows:
 "#;
         let result: Result<BivvyConfig, _> = serde_yaml::from_str(yaml);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn step_override_env_and_non_interactive_parse_and_are_omitted_when_unset() {
+        let set: StepOverride =
+            serde_yaml::from_str("env: {RUST_LOG: debug}\nnon_interactive: false\n").unwrap();
+        assert_eq!(set.env["RUST_LOG"], "debug");
+        assert_eq!(set.non_interactive, Some(false));
+
+        let unset: StepOverride = serde_yaml::from_str("required: true\n").unwrap();
+        assert!(unset.env.is_empty());
+        assert_eq!(unset.non_interactive, None);
+        assert_eq!(serde_yaml::to_string(&unset).unwrap(), "required: true\n");
     }
 
     #[test]
@@ -3719,7 +3769,10 @@ workflows:
         assert!(!config.settings.state.key.platform);
         assert!(config.settings.state.key.environment);
         assert!(config.settings.state.key.workflow);
-        assert_eq!(config.steps["test"].execution.input_files, vec!["src/**"]);
+        assert_eq!(
+            config.steps["test"].execution.input_files,
+            Some(vec!["src/**".to_string()])
+        );
         assert_eq!(
             config.steps["test"].scoping.environments["ci"].input_files,
             Some(vec!["src/**".to_string(), "tests/**".to_string()])
@@ -3750,18 +3803,14 @@ steps:
     reuse_recorded_result: true
     environments:
       ci:
-        requires_passed:
-          steps: [lint]
-          hard: false
+        requires_passed: []
         reuse_recorded_result: false
 workflows:
   gate:
     steps: [lint, test]
     overrides:
       test:
-        requires_passed:
-          steps: [lint]
-          hard: true
+        requires_passed: [lint]
         reuse_recorded_result: true
 "#;
         let config: BivvyConfig = serde_yaml::from_str(yaml).unwrap();
@@ -3770,20 +3819,18 @@ workflows:
             config.steps["lint"].behavior.reuse_recorded_result,
             Some(true)
         );
-        let base_rp = config.steps["test"].requires_passed.as_ref().unwrap();
-        assert_eq!(base_rp.steps(), &["lint".to_string()]);
-        assert!(base_rp.is_hard());
-        let env_rp = config.steps["test"].scoping.environments["ci"]
-            .requires_passed
-            .as_ref()
-            .unwrap();
-        assert!(!env_rp.is_hard());
+        let lint = Some(vec!["lint".to_string()]);
+        assert_eq!(config.steps["test"].requires_passed, lint);
+        assert_eq!(
+            config.steps["test"].scoping.environments["ci"].requires_passed,
+            Some(Vec::new())
+        );
         assert_eq!(
             config.steps["test"].scoping.environments["ci"].reuse_recorded_result,
             Some(false)
         );
         let wf_ov = &config.workflows["gate"].overrides["test"];
-        assert!(wf_ov.requires_passed.as_ref().unwrap().is_hard());
+        assert_eq!(wf_ov.requires_passed, lint);
         assert_eq!(wf_ov.reuse_recorded_result, Some(true));
     }
 }

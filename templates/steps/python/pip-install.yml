@@ -12,13 +12,14 @@ step:
   command: "pip install -r requirements.txt"
   requires:
     - python
-  checks:
-    - type: execution
-      command: "pip check"
-      validation: success
-    - type: change
-      target: requirements.txt
-      on_change: proceed
+  input_files:
+    - "requirements*.txt"
+    - "requirements/**"
+    - "constraints*.txt"
+  check:
+    type: execution
+    command: 'report=$(pip install --dry-run --no-index -r requirements.txt) && case "$report" in *"Would install"*) exit 1 ;; esac'
+    validation: success
 
 environment_impact:
   note: "Packages are installed to the active Python environment"

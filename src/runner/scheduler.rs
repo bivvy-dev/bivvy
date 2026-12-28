@@ -18,6 +18,8 @@ pub(super) struct ParallelScheduler {
     dependents: Vec<Vec<usize>>,
     ready: BinaryHeap<Reverse<usize>>,
     deferred: Vec<usize>,
+    waiting_for_rerun: HashMap<usize, Vec<usize>>,
+    done: Vec<bool>,
     done_count: usize,
     total: usize,
 }
@@ -53,7 +55,7 @@ impl ParallelScheduler {
             if let Some(step) = steps.get(step_name) {
                 let mut seen_deps: HashSet<usize> = HashSet::new();
                 let rp = effective_requires_passed(step, step_name, step_overrides);
-                for dep in step.depends_on.iter().chain(rp.steps.iter()) {
+                for dep in step.depends_on.iter().chain(&rp) {
                     if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
                         if dep_idx != idx && seen_deps.insert(dep_idx) {
                             remaining_deps[idx] += 1;
@@ -76,6 +78,8 @@ impl ParallelScheduler {
             dependents,
             ready,
             deferred: Vec::new(),
+            waiting_for_rerun: HashMap::new(),
+            done: vec![false; total],
             done_count: 0,
             total,
         }
@@ -111,13 +115,36 @@ impl ParallelScheduler {
     /// Mark a step complete and enqueue any dependents whose dependencies are now satisfied.
     pub(super) fn mark_done(&mut self, idx: usize) {
         self.done_count += 1;
-        for &dep_idx in &self.dependents[idx] {
-            if self.remaining_deps[dep_idx] > 0 {
-                self.remaining_deps[dep_idx] -= 1;
-                if self.remaining_deps[dep_idx] == 0 {
-                    self.ready.push(Reverse(dep_idx));
-                }
+        self.done[idx] = true;
+        let released = self
+            .waiting_for_rerun
+            .remove(&idx)
+            .unwrap_or_else(|| self.dependents[idx].clone());
+        for dep_idx in released {
+            self.remaining_deps[dep_idx] -= 1;
+            if self.remaining_deps[dep_idx] == 0 {
+                self.ready.push(Reverse(dep_idx));
             }
+        }
+    }
+
+    /// Hold back the step at `idx`, which was just popped, until the steps at `first`
+    /// have finished. Those that already finished become ready to run once more.
+    pub(super) fn run_first(&mut self, first: &[usize], idx: usize) {
+        for &required in first {
+            if self.done[required] {
+                self.done[required] = false;
+                self.done_count -= 1;
+                self.waiting_for_rerun.insert(required, Vec::new());
+                self.ready.push(Reverse(required));
+            }
+            if let Some(waiting) = self.waiting_for_rerun.get_mut(&required) {
+                waiting.push(idx);
+                self.remaining_deps[idx] += 1;
+            }
+        }
+        if self.remaining_deps[idx] == 0 {
+            self.ready.push(Reverse(idx));
         }
     }
 
@@ -235,6 +262,41 @@ mod tests {
         assert_eq!(sched.pop_ready(), Some(1));
         sched.mark_done(1);
         assert!(sched.is_complete());
+    }
+
+    #[test]
+    fn scheduler_reruns_a_finished_step_once_for_everything_that_waits_for_it() {
+        let plan = ["lint", "slow", "test", "audit"].map(str::to_string);
+        let steps = HashMap::from([
+            ("lint".to_string(), make_step("lint", vec![])),
+            ("slow".to_string(), make_step("slow", vec![])),
+            ("test".to_string(), make_step("test", vec!["lint"])),
+            (
+                "audit".to_string(),
+                make_step("audit", vec!["lint", "slow"]),
+            ),
+        ]);
+        let mut sched = ParallelScheduler::new(&plan, &steps);
+        assert_eq!(sched.pop_ready(), Some(0));
+        assert_eq!(sched.pop_ready(), Some(1));
+        sched.mark_done(0);
+        assert_eq!(sched.pop_ready(), Some(2));
+
+        sched.run_first(&[0], 2);
+        assert_eq!(sched.pop_ready(), Some(0));
+        assert_eq!(sched.pop_ready(), None);
+        sched.mark_done(1);
+        assert_eq!(sched.pop_ready(), Some(3));
+        sched.run_first(&[0], 3);
+        assert_eq!(sched.pop_ready(), None);
+
+        sched.mark_done(0);
+        assert_eq!(sched.pop_ready(), Some(2));
+        assert_eq!(sched.pop_ready(), Some(3));
+        sched.mark_done(2);
+        sched.mark_done(3);
+        assert!(sched.is_complete());
+        assert_eq!(sched.done_count(), 4);
     }
 
     #[test]

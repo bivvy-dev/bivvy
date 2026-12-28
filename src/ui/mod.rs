@@ -36,8 +36,8 @@ pub use icons::StatusKind;
 pub use mock::{MockSpinner, MockUI};
 pub use non_interactive::NonInteractiveUI;
 pub use output::{
-    check_passed_label, rerun_prompt_label, satisfaction_label, FixOutputSink, Output, OutputMode,
-    PrefixedStreamSink, VerboseStreamSink,
+    already_passed_label, already_satisfied_label, check_passed_label, rerun_prompt_label,
+    satisfaction_label, FixOutputSink, Output, OutputMode, PrefixedStreamSink, VerboseStreamSink,
 };
 pub use preflight::PreflightCollector;
 pub use presenter::EventPresenter;
@@ -58,7 +58,7 @@ pub(crate) fn is_dumb_term() -> bool {
     std::env::var("TERM").map(|v| v == "dumb").unwrap_or(false)
 }
 
-use crate::error::Result;
+use crate::error::{BivvyError, Result};
 use indicatif::ProgressBar;
 
 /// Output methods for displaying messages, warnings, errors, and hints.
@@ -246,6 +246,26 @@ impl PromptResult {
         }
     }
 
+    /// Read the answer to one of Bivvy's own yes/no questions, asked with `key`.
+    ///
+    /// The answer can also be text from the environment variable named after `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the text is not yes, no, y, n, true, false, 1 or 0.
+    pub fn yes_or_no(&self, key: &str) -> Result<bool> {
+        if let Self::Bool(answer) = self {
+            return Ok(*answer);
+        }
+        match self.as_string().trim().to_lowercase().as_str() {
+            "yes" | "y" | "true" | "1" => Ok(true),
+            "no" | "n" | "false" | "0" => Ok(false),
+            _ => Err(BivvyError::InvalidAnswer {
+                variable: key.to_uppercase(),
+            }),
+        }
+    }
+
     /// Get as bool if this is a Bool result.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -282,6 +302,44 @@ mod tests {
     }
 
     #[test]
+    fn text_answers_yes_no_questions() {
+        for (text, expected) in [
+            ("yes", true),
+            ("YES", true),
+            ("y", true),
+            (" true ", true),
+            ("1", true),
+            ("no", false),
+            ("N", false),
+            ("False", false),
+            ("0", false),
+        ] {
+            let answer = PromptResult::String(text.to_string());
+            assert_eq!(
+                answer.yes_or_no("install_ruby").unwrap(),
+                expected,
+                "{text}"
+            );
+        }
+        assert!(PromptResult::Bool(true).yes_or_no("install_ruby").unwrap());
+        assert!(!PromptResult::Bool(false).yes_or_no("install_ruby").unwrap());
+    }
+
+    #[test]
+    fn other_text_for_a_yes_no_question_names_the_variable_only() {
+        for text in ["maybe-s3cret", "", "yess"] {
+            let error = PromptResult::String(text.to_string())
+                .yes_or_no("install_ruby")
+                .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "The environment variable INSTALL_RUBY answers a yes/no question. Set it to yes, no, y, n, true, false, 1 or 0, or unset it to be asked."
+            );
+        }
+    }
+
+    #[test]
     fn prompt_result_as_bool() {
         assert_eq!(PromptResult::Bool(true).as_bool(), Some(true));
         assert_eq!(PromptResult::String("test".to_string()).as_bool(), None);
@@ -304,7 +362,6 @@ mod tests {
         let select = PromptType::Select { options: vec![] };
         let multi = PromptType::MultiSelect { options: vec![] };
 
-        // Just verify they can be created
         assert!(matches!(confirm, PromptType::Confirm));
         assert!(matches!(input, PromptType::Input));
         assert!(matches!(select, PromptType::Select { .. }));

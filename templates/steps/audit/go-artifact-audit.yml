@@ -26,20 +26,48 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+    is_binary() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'executable|shared object|Mach-O|ELF' <<< "$kind"
+    }
+    has_debug_symbols() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'with debug_info|not stripped' <<< "$kind"
+    }
+
     ISSUES=0
     BIN_PATH="${binary_path}"
 
     echo "=== Go Artifact Audit ==="
-
-    # Find binaries to audit
-    if [ -n "$BIN_PATH" ] && [ -f "$BIN_PATH" ]; then
+    if [ -n "$BIN_PATH" ]; then
+      if [ ! -f "$BIN_PATH" ]; then
+        echo "Binary '$BIN_PATH' does not exist - nothing to audit."
+        exit 0
+      fi
       BINARIES="$BIN_PATH"
     else
-      BINARIES=$(find . -maxdepth 2 -type f -perm +111 ! -path "*/.*" ! -path "*/vendor/*" ! -name "*.go" ! -name "*.sh" 2>/dev/null | while read -r f; do
-        if file "$f" | grep -q "executable\|Mach-O\|ELF"; then
-          echo "$f"
+      FILES=$(find . -maxdepth 2 -type f \( -perm -u+x -o -perm -g+x -o -perm -o+x \) ! -path "*/.*" ! -path "*/vendor/*" ! -name "*.go" ! -name "*.sh")
+      BINARIES=$(while IFS= read -r FILE; do
+        if [ -n "$FILE" ] && is_binary "$FILE"; then
+          echo "$FILE"
         fi
-      done || true)
+      done <<< "$FILES")
     fi
 
     if [ -z "$BINARIES" ]; then
@@ -50,45 +78,31 @@ step:
     while IFS= read -r BIN; do
       echo "--- Auditing: $BIN ---"
 
-      # 1. Check for DWARF debug info
-      if command -v go &>/dev/null && go tool nm "$BIN" 2>/dev/null | grep -q "runtime.debugCallV2"; then
-        echo "PASS: Binary appears to be a Go binary"
-      fi
-
-      if file "$BIN" | grep -q "not stripped\|with debug_info"; then
+      if has_debug_symbols "$BIN"; then
         echo "FAIL: Binary contains debug symbols (build with -ldflags='-s -w')"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No debug symbols found"
       fi
-
-      # 2. Check for embedded build paths
-      if strings "$BIN" 2>/dev/null | grep -qE "/home/|/Users/|/root/|C:\\\\Users"; then
+      if has -aE "/home/|/Users/|/root/|C:\\\\Users" "$BIN"; then
         echo "WARN: Binary contains local filesystem paths (build with -trimpath)"
       else
         echo "PASS: No local paths embedded"
       fi
-
-      # 3. Check for embedded secrets patterns
-      SECRETS=$(strings "$BIN" 2>/dev/null | grep -iE '(api[_-]?key|private.?key|secret.?key|password|token)=' | head -5 || true)
-      if [ -n "$SECRETS" ]; then
+      if has -aiE '(api[_-]?key|private.?key|secret.?key|password|token)=' "$BIN"; then
         echo "FAIL: Binary may contain embedded secrets"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No embedded secret patterns found"
       fi
-
-      # 4. Binary size check (warn if > 100MB)
       SIZE=$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN" 2>/dev/null || echo 0)
       SIZE_MB=$((SIZE / 1048576))
       if [ "$SIZE_MB" -gt 100 ]; then
-        echo "WARN: Large binary: ${SIZE_MB}MB"
+        echo "WARN: Large binary: $${SIZE_MB}MB"
       fi
 
     done <<< "$BINARIES"
-
-    # 5. Check for .env files in project root
-    ENVFILES=$(find . -maxdepth 1 -name ".env" -o -name ".env.*" 2>/dev/null | grep -v ".env.example\|.env.sample" || true)
+    ENVFILES=$(find . -maxdepth 1 \( -name ".env" -o -name ".env.*" \) ! -name ".env.example" ! -name ".env.sample")
     if [ -n "$ENVFILES" ]; then
       echo "WARN: .env files found in project — ensure they are not embedded via go:embed"
     fi
@@ -102,13 +116,7 @@ step:
     fi
   requires:
     - go
-  checks:
-    - type: change
-      target: go.mod
-      on_change: proceed
-    - type: change
-      target: go.sum
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

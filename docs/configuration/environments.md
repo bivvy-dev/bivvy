@@ -169,14 +169,14 @@ Overridable fields:
 | `depends_on` | Step dependencies |
 | `tools` | System requirements (alias `requires`) |
 | `retry` | Retry attempts |
-| `rerun_window` | How long a successful run counts as satisfied |
+| `rerun_window` | How old a pass may be before the step runs again |
 | `run_lock` | Let only one locked step run at a time in this worktree |
 | `timeout` | Maximum wall-clock duration before stopping the step |
 | `no_output_timeout` | Maximum silent duration without output before stopping the step |
 | `slot_weight` | Machine-wide run slots the step uses |
 | `input_files` | Files that affect the step's recorded result (alias `input_globs`) |
 | `result_key` | Variables and commands that affect the step's recorded result |
-| `requires_passed` | Steps that must have passed first |
+| `requires_passed` | Steps that must have passed first (`[]` removes the rule) |
 | `reuse_recorded_result` | Whether a recorded pass is reused |
 
 ## Provided requirements

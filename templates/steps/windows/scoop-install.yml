@@ -1,5 +1,5 @@
 name: scoop-install
-description: "Install Windows packages using Scoop"
+description: "Install Windows packages using Scoop. Runs whenever the list of installed packages changes. After an install that changed the list, the next run installs once more"
 category: windows
 version: "1.0.0"
 platforms: [windows]
@@ -10,7 +10,10 @@ step:
   title: "Install Scoop packages"
   description: "Install packages using the Scoop package manager"
   command: "scoop install"
-
+  result_key:
+    files: false
+    commands:
+      - scoop list
 
 environment_impact:
   modifies_path: true

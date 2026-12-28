@@ -30,7 +30,11 @@ impl LintRule for CheckFieldsMutualExclusivityRule {
 
         for (name, step) in &config.steps {
             let has_check = step.execution.check.is_some();
-            let has_checks = !step.execution.checks.is_empty();
+            let has_checks = step
+                .execution
+                .checks
+                .as_ref()
+                .is_some_and(|checks| !checks.is_empty());
 
             if has_check && has_checks {
                 diagnostics.push(LintDiagnostic::new(
@@ -95,11 +99,11 @@ mod tests {
             kind: None,
             command: None,
         });
-        step.execution.checks = vec![Check::Execution {
+        step.execution.checks = Some(vec![Check::Execution {
             name: None,
             command: "true".to_string(),
             validation: Default::default(),
-        }];
+        }]);
         let config = config_with_step(step);
         let rule = CheckFieldsMutualExclusivityRule;
         let diagnostics = rule.check(&config);

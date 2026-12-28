@@ -31,6 +31,31 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+    is_binary() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'executable|shared object|Mach-O|ELF' <<< "$kind"
+    }
+    has_debug_symbols() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'with debug_info|not stripped' <<< "$kind"
+    }
+
     PROFILE="${profile}"
     TARGET_DIR="target/$PROFILE"
     ISSUES=0
@@ -41,23 +66,20 @@ step:
     fi
 
     echo "=== Rust Artifact Audit: $TARGET_DIR ==="
-
-    # 1. Check for debug info in release binaries (macOS/Linux)
+    FILES=$(find "$TARGET_DIR" -maxdepth 1 -type f)
     if [ "$PROFILE" = "release" ]; then
-      for BIN in "$TARGET_DIR"/*; do
-        if [ -f "$BIN" ] && file "$BIN" | grep -q "executable\|shared object\|Mach-O"; then
-          if file "$BIN" | grep -q "with debug_info\|not stripped"; then
+      while IFS= read -r BIN; do
+        if [ -n "$BIN" ] && is_binary "$BIN"; then
+          if has_debug_symbols "$BIN"; then
             echo "FAIL: Binary has debug symbols: $(basename "$BIN")"
             ISSUES=$((ISSUES + 1))
           else
             echo "PASS: No debug symbols: $(basename "$BIN")"
           fi
         fi
-      done
+      done <<< "$FILES"
     fi
-
-    # 2. Check for .pdb files (Windows debug symbols)
-    PDBS=$(find "$TARGET_DIR" -maxdepth 1 -type f -name "*.pdb" 2>/dev/null || true)
+    PDBS=$(find "$TARGET_DIR" -maxdepth 1 -type f -name "*.pdb")
     if [ -n "$PDBS" ]; then
       COUNT=$(echo "$PDBS" | wc -l | tr -d ' ')
       echo "WARN: Found $COUNT .pdb debug symbol file(s)"
@@ -65,9 +87,7 @@ step:
     else
       echo "PASS: No .pdb files found"
     fi
-
-    # 3. Check for .env or secrets in build directory
-    ENVFILES=$(find "$TARGET_DIR" -maxdepth 2 -type f \( -name ".env" -o -name ".env.*" \) 2>/dev/null || true)
+    ENVFILES=$(find "$TARGET_DIR" -maxdepth 2 -type f \( -name ".env" -o -name ".env.*" \))
     if [ -n "$ENVFILES" ]; then
       echo "FAIL: Found .env file(s) in build output:"
       echo "$ENVFILES"
@@ -75,24 +95,21 @@ step:
     else
       echo "PASS: No .env files found"
     fi
-
-    # 4. Check Cargo.toml for debug=true in release profile
-    if grep -qE '^\[profile\.release\]' Cargo.toml 2>/dev/null; then
-      if grep -A5 '^\[profile\.release\]' Cargo.toml | grep -qE 'debug\s*=\s*(true|2|"full")'; then
+    if [ -f Cargo.toml ] && has -E '^\[profile\.release\]' Cargo.toml; then
+      PROFILE_SETTINGS=$(grep -A5 '^\[profile\.release\]' Cargo.toml)
+      if has -E 'debug\s*=\s*(true|2|"full")' <<< "$PROFILE_SETTINGS"; then
         echo "WARN: Cargo.toml has debug symbols enabled in [profile.release]"
       fi
     fi
-
-    # 5. Binary size check (warn if release binary > 100MB)
-    for BIN in "$TARGET_DIR"/*; do
-      if [ -f "$BIN" ] && file "$BIN" | grep -q "executable\|shared object\|Mach-O"; then
+    while IFS= read -r BIN; do
+      if [ -n "$BIN" ] && is_binary "$BIN"; then
         SIZE=$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN" 2>/dev/null || echo 0)
         SIZE_MB=$((SIZE / 1048576))
         if [ "$SIZE_MB" -gt 100 ]; then
-          echo "WARN: Large binary $(basename "$BIN"): ${SIZE_MB}MB"
+          echo "WARN: Large binary $(basename "$BIN"): $${SIZE_MB}MB"
         fi
       fi
-    done
+    done <<< "$FILES"
 
     echo ""
     if [ "$ISSUES" -gt 0 ]; then
@@ -103,17 +120,7 @@ step:
     fi
   requires:
     - rust
-  precondition:
-    type: execution
-    command: "test -d target/${profile}"
-    validation: success
-  checks:
-    - type: change
-      target: Cargo.toml
-      on_change: proceed
-    - type: change
-      target: Cargo.lock
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

@@ -12,22 +12,26 @@ step:
   command: "docker compose up -d"
   requires:
     - docker
+  input_files:
+    - "compose*.yml"
+    - "compose*.yaml"
+    - "docker-compose*.yml"
+    - "docker-compose*.yaml"
+    - ".env"
   checks:
     - type: execution
-      command: "docker compose ps --status running -q | head -1"
+      command: |
+        config=$(docker compose config) && services=$(docker compose config --services) && test -n "$services" || exit 1
+        states=$(docker compose ps --all --format '{{.Service}} {{.State}} {{.ExitCode}}') || exit 1
+        jobs=$(printf '%s\n' "$config" | awk '/condition: service_completed_successfully/ { print previous } { previous = $1 }' | tr -d ':"')
+        printf '%s\n' "$services" | while IFS= read -r service; do
+          printf '%s\n' "$states" | grep -q "^$service running " && continue
+          printf '%s\n' "$jobs" | grep -Fxq "$service" && printf '%s\n' "$states" | grep -Fxq "$service exited 0" && continue
+          exit 1
+        done
       validation: success
     - type: change
-      target: "docker-compose.yml"
-      on_change: proceed
-    - type: change
-      target: "docker-compose.yaml"
-      on_change: proceed
-    - type: change
-      target: compose.yml
-      on_change: proceed
-    - type: change
-      target: compose.yaml
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Starts background services defined in Docker Compose configuration"

@@ -14,7 +14,7 @@ outcomes:
 | **Auto-run** | The step executes immediately, no prompt |
 | **Skip** | The step is skipped (already satisfied) |
 | **Prompt** | You are asked whether to run or skip |
-| **Block** | The step cannot proceed (dependency failed, precondition failed, or a system requirement is still unmet) |
+| **Block** | The step cannot proceed (dependency failed, precondition failed, a required step has not passed, or a system requirement is still unmet) |
 
 When a step is blocked, Bivvy names the specific dependency or precondition
 that caused it, so you can see exactly what to fix. For example:
@@ -28,64 +28,57 @@ This page explains how those decisions are made and how to configure them.
 
 ## How satisfaction is determined
 
-The decision engine checks whether a step is already "satisfied" -- meaning
-its work has already been done. It evaluates these signals, in order. The
-first match wins:
+A step is "satisfied" when its work is already done. Bivvy looks at these in
+order and stops at the first one that decides:
 
-1. **`satisfied_when` conditions** -- If the step defines explicit
-   satisfaction conditions, they are evaluated first. If all conditions pass,
-   the step is satisfied. If any condition fails, the step is _not_ satisfied
-   and the remaining signals are not checked.
+1. **`satisfied_when`** - If the step has conditions here, they decide alone.
+   The step is satisfied only when all of them pass.
 
-2. **`check` / `checks`** -- If the step has a completed check and it passes,
-   the step is satisfied. If it fails, the step is _not_ satisfied and the
-   rerun window is not consulted, so a stale successful run cannot overrule a
-   check that just reported work still to do. A check that cannot reach a
-   verdict gives no answer either way, so it falls through to the next
-   signal. A `change` check reaches no verdict when it has no recorded
-   baseline yet, when its target is missing, unreadable, or larger than its
-   size limit, or when `on_change: require` is set.
+2. **`check` / `checks`** - If the check passes, the step is satisfied. If it
+   fails, the step is not satisfied, and an earlier pass can't overrule it. If
+   it has no verdict, such as a `change` check with nothing to compare yet,
+   Bivvy goes on to the next point.
 
-3. **Recorded results** -- When `settings.state.mode` is `tree` and the
-   project is in a git repository, Bivvy checks whether the step already
-   passed on your current files. If it did, the step is satisfied. If it did
-   not, the step runs. In this mode, a check that cannot reach a verdict also
-   makes the step run, and the rerun window is not used.
+3. **Recorded results** - If the step already passed with the same files,
+   command, and other [inputs](../configuration/state.md#recorded-results), it
+   is satisfied.
 
-4. **Rerun window** -- If the step ran successfully within its rerun window,
-   the step is satisfied based on execution history.
-
-If none of these signals match, the step is not satisfied and needs to run.
+If none of these say the work is done, the step needs to run.
 
 ## The decision flow
 
-The decision engine evaluates each step in this order and stops at the first
-rule that matches. Satisfaction is computed near the end, not at the start:
+Bivvy goes through this list for each step when its turn comes, and stops at the
+first rule that matches:
 
-1. **Dependencies** -- If a dependency failed or was skipped (and is not
-   satisfied), the step is **blocked**.
-2. **Precondition** -- If the step has a precondition and it fails, the step
-   is **blocked**. This gate comes first, so a failing precondition blocks a
-   step even when the step is satisfied and even when it was forced.
-3. **Requirements** -- If the step declares a system requirement that is
-   still unmet after Bivvy has offered to install it, the step is
-   **blocked**. Steps that depend on it are blocked too, and the run exits
-   with code `6`.
-4. **Force** -- If the step was forced (`--force`, `--force-all`, a workflow
-   `force` / `force_all` entry, or step-level `force: true`), it **runs**.
-   Satisfaction is not evaluated at all.
-5. **Satisfied** -- If the step is satisfied:
-   - Satisfied by `satisfied_when`, by a passing `check`, or by a recorded
-     result: the step is **skipped** silently.
-   - Satisfied only by the rerun window, with `prompt_on_rerun: false`
-     (default): the step is **skipped** silently.
-   - Satisfied only by the rerun window, with `prompt_on_rerun: true`: you
-     are **prompted** to re-run or skip.
-6. **Not satisfied** -- If the step needs to run:
+1. **Required steps** - If a step in [`requires_passed`](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed)
+   has not passed on its current inputs, the step is **blocked**. If that step
+   is part of the run, Bivvy runs it first. Bivvy checks this again before each
+   attempt, including retries and after waiting for a run slot.
+2. **Dependencies** - If a dependency failed or was blocked, the step is
+   **blocked**. If you skipped a dependency that is not satisfied, the step is
+   **skipped** too.
+3. **Precondition** - If the step has a precondition and it does not pass, the
+   step is **blocked**, even when the step is satisfied or forced.
+4. **Force** - If you forced the step with `--force`, `--force-all`, or a
+   workflow's `force` or `force_all`, it **runs** without asking. With
+   `force: true` on the step itself, it runs too, but you are **prompted** first
+   if the step sets `confirm` or `sensitive`.
+5. **Satisfied** - The step is **skipped** silently, with two exceptions that
+   apply only when a recorded pass is the reason:
+   - The step has a [`rerun_window`](#rerun_window) and the pass is older than
+     that: the step needs to run.
+   - The step has [`prompt_on_rerun: true`](#prompt_on_rerun) and passed
+     recently: you are **prompted**.
+6. **Not satisfied** - If the step needs to run:
    - With `sensitive: true` or `confirm: true`: you are **prompted** before
-     execution, regardless of `auto_run`.
+     the step runs, regardless of `auto_run`.
    - With `auto_run: true` (default): the step **auto-runs**.
-   - With `auto_run: false`: you are **prompted** before execution.
+   - With `auto_run: false`: you are **prompted** before the step runs.
+
+Only when a step is about to run does Bivvy look for the
+[tools it needs](../configuration/requirements.md#what-happens-when-a-tool-is-not-ready).
+If one is still missing after Bivvy has offered to install it, the step is
+**blocked**. Steps that depend on it are blocked too.
 
 ## Configuration
 
@@ -117,13 +110,8 @@ settings:
 
 ### `prompt_on_rerun`
 
-Controls what happens when a step is satisfied only because it ran
-successfully inside its rerun window. When `false` (the default), the step is
-silently skipped. When `true`, Bivvy asks whether you want to re-run it.
-
-This flag does not apply to steps satisfied by `satisfied_when`, by a
-passing `check`, or by a recorded result. Those have positive evidence that the work is already done,
-so they are always skipped silently.
+Set `prompt_on_rerun: true` to be asked before Bivvy skips a step that passed
+recently. The default is `false`: Bivvy skips the step without asking.
 
 ```yaml
 steps:
@@ -131,6 +119,32 @@ steps:
     command: ./scripts/deploy.sh
     prompt_on_rerun: true  # ask before re-running
 ```
+
+"Recently" means inside the step's [`rerun_window`](#rerun_window), or within
+4 hours if it has none.
+
+| Situation | What Bivvy does |
+|---|---|
+| The step passed recently with the same inputs | Asks whether to run it again |
+| Its inputs changed | Runs it without this question |
+| Its `check` or `satisfied_when` passes | Skips it without asking |
+| Its `check` or `satisfied_when` fails | Runs it without this question |
+
+**When nobody can be asked**, such as in CI or with `--json`, Bivvy does not run
+a step that succeeded recently, even if its inputs changed. It leaves the step
+alone and says so:
+
+```text
+prompt_on_rerun is set and nobody can be asked, so the step was not run again
+```
+
+This is not a pass. Steps that list it in
+[`requires_passed`](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed)
+stay blocked if its inputs changed. Steps that only list it in `depends_on`
+still run. The step does run if its last run was interrupted, or if you use
+`--fresh` or `--force`.
+
+With `settings.state.mode: tree`, `prompt_on_rerun` has no effect.
 
 Set the global default:
 
@@ -154,52 +168,48 @@ steps:
     confirm: true   # always ask before running this step
 ```
 
-`confirm` does not change satisfaction. If the step is satisfied it is still
-skipped (or prompted on rerun, depending on `prompt_on_rerun`); the
-confirmation only fires when Bivvy would actually execute the command.
+`confirm` does not change when a step is skipped. Bivvy asks only when it is
+about to run the command. It also asks when the step sets `force: true`, but not
+when you force the step with `--force`, `--force-all`, or a workflow's `force`.
+When nobody can be asked, the step runs. To answer ahead of time, see
+[Answer Questions With Environment Variables](../commands/run.md#answer-questions-with-environment-variables).
 
 ### `rerun_window`
 
-How long a previous successful run counts as "recent enough" to consider a
-step satisfied by execution history alone. This is the last signal in the
-satisfaction hierarchy -- it only applies when the step has no
-`satisfied_when` conditions and no `check`, or when its check could not reach
-a verdict. It is not used when `settings.state.mode` is `tree`. A check that explicitly fails ends evaluation there, so the rerun
-window never gets the chance to override it.
-
-The default is `4h` (4 hours).
+By default, a recorded pass does not expire: a step stays satisfied until its
+inputs change. Set `rerun_window` to run a step again after some time, even if
+nothing changed. This helps when a step depends on something Bivvy can't see,
+such as a remote server.
 
 ```yaml
 steps:
-  install_deps:
-    command: npm install
-    rerun_window: "24h"  # trust a successful run for 24 hours
+  refresh_token:
+    command: ./scripts/refresh-token.sh
+    rerun_window: "24h"  # run again 24 hours after the last pass
 
-  compile_assets:
-    command: npm run build
-    rerun_window: "never"  # ignore history entirely
-
-  one_time_setup:
-    command: ./scripts/initial-setup.sh
-    rerun_window: "forever"  # a past success never expires
+  smoke_test:
+    command: ./scripts/smoke-test.sh
+    rerun_window: "never"  # an earlier pass is never enough
 ```
 
 Accepted values:
 
 | Value | Meaning |
 |-------|---------|
-| `"30m"` | 30 minutes |
-| `"4h"` | 4 hours (default) |
-| `"7d"` | 7 days |
-| `"never"` or `"0"` | Execution history never satisfies the step |
-| `"forever"` | A previous success satisfies the step with no expiry |
+| Not set | A pass does not expire |
+| `"30m"`, `"4h"`, `"7d"` | Run again when the last pass is older than this |
+| `"never"` or `"0"` | An earlier pass is never enough |
+| `"forever"` | A pass does not expire |
 
-Both values only affect the rerun window. If the step has `satisfied_when`
-conditions, or a `check` that reaches a verdict, that verdict decides the
-outcome and the rerun window is never consulted - so `"forever"` will not
-keep a step skipped when its own check says there is work to do.
+- The window only matters when a recorded pass is the reason to skip the step. A
+  passing `check` or `satisfied_when` still skips it.
+- Changed inputs make the step run, even inside the window. The one exception is
+  [`prompt_on_rerun`](#prompt_on_rerun) when nobody can be asked. This does not
+  apply with `settings.state.mode: tree`.
+- To run a step every time, whatever its checks say, use
+  [`force: true`](../configuration/steps.md#always-re-run-a-step) instead.
 
-Set the global default under `settings.defaults`:
+Set a window for all steps under `settings.defaults`:
 
 ```yaml
 settings:
@@ -207,22 +217,20 @@ settings:
     rerun_window: "8h"
 ```
 
-You can also set the global default with the top-level
-`default_rerun_window` key (equivalent):
+You can also use the `default_rerun_window` key (equivalent):
 
 ```yaml
 settings:
   default_rerun_window: "8h"
 ```
 
-Both forms live directly under `settings:`. Bivvy's settings schema is flat
--- there is no nested `settings.execution:` block, and wrapping these keys
-in one will fail validation with an "unknown field" error.
+Both forms live directly under `settings:`. There is no nested
+`settings.execution:` block.
 
 ### `satisfied_when`
 
 Explicit conditions that declare a step's purpose is fulfilled. When
-present, these take priority over `check` and the rerun window.
+present, they decide alone. `check` and recorded results are not used.
 
 ```yaml
 steps:
@@ -234,7 +242,7 @@ steps:
         kind: file
 ```
 
-You can reference named checks from the same step or other steps:
+You can refer to a named check of an earlier step:
 
 ```yaml
 steps:
@@ -244,17 +252,28 @@ steps:
       name: deps_installed
       type: presence
       target: node_modules
+      kind: file
+
+  build:
+    command: npm run build
+    depends_on: [install_deps]
     satisfied_when:
-      - ref: deps_installed          # same-step reference
-      - ref: build.output_exists     # cross-step reference
+      - ref: install_deps.deps_installed
+      - type: presence
+        target: dist/app.js
 ```
+
+The other step must come earlier in the same run. If it is left out, for example
+with `--only` or `--step`, the condition fails and the step runs.
 
 All conditions must pass for the step to be considered satisfied.
 
 ## Workflow-level overrides
 
-Workflows can override `auto_run` for all their steps, and individual step
-overrides can fine-tune behavior further:
+Workflows can override `auto_run` for all the steps they list, and individual
+step overrides can fine-tune behavior further. `auto_run_steps` does not reach
+the steps of
+[included workflows](../configuration/workflows.md#which-settings-reach-included-steps):
 
 ```yaml
 workflows:
@@ -265,15 +284,16 @@ workflows:
     overrides:
       install_deps:
         auto_run: false          # except this one -- prompt first
-        prompt_on_rerun: false   # and skip silently if satisfied
-        rerun_window: "1h"       # with a shorter rerun window
+        prompt_on_rerun: false   # and skip without asking if satisfied
+        rerun_window: "1h"       # run again an hour after the last pass
 ```
 
 Override precedence (highest to lowest):
 
 1. Workflow step override (`workflows.<name>.overrides.<step>`)
-2. Step-level setting (`steps.<name>.auto_run`)
-3. Global default (`settings.defaults.auto_run`)
+2. `auto_run_steps` of the workflow that lists the step
+3. Step-level setting (`steps.<name>.auto_run`)
+4. Global default (`settings.defaults.auto_run`)
 
 ## Forcing a re-run from the CLI
 
@@ -282,9 +302,9 @@ decision engine thinks. Bivvy exposes three CLI flags for this:
 
 | Flag | Effect |
 |------|--------|
-| `--force <step>[,<step>...]` | Force-run the named steps, bypassing `satisfied_when`, `check`/`checks`, recorded results (in tree mode), and the rerun window. Other steps follow the normal decision flow. |
-| `--force-all` | Force-run every step in the workflow, bypassing `satisfied_when`, `check`/`checks`, recorded results (in tree mode), the rerun window, and step-level behavior configuration. Preconditions are still enforced. |
-| `--fresh` | Discard all saved satisfaction records and evaluate every step again. In tree mode, also ignores recorded results; steps run again and record new results. |
+| `--force <step>[,<step>...]` | Run the named steps without asking, whatever `satisfied_when`, `check`/`checks`, and recorded results say. Other steps follow the normal decision flow. |
+| `--force-all` | Do the same for every step in the workflow. |
+| `--fresh` | Ignore recorded results for this run. Steps whose `check` or `satisfied_when` passes are still skipped. All other steps run and record new results. |
 
 Re-run a single step even if it looks satisfied:
 
@@ -298,35 +318,28 @@ Re-run several steps in one go:
 bivvy run --force install_deps,build
 ```
 
-Re-run the whole workflow, ignoring completed checks and step config:
+Re-run the whole workflow:
 
 ```bash
 bivvy run --force-all
 ```
 
-Throw away saved satisfaction records, then evaluate normally:
+Run without using recorded results:
 
 ```bash
 bivvy run --fresh
 ```
 
-`--force` / `--force-all` run the listed steps regardless of
-`satisfied_when`, `check`/`checks`, recorded results, or the rerun window. They do not override
-a failing precondition or a failed dependency - those still block the step,
-because they describe conditions under which running the step would be
-unsafe rather than unnecessary. `--fresh` clears prior state but still
-respects `check`, `satisfied_when`, and `auto_run` once it re-evaluates, so a
-step whose `check` passes will still be considered satisfied after `--fresh`.
-With `settings.state.mode: tree`, `--fresh` also ignores recorded results,
-so every step without a passing `check` runs again and records its new
-result. `requires_passed` still applies.
+None of these flags bypass a failing precondition, a failed dependency, or
+[`requires_passed`](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed).
+Those rules mean the step can't run safely, not that it isn't needed.
 
 ## Examples
 
 ### Fast CI workflow
 
-Auto-run everything, skip satisfied steps silently, trust recent runs for
-a short window:
+Auto-run everything, skip satisfied steps without asking, and run steps again
+when their last pass is more than 30 minutes old:
 
 ```yaml
 settings:
@@ -352,6 +365,7 @@ steps:
     check:
       type: presence
       target: node_modules
+      kind: file
 ```
 
 ### Mixed approach
@@ -368,5 +382,5 @@ steps:
     command: rails db:reset
     auto_run: false    # always ask first
     confirm: true      # and require explicit confirmation
-    rerun_window: "never"  # never skip based on history
+    rerun_window: "never"  # an earlier pass is never enough
 ```

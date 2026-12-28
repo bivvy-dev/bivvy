@@ -44,9 +44,9 @@ bivvy run -s install_deps,migrate_db
 | `--only` | | Run only specified steps (comma-separated) |
 | `--skip` | | Skip specified steps (comma-separated) |
 | `--skip-behavior` | | How to handle skipped dependencies |
-| `--force` | `-f` | Force re-run of specified steps (comma-separated), bypassing `satisfied_when`, `check`/`checks`, the rerun window, and recorded results (in tree mode) |
-| `--force-all` | | Force re-run of every step, bypassing `satisfied_when`, `check`/`checks`, the rerun window, recorded results (in tree mode), and step-level behavior configuration. Preconditions are still enforced |
-| `--fresh` | | Discard all saved satisfaction records and evaluate every step again. In tree mode, also ignores recorded results; steps run again and record new results |
+| `--force` | `-f` | Run the listed steps (comma-separated) without asking, whatever `satisfied_when`, `check`/`checks`, and recorded results say |
+| `--force-all` | | Do the same for every step. Preconditions and `requires_passed` still apply |
+| `--fresh` | | Ignore [recorded results](../configuration/state.md#recorded-results) for this run. Steps whose `check` or `satisfied_when` passes are still skipped |
 | `--resume` | | Resume interrupted run |
 | `--save-preferences` | | Save prompt answers |
 | `--dry-run` | | Preview without executing |
@@ -55,6 +55,7 @@ bivvy run -s install_deps,migrate_db
 | `--no-diagnostic-funnel` | | Disable diagnostic analysis, use legacy pattern matching |
 | `--non-interactive` | | Use defaults, never show prompts |
 | `--json` | | Output a single JSON report on stdout, never show prompts |
+| `--verbose` | `-v` | Show all output, and why each step runs |
 | `--trust` | | Approve new remote config, script, and template source URLs without asking, and remember them. See [Approve remote URLs](../configuration/index.md#approve-remote-urls) |
 | `--ci` | | Deprecated: use `--non-interactive` and `--env ci` instead |
 
@@ -102,25 +103,23 @@ Force re-run of node_deps:
 bivvy run --force=node_deps
 ```
 
-Force re-run of every step in the workflow, bypassing completed checks,
-`satisfied_when`, the rerun window, and step-level behavior configuration
-(preconditions are still enforced):
+Run every step in the workflow, whatever its checks and earlier results say.
+Preconditions and `requires_passed` still apply:
 
 ```bash
 bivvy run --force-all
 ```
 
-Discard saved satisfaction records and evaluate every step again. Unlike
-`--force-all`, this still uses each step's checks. It only ignores earlier
-"satisfied" records:
+Run without using recorded results. Unlike `--force-all`, this still skips steps
+whose `check` or `satisfied_when` passes:
 
 ```bash
 bivvy run --fresh
 ```
 
-With `settings.state.mode: tree`, `--fresh` also ignores recorded results, so every step without a passing `check` runs again and records its new result. `requires_passed` still applies.
+Each step that runs records its new result. `requires_passed` still applies.
 
-Preview what would run:
+Preview what would run. A dry run asks nothing, installs nothing, and does not say which [tools are missing](../configuration/requirements.md#when-bivvy-looks-for-a-tool):
 
 ```bash
 bivvy run --dry-run
@@ -156,6 +155,28 @@ While a workflow runs, Bivvy pins a progress bar at the bottom of the
 terminal showing overall workflow progress (`X/Y steps`) and elapsed
 time. Step output and status messages scroll above it, so the bar
 stays visible without disrupting log output.
+
+To see why each step runs, use `--verbose`:
+
+```bash
+bivvy run --verbose
+```
+
+A line below the name of each step that runs then says why:
+
+```text
+[1/2] lint
+      Reason: inputs changed since the last run in this folder
+```
+
+The line only shows with the flag, not with `output: verbose` in your config. `--json`
+reports the reason too, as `decision_reason`.
+
+At the end, the summary says why other steps did not run:
+
+- `Already passed`: the step passed before with the same [inputs](../configuration/state.md#recorded-results).
+- `Check passed`: the step's `check` passed.
+- `Already satisfied`: the step's `satisfied_when` conditions passed.
 
 The pinned bar is suppressed when:
 
@@ -197,9 +218,31 @@ The report includes:
 
 - Overall run status (`completed`, `failed`, `blocked`, or `interrupted`) and `exit_code`.
 - The starting git `tree_id` (or `null` outside a git repository) and the session `log_path` (or `null` if logging is disabled).
-- A `steps` array with each step's `decision` (`passed`, `failed`, `reused_recorded_result`, `blocked`, `waiting_for_slot`, `skipped`, `cancelled`, or `dry_run`), `ran`, `decision_reason`, `block_reason`, timing, exit code, and masked output.
+- A `steps` array with each step's `decision` (see below), `ran`, `decision_reason`, `block_reason`, timing, exit code, and masked output.
 
-When a step reuses a recorded result, `decision_reason` says why, for example `step inputs unchanged relative to main baseline 1a2b3c4d5e6f` or `reused passed result for tree 1a2b3c4d5e6f`.
+Each step has one `decision`:
+
+| `decision` | Meaning |
+|------------|---------|
+| `passed` | The step ran and passed |
+| `failed` | The step ran and failed |
+| `reused_recorded_result` | The step did not run, because it already passed with the same [inputs](../configuration/state.md#recorded-results) |
+| `satisfied` | The step did not run, because its `check` or `satisfied_when` passed. This is not a recorded pass. |
+| `skipped` | The step was left out or left alone. See `skip_reason`. |
+| `blocked` | The step could not run. See `block_reason`. |
+| `waiting_for_slot` | The step is waiting for a run slot |
+| `cancelled` | The step was stopped while it ran |
+| `dry_run` | This is a `--dry-run`, so nothing ran. A real run may still skip the step. |
+
+`decision_reason` explains the decision in words, also for steps that ran. For example:
+
+- `no recorded result for the current inputs`
+- `inputs changed since the last run in this folder`
+- `inputs changed during the last run in this folder: build/version.txt`
+- `passed 5 minutes ago with the same inputs`
+- `check failed: ✗ node_modules not found`
+- `the step's rerun window has passed`
+- `forced`
 
 Other top-level fields:
 
@@ -219,7 +262,7 @@ Each step also has:
 | `status` | `completed`, `failed`, `skipped`, `blocked`, `timed_out`, `cancelled`, `waiting_for_slot`, or `pending` (never reached) |
 | `planned_action` | What Bivvy planned before running: `run`, `skip_completed`, `skip_explicit`, `skip_dependency`, `skip_environment`, `skip_resumed`, `skip_not_selected`, or `block` |
 | `block_reason` | `precondition_failed`, `dependency_failed`, `dependency_unsatisfied`, `run_locked`, `requirement_not_met`, `slot_unavailable`, or `required_steps_not_passed` |
-| `skip_reason` | Why the step was skipped, or `null` |
+| `skip_reason` | `completed` (reused a recorded result), `satisfied` (its own check passed), `prompt_policy` ([`prompt_on_rerun`](../guides/auto-run.md#prompt_on_rerun) is set and nobody can be asked), or another reason, such as `skip_flag` or `dependency_skipped`. `null` if the step was not skipped. |
 | `attempts` | How many times the step was tried |
 | `command` | The command (`[SENSITIVE]` for sensitive steps) |
 | `timeout` | The step's time limit in seconds, or `null` |
@@ -241,21 +284,56 @@ If the run cannot finish, Bivvy writes one JSON error object to stderr instead a
 
 When `--non-interactive` or `--json` is set, Bivvy never waits for keyboard input, even inside a terminal:
 
-- Steps that would ask to re-run reuse their earlier result instead.
+- A step with [`prompt_on_rerun: true`](../guides/auto-run.md#prompt_on_rerun) that succeeded recently is not run again, even if its inputs changed. If they changed, this does not count as a pass. This does not apply with `settings.state.mode: tree`.
 - Steps that would ask for confirmation (`confirm`, `sensitive`, or `auto_run: false`) run without asking.
-- Step prompts use their `default`. A prompt with no default stops the run with exit code `1` and the error `Prompt '<key>' requires a value in non-interactive mode. Set via env var, template input, or provide a default.`
+- Step prompts use their `default`. A prompt with no default stops the run with exit code `1` and the error `Prompt '<key>' requires a value in non-interactive mode. Give the prompt a default, or set <key> under vars. If a template asks for it, set <key> under the step's inputs.`
 - Failed steps stay failed. No recovery menu is shown.
+- Nothing is installed. A step whose tool is missing or whose service is not running is blocked, and so are the steps that depend on it. A tool of an inactive version manager is used without asking. See [What happens when a tool is not ready](../configuration/requirements.md#what-happens-when-a-tool-is-not-ready).
 - A new remote config, script, or template source URL stops the run with exit code `2`. Pass `--trust` to approve it.
+
+## Answer Questions With Environment Variables
+
+When you run Bivvy in a terminal, you can answer some of its questions ahead of time. Set an environment variable named after the question and the step or tool, in capital letters. This runs a step named `deploy` without asking for its confirmation:
+
+```bash
+CONFIRM_DEPLOY=yes bivvy run
+```
+
+| Variable | Question |
+|---|---|
+| `CONFIRM_<STEP>` | Run a step with `confirm: true`? |
+| `SENSITIVE_<STEP>` | Run a step with `sensitive: true`? |
+| `AUTORUN_<STEP>` | Run a step with `auto_run: false`? |
+| `RERUN_<STEP>` | Run a step with `prompt_on_rerun: true` again? |
+| `INSTALL_<TOOL>` | Install a missing tool? |
+| `MANAGED_INSTALL_<TOOL>` | Install a managed version when only the system's version is there? |
+| `CONFIRM_FIX_<STEP>` | Run the fix you chose for a failed step? |
+
+- For yes, use `yes`, `y`, `true`, or `1`. For no, use `no`, `n`, `false`, or `0`. Capital letters make no difference.
+- Any other value stops the run with exit code `2`. The error names the variable, but not its value.
+- For a question from a step's own `prompts`, use the prompt's `key` in capital letters. Bivvy passes the text on as it is.
+- If a name contains a hyphen, most shells can't set the variable directly. Use `env`:
+
+```bash
+env CONFIRM_DEPLOY-APP=yes bivvy run
+```
+
+These questions can't be answered this way:
+
+- Whether to clear the cache or the run history. Add `--force` to `bivvy cache clear` or `bivvy history --clear` instead.
+- Whether to trust a new remote URL. Use `--trust` instead.
+
+In a run where nobody can be asked, such as with `--non-interactive` or in CI, Bivvy asks nothing, so these variables have no effect. A question from a step's own `prompts` gets its `default`. For a template, set the value under `inputs`.
 
 ## Exit Codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | All steps completed, reused a recorded result, or were skipped |
-| 1 | One or more steps failed during execution |
+| 1 | One or more steps failed during execution, even if other steps were blocked |
 | 2 | Configuration not found or invalid |
 | 3 | Project folder could not be found or read |
 | 5 | Template could not be resolved |
-| 6 | One or more steps were blocked and could not run (for example, a missing [`requires_passed`](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed) prerequisite, a failed precondition, an unsatisfied dependency, an unmet requirement, no free run slot, or another run holding the step's [run lock](../configuration/steps.md#run-lock)) |
+| 6 | One or more steps were blocked and could not run (for example, a step in [`requires_passed`](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed) has not passed, a failed precondition, an unsatisfied dependency, a missing tool or stopped service, no free run slot, or another run holding the step's [run lock](../configuration/steps.md#run-lock)) |
 | 10 | Unexpected internal error |
 | 130 | Interrupted (Ctrl+C) or cancelled with `bivvy cancel` |

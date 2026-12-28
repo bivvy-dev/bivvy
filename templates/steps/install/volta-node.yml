@@ -12,7 +12,7 @@ step:
     - volta
   check:
     type: execution
-    command: "node --version"
+    command: 'volta which node | grep -q ''tools.image.node'''
     validation: success
 
 environment_impact:

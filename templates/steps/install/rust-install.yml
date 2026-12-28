@@ -2,12 +2,12 @@ name: rust-install
 description: "Install Rust toolchain via rustup"
 category: install
 version: "1.0.0"
-platforms: [macos, linux, windows]
+platforms: [macos, linux]
 
 step:
   title: "Install Rust"
   description: "Install the Rust toolchain using rustup"
-  command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
+  command: 'script="$(curl --proto ''=https'' --tlsv1.2 -sSf https://sh.rustup.rs)" && sh -c "$script" sh -y'
   check:
     type: execution
     command: "rustc --version"

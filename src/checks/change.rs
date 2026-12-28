@@ -3,8 +3,11 @@
 //! Detects whether a specific target has changed from a known baseline
 //! by computing a SHA-256 hash and comparing it to a stored value.
 
+use super::change_target::effective_kind;
+use super::check_folder::CheckFolder;
 use super::{ChangeKind, CheckResult, OnChange, SizeLimit};
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// Result of hashing a change check target.
@@ -16,6 +19,10 @@ pub enum HashResult {
     SizeLimitExceeded { actual: u64, limit: u64 },
     /// Target not found or could not be read.
     NotFound(String),
+    /// Target is a folder, which has no content to compare.
+    Folder(String),
+    /// Target exists but could not be read.
+    Unreadable(String),
     /// An error occurred during hashing.
     Error(String),
 }
@@ -27,7 +34,16 @@ pub fn hash_file(path: &Path) -> HashResult {
             let hash = Sha256::digest(&contents);
             HashResult::Ok(format!("sha256:{}", hex::encode(hash)))
         }
-        Err(e) => HashResult::NotFound(format!("Cannot read {}: {}", path.display(), e)),
+        Err(e) => read_failure(path, &e),
+    }
+}
+
+fn read_failure(path: &Path, error: &std::io::Error) -> HashResult {
+    let message = format!("Cannot read {}: {}", path.display(), error);
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => HashResult::NotFound(message),
+        _ if path.is_dir() => HashResult::Folder(message),
+        _ => HashResult::Unreadable(message),
     }
 }
 
@@ -56,7 +72,6 @@ pub fn hash_glob(pattern: &str, project_root: &Path, size_limit: &SizeLimit) -> 
         return HashResult::NotFound(format!("No files matched pattern '{}'", pattern));
     }
 
-    // Check total size against limit
     if let SizeLimit {
         max_bytes: Some(limit),
     } = size_limit
@@ -83,11 +98,12 @@ pub fn hash_glob(pattern: &str, project_root: &Path, size_limit: &SizeLimit) -> 
             .replace('\\', "/");
         match std::fs::read(path) {
             Ok(contents) => entries.push((rel, contents)),
-            Err(e) => return HashResult::Error(format!("Cannot read {}: {}", path.display(), e)),
+            Err(e) => {
+                return HashResult::Unreadable(format!("Cannot read {}: {}", path.display(), e))
+            }
         }
     }
 
-    // Sort for deterministic hashing
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
@@ -99,12 +115,8 @@ pub fn hash_glob(pattern: &str, project_root: &Path, size_limit: &SizeLimit) -> 
 }
 
 /// Hash the stdout of a command.
-pub fn hash_command(command: &str, project_root: &Path) -> HashResult {
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(project_root)
-        .output();
+pub fn hash_command<'a>(command: &str, folder: impl Into<CheckFolder<'a>>) -> HashResult {
+    let output = folder.into().shell_command(command).output();
 
     match output {
         Ok(o) if o.status.success() => {
@@ -113,12 +125,9 @@ pub fn hash_command(command: &str, project_root: &Path) -> HashResult {
         }
         Ok(o) => {
             let code = o.status.code().unwrap_or(-1);
-            HashResult::Error(format!(
-                "Command '{}' failed with exit code {}",
-                command, code
-            ))
+            HashResult::Error(format!("Command failed with exit code {code}"))
         }
-        Err(e) => HashResult::Error(format!("Failed to execute '{}': {}", command, e)),
+        Err(e) => HashResult::Error(format!("Command could not be started: {e}")),
     }
 }
 
@@ -127,26 +136,18 @@ pub fn hash_command(command: &str, project_root: &Path) -> HashResult {
 /// Dispatches to [`hash_file`], [`hash_glob`], or [`hash_command`] depending on
 /// the `ChangeKind`. Returns the hash as a `Result<String, String>` for convenience.
 pub fn hash_target(target: &str, kind: &ChangeKind, project_root: &Path) -> Result<String, String> {
-    let result = match kind {
-        ChangeKind::File => {
-            let path = if Path::new(target).is_absolute() {
-                std::path::PathBuf::from(target)
-            } else {
-                project_root.join(target)
-            };
-            hash_file(&path)
-        }
-        ChangeKind::Glob => hash_glob(target, project_root, &SizeLimit::default()),
-        ChangeKind::Command => hash_command(target, project_root),
+    let kind = effective_kind(target, *kind, project_root);
+    let size_limit = match kind {
+        ChangeKind::File => SizeLimit::none(),
+        ChangeKind::Glob | ChangeKind::Command => SizeLimit::default(),
     };
-
-    match result {
+    match compute_target_hash(target, kind, project_root, &size_limit) {
         HashResult::Ok(hash) => Ok(hash),
         HashResult::NotFound(msg) => Err(msg),
         HashResult::SizeLimitExceeded { actual, limit } => {
             Err(format!("Size limit exceeded: {} > {}", actual, limit))
         }
-        HashResult::Error(msg) => Err(msg),
+        HashResult::Folder(msg) | HashResult::Unreadable(msg) | HashResult::Error(msg) => Err(msg),
     }
 }
 
@@ -161,7 +162,7 @@ pub fn check_size_limit(path: &Path, size_limit: &SizeLimit) -> Option<(u64, u64
 
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(_) => return None, // File doesn't exist, will be caught by hash
+        Err(_) => return None,
     };
 
     let size = metadata.len();
@@ -204,20 +205,29 @@ pub fn evaluate_change_result(
     on_change: &OnChange,
     require_step: Option<&str>,
 ) -> CheckResult {
-    let Some(baseline) = baseline_hash else {
-        return CheckResult::indeterminate(
-            format!(
-                "\u{25C7} No baseline for {} - this run will establish it",
-                target
-            ),
-            format!(
-                "No baseline exists for {}. This run will establish the baseline.",
-                target
-            ),
-        );
-    };
+    match baseline_hash {
+        Some(baseline) => {
+            evaluate_change(target, current_hash != baseline, on_change, require_step)
+        }
+        None => without_baseline(target),
+    }
+}
 
-    let changed = current_hash != baseline;
+/// Return the result of a change check that has nothing to compare `target` with.
+pub(super) fn without_baseline(target: &str) -> CheckResult {
+    CheckResult::indeterminate(
+        format!("\u{25C7} No baseline for {target} - this run will establish it"),
+        format!("No baseline exists for {target}. This run will establish the baseline."),
+    )
+}
+
+/// Turn whether `target` changed into the result of a change check.
+pub(super) fn evaluate_change(
+    target: &str,
+    changed: bool,
+    on_change: &OnChange,
+    require_step: Option<&str>,
+) -> CheckResult {
     match (changed, on_change) {
         (true, OnChange::Proceed) => CheckResult::failed(
             format!("\u{25B3} {} changed - step will run", target),
@@ -256,13 +266,15 @@ pub fn evaluate_change_result(
 }
 
 /// Compute the hash for a change check target.
-pub fn compute_target_hash(
+pub fn compute_target_hash<'a>(
     target: &str,
     kind: ChangeKind,
-    project_root: &Path,
+    folder: impl Into<CheckFolder<'a>>,
     size_limit: &SizeLimit,
 ) -> HashResult {
-    match kind {
+    let folder = folder.into();
+    let project_root = folder.project_root;
+    match effective_kind(target, kind, project_root) {
         ChangeKind::File => {
             let path = if Path::new(target).is_absolute() {
                 Path::new(target).to_path_buf()
@@ -270,7 +282,6 @@ pub fn compute_target_hash(
                 project_root.join(target)
             };
 
-            // Check size limit for files
             if let Some((actual, limit)) = check_size_limit(&path, size_limit) {
                 return HashResult::SizeLimitExceeded { actual, limit };
             }
@@ -278,7 +289,7 @@ pub fn compute_target_hash(
             hash_file(&path)
         }
         ChangeKind::Glob => hash_glob(target, project_root, size_limit),
-        ChangeKind::Command => hash_command(target, project_root),
+        ChangeKind::Command => hash_command(target, folder),
     }
 }
 
@@ -288,8 +299,6 @@ mod tests {
     use crate::checks::CheckOutcome;
     use std::fs;
     use tempfile::TempDir;
-
-    // --- File hashing tests ---
 
     #[test]
     fn hash_file_produces_consistent_hash() {
@@ -324,8 +333,6 @@ mod tests {
         let result = hash_file(Path::new("/nonexistent/file.txt"));
         assert!(matches!(result, HashResult::NotFound(_)));
     }
-
-    // --- Glob hashing tests ---
 
     #[test]
     fn hash_glob_hashes_matching_files() {
@@ -380,8 +387,6 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 
-    // --- Command hashing tests ---
-
     #[test]
     fn hash_command_success() {
         let temp = TempDir::new().unwrap();
@@ -407,8 +412,6 @@ mod tests {
         let result = hash_command("exit 1", temp.path());
         assert!(matches!(result, HashResult::Error(_)));
     }
-
-    // --- Size limit tests ---
 
     #[test]
     fn size_limit_not_exceeded() {
@@ -440,8 +443,6 @@ mod tests {
 
         assert!(check_size_limit(&path, &SizeLimit::none()).is_none());
     }
-
-    // --- Change result evaluation tests ---
 
     #[test]
     fn proceed_fails_when_changed() {
@@ -533,8 +534,6 @@ mod tests {
         assert!(result.description.contains("No baseline"));
     }
 
-    // --- compute_target_hash tests ---
-
     #[test]
     fn compute_file_hash() {
         let temp = TempDir::new().unwrap();
@@ -587,12 +586,9 @@ mod tests {
         assert!(matches!(result, HashResult::SizeLimitExceeded { .. }));
     }
 
-    // --- Glob size limit tests ---
-
     #[test]
     fn glob_size_limit_exceeded() {
         let temp = TempDir::new().unwrap();
-        // Create two files that together exceed the limit
         fs::write(temp.path().join("a.rb"), "x".repeat(60)).unwrap();
         fs::write(temp.path().join("b.rb"), "x".repeat(60)).unwrap();
 
@@ -631,5 +627,48 @@ mod tests {
 
         let result = compute_target_hash("*.rb", ChangeKind::Glob, temp.path(), &SizeLimit::none());
         assert!(matches!(result, HashResult::Ok(_)));
+    }
+
+    #[test]
+    fn file_target_with_a_wildcard_hashes_the_files_it_matches() {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("a.rb"), "aaa").unwrap();
+        fs::write(temp.path().join("b.rb"), "bbb").unwrap();
+
+        let as_file = hash_target("*.rb", &ChangeKind::File, temp.path());
+        let as_glob = hash_target("*.rb", &ChangeKind::Glob, temp.path());
+        assert!(as_file.is_ok(), "{as_file:?}");
+        assert_eq!(as_file, as_glob);
+
+        let limited =
+            |limit: &SizeLimit| compute_target_hash("?.rb", ChangeKind::File, temp.path(), limit);
+        assert!(matches!(limited(&SizeLimit::none()), HashResult::Ok(_)));
+        assert!(matches!(
+            limited(&SizeLimit::bytes(5)),
+            HashResult::SizeLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn folder_target_is_not_a_missing_file() {
+        let temp = TempDir::new().unwrap();
+        assert!(matches!(hash_file(temp.path()), HashResult::Folder(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_is_not_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let locked = temp.path().join("locked.txt");
+        fs::write(&locked, "content").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(matches!(hash_file(&locked), HashResult::Unreadable(_)));
+        assert!(matches!(
+            hash_glob("*.txt", temp.path(), &SizeLimit::default()),
+            HashResult::Unreadable(_)
+        ));
     }
 }

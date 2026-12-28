@@ -19,12 +19,12 @@ Options:
       --skip-behavior <SKIP_BEHAVIOR>  How to handle skipped step dependencies [default: skip_with_dependents]
       --debug                          Enable debug logging
   -f, --force <FORCE>                  Force re-run of specified steps (comma-separated)
-      --force-all                      Force re-run of every step in the workflow, bypassing all checks and step-level configuration
+      --force-all                      Run every step in the workflow without asking, whatever its checks and earlier results say
       --trust                          Trust remote config, script, and template source URLs without prompting
       --resume                         Resume an interrupted run
       --save-preferences               Save prompt answers for future runs
       --dry-run                        Preview commands without executing
-      --fresh                          Discard all persisted satisfaction records and evaluate everything fresh
+      --fresh                          Ignore recorded results for this run; steps whose own checks pass are still skipped
       --non-interactive                Use defaults, no prompts
       --json                           Output run result as JSON
   -e, --env <ENV>                      Target environment (e.g., development, ci, staging)

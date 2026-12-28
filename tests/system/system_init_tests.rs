@@ -915,6 +915,8 @@ fn init_detects_nx_workspace() {
         config.contains("nx-build"),
         "Nx workspace should include nx-build step"
     );
+    let hint = "    # Needed, with your own value: inputs: { output: apps/web/dist }\n";
+    assert!(config.contains(hint), "{config}");
 }
 
 /// Turborepo detected via turbo.json.
@@ -936,6 +938,8 @@ fn init_detects_turborepo() {
         config.contains("turbo-build"),
         "Turborepo should include turbo-build step"
     );
+    let hint = "    # Needed, with your own value: inputs: { output: apps/web/dist }\n";
+    assert!(config.contains(hint), "{config}");
 }
 
 /// Lerna monorepo detected via lerna.json.

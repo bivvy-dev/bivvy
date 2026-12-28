@@ -12,7 +12,7 @@ step:
     - brew
   check:
     type: execution
-    command: "php --version"
+    command: "brew list --versions php"
     validation: success
 
 environment_impact:

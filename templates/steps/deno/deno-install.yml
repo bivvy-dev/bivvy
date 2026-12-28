@@ -12,18 +12,7 @@ step:
   command: "deno install"
   requires:
     - deno
-  checks:
-    - type: presence
-      target: deno.lock
-    - type: change
-      target: deno.json
-      on_change: proceed
-    - type: change
-      target: deno.jsonc
-      on_change: proceed
-    - type: change
-      target: deno.lock
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Dependencies are cached in DENO_DIR (defaults to ~/.cache/deno)"

@@ -7,12 +7,12 @@ platforms: [macos, linux]
 step:
   title: "Install Node.js"
   description: "Install the project's Node.js version using nvm"
-  command: "nvm install"
+  command: '. "$${NVM_DIR:-$HOME/.nvm}/nvm.sh" --no-use; nvm install'
   requires:
     - nvm
   check:
     type: execution
-    command: "node --version"
+    command: '[ -n "$NVM_DIR" ] || NVM_DIR="$HOME/.nvm"; . "$NVM_DIR/nvm.sh" --no-use && nvm which'
     validation: success
 
 environment_impact:

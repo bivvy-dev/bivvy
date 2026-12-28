@@ -37,34 +37,34 @@ Complete reference for every configurable field in Bivvy. See the annotated YAML
 | `log_retention_mb` | int | `500` | Max total size of log files in MB. See [Event log](../guides/event-log.md#retention). |
 | `env` | map | `{}` | Global environment variables |
 | `env_file` | path | - | Global env file to load |
-| `secret_env` | list | `[]` | Additional patterns to mask in output |
+| `secret_env` | list | `[]` | Exact names of additional variables whose values are masked. See [Secret Masking](../configuration/secrets.md). |
 | `parallel` | bool | `false` | Start independent steps at the same time. See [Parallel Execution](../configuration/settings.md#parallel-execution). |
 | `max_parallel` | int | `4` | Max concurrent steps when `parallel` is on. Values below `1` are treated as `1`. |
 | `history_retention` | int | `50` | Execution history entries to keep |
 | `diagnostic_funnel` | bool | `true` | Use diagnostic funnel pipeline for step failure recovery |
 | `auto_update` | bool | `true` | Enable automatic background updates |
-| `default_rerun_window` | string | - | Global default rerun window for all steps (e.g., `"4h"`, `"30m"`, `"7d"`) |
+| `default_rerun_window` | string | - | Run steps again when their last pass is older than this (e.g., `"4h"`, `"30m"`, `"7d"`). When not set, a pass does not expire. |
 | `default_environment` | string | - | Default environment when `--env` is not set |
 | `environments` | map of [EnvironmentConfig](#environment-config) | `{}` | Custom environment definitions |
 | `defaults` | [Defaults](#defaults) | `{}` | Default values for step behavior flags |
 | `run_slots` | [RunSlots](#run-slots) | `{}` | Machine-wide run-slot budget and pre-run disk/load checks |
-| `state` | [State](#state) | `{}` | State storage mode (`folder` or `tree`) and result key configuration |
+| `state` | [State](#state) | `{}` | Where step results are kept, and what makes an earlier result stop counting |
 
 ### State
 
-Controls where step state is stored and what decides whether a recorded result matches. See [Tree-Keyed State and Shared Baselines](../configuration/settings.md#tree-keyed-state-and-shared-baselines).
+Controls where step results are kept, and what makes an earlier result stop counting for every step. See [State and Recorded Results](../configuration/settings.md#state-and-recorded-results).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mode` | `folder` \| `tree` | `folder` | `folder` keeps state for each project folder; `tree` (alias `shared`) shares step results across every worktree (separate checkout) of a git repository |
-| `baseline_branch` | string | `"main"` | Branch whose clean passing runs update each step's shared baseline |
-| `max_entries` | int | `500` | Most recorded results kept for each step. The oldest are removed first, and the current baseline is always kept. Minimum `1`. |
-| `key.platform` | bool | `true` | Include `{os}-{arch}` in the result key |
-| `key.settings` | bool | `true` | Include the step's command, hooks, YAML environment variables, `env_file` path, `requires_sudo`, and `input_files` in the result key |
-| `key.environment` | bool | `false` | Include the active Bivvy environment name in the result key |
-| `key.workflow` | bool | `false` | Include the workflow name in the result key |
-| `key.env` | list | `[]` | Extra environment variable names whose values are hashed into the key |
-| `key.commands` | list | `[]` | Commands whose output is included in the key (for example `rustc --version`). They run in the project folder. If one fails, Bivvy runs the step and does not save its result, so steps that list it in `requires_passed` stay blocked. |
+| `mode` | `folder` \| `tree` | `folder` | `folder` keeps results for each project folder; `tree` (alias `shared`) shares them across every worktree (separate checkout) of a git repository |
+| `baseline_branch` | string | `"main"` | No longer has any effect |
+| `max_entries` | int | `500` | Most recorded results kept for each step. The least recently used are removed first. Minimum `1`. |
+| `key.platform` | bool | `true` | Count the operating system and processor type |
+| `key.settings` | bool | `true` | Count the step's command, hooks, environment variables set in YAML or an `env_file`, `requires_sudo`, and `input_files` patterns |
+| `key.environment` | bool | `false` | Count the active Bivvy environment name |
+| `key.workflow` | bool | `false` | Count the workflow name |
+| `key.env` | list | `[]` | Environment variables whose values count. Bivvy never saves the values themselves. |
+| `key.commands` | list | `[]` | Commands whose output counts (for example `rustc --version`). They run in the project folder. If one fails, every step without a passing `check` runs, and its result does not count for `requires_passed`. |
 
 ### Run Slots
 
@@ -87,13 +87,13 @@ Project-wide (or system-wide) defaults for step behavior. Step-level settings ov
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `auto_run` | bool | `true` | Whether steps auto-run when the pipeline says they need to run. When `false`, the user is prompted before each step executes. |
-| `prompt_on_rerun` | bool | `false` | Whether to prompt before re-running a recently completed step. When `false`, recently-completed steps are silently skipped. |
-| `rerun_window` | string | `"4h"` | Default rerun window for all steps. Accepts duration strings: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`. |
+| `prompt_on_rerun` | bool | `false` | Whether to ask before skipping a step that passed recently. When `false`, the step is skipped without asking. See [`prompt_on_rerun`](../guides/auto-run.md#prompt_on_rerun). |
+| `rerun_window` | string | - | Run steps again when their last pass is older than this: `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"` (an earlier pass is never enough), or `"forever"`. When not set, a pass does not expire, and `prompt_on_rerun` treats the last 4 hours as recent. |
 | `timeout` | int \| string | - | Default wall-clock timeout for all steps (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off). |
 | `no_output_timeout` | int \| string | - | Default no-output watchdog limit for all steps (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off). |
 | `after_always` | bool | `false` | Run step `after` hooks even when a step fails, stops in a `before` hook, or is cancelled |
 | `slot_weight` | int \| `"all"` | `1` | Default machine-wide run-slot weight for steps when `settings.run_slots.budget` is set |
-| `reuse_recorded_result` | bool | mode default | Return recorded tree-keyed passing results without re-running (`true` by default in `tree` mode, `false` in `folder` mode) |
+| `reuse_recorded_result` | bool | `true` | Skip a step that already passed with the same inputs. Set it to `false` to turn this off. |
 
 ### Step
 
@@ -109,13 +109,13 @@ At minimum, a step needs either `command` or `template`.
 | `depends_on` | list | `[]` | Steps that must run first |
 | `check` | [Check](#check) | - | Single check (presence, execution, change) |
 | `checks` | list of [Check](#check) | `[]` | Multiple checks (implicit all) |
-| `satisfied_when` | list of [SatisfactionCondition](#satisfaction-condition) | `[]` | Conditions declaring step fulfilled (inline checks or refs to named checks). All must pass. Takes priority over `check`. |
+| `satisfied_when` | list of [SatisfactionCondition](#satisfaction-condition) | `[]` | Conditions that say the step's work is done (inline checks or refs to named checks). All must pass. When set, they decide alone: `check` and recorded results are not used. |
 | `precondition` | [Check](#check) | - | Gate that must pass before step runs (not bypassed by `--force` or `--force-all`) |
 | `skippable` | bool | `true` | User can skip interactively |
 | `required` | bool | `false` | Cannot be skipped |
 | `auto_run` | bool | - | Auto-run when pipeline says step needs to run. `None` = use global default. |
 | `confirm` | bool | `false` | Always prompt user before running (never auto-runs) |
-| `prompt_on_rerun` | bool | `false` | Ask before re-running a step satisfied only by a recent successful run |
+| `prompt_on_rerun` | bool | `false` | Ask before skipping a step that passed recently. Has no effect when `settings.state.mode` is `tree`. |
 | `allow_failure` | bool | `false` | Continue workflow on failure |
 | `retry` | int | `0` | Retry attempts on failure |
 | `env` | map | `{}` | Step-specific env vars |
@@ -124,17 +124,17 @@ At minimum, a step needs either `command` or `template`.
 | `required_env` | list | `[]` | Env vars that must be set |
 | `prompts` | list of [Prompt](#prompt) | `[]` | Interactive prompts |
 | `output` | [StepOutput](#step-output) | - | Output settings override |
-| `rerun_window` | string | - | How long a previous run counts as "recent enough" (e.g., `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`) |
+| `rerun_window` | string | - | Run the step again when its last pass is older than this (e.g., `"4h"`, `"30m"`, `"7d"`, `"0"`/`"never"`, `"forever"`). See [`rerun_window`](../guides/auto-run.md#rerun_window). |
 | `sensitive` | bool | `false` | Hide command and suppress output |
-| `force` | bool | `false` | Always re-run, bypassing `check`/`checks`/`satisfied_when` (equivalent to listing the step in `--force` on every run; preconditions still apply) |
+| `force` | bool | `false` | Run every time, whatever `check`/`checks`/`satisfied_when` and recorded results say. Still asks if the step sets `confirm` or `sensitive`. Preconditions and `requires_passed` still apply. |
 | `run_lock` | bool | `false` | Let only one locked step run at a time in this worktree, across all runs. `bivvy status --active` shows it and `bivvy cancel` can stop it. See [Run Lock](../configuration/steps.md#run-lock). |
 | `slot_weight` | int \| `"all"` | `1` | Machine-wide run slots the step uses while it runs (`0` uses no slots). `weight` is another name for this field. |
 | `timeout` | int \| string | - | Maximum wall-clock duration before stopping the step and its child processes as failed (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off) |
 | `no_output_timeout` | int \| string | - | Maximum duration without stdout or stderr output before stopping the step and its child processes as failed (seconds, or `"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"1d"`; `0`, `"none"`, or `"off"` turns it off) |
-| `input_files` | list | `[]` | File globs (with optional `!` exclusions) judged against the shared baseline when `settings.state.mode` is `tree` (alias `input_globs`) |
+| `input_files` | list | `[]` | Files that affect the step (patterns, with optional `!` exclusions; alias `input_globs`). When empty, all project files count. See [Input Files](../configuration/steps.md#input-files-input_files). |
 | `result_key` | object | - | Extra inputs for this step's recorded result: `env` (variable names), `commands` (their output counts), and `files` (default `true`; `false` ignores file changes). See [Result Key Inputs](../configuration/steps.md#result-key-inputs-result_key). |
-| `requires_passed` | list \| object | - | Named steps that must have passed on their current inputs before this step may run (checked on every run including `--only`; hard by default unless `{ steps: [...], hard: false }`) |
-| `reuse_recorded_result` | bool | mode default | Return a recorded passing result from tree-keyed state without re-running when this step's inputs already passed |
+| `requires_passed` | list | - | Steps that must have passed on their current inputs before this step may run. Applies on every run, and no flag bypasses it. See [Requiring Passed Steps](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed). |
+| `reuse_recorded_result` | bool | `true` | Skip the step when it already passed with the same inputs. Set it to `false` to turn this off. |
 | `requires_sudo` | bool | `false` | Needs elevated permissions |
 | `before` | list | `[]` | Commands to run before step |
 | `after` | list | `[]` | Commands to run after step |
@@ -154,7 +154,7 @@ Tagged union - the `type` field determines which other fields apply. All check t
 | `type` | `"presence"` | - | **Required** |
 | `name` | string | - | Optional name for `satisfied_when` refs |
 | `target` | string | - | File path or binary name |
-| `kind` | `file` \| `binary` \| `custom` | inferred | Inferred from `target` if omitted: paths with `/`, `.`, or `~` are `file`; simple names are `binary` |
+| `kind` | `file` \| `binary` \| `custom` | inferred | Inferred from `target` if omitted: targets with `/` or `.` are `file`; simple names are `binary`. `~` does not stand for the home folder. Set `file` for a folder such as `node_modules`. |
 | `command` | string | - | Command for `kind: custom` (exits 0 = present) |
 
 #### Execution Check
@@ -172,15 +172,17 @@ Tagged union - the `type` field determines which other fields apply. All check t
 |-------|------|---------|-------------|
 | `type` | `"change"` | - | **Required** |
 | `name` | string | - | Optional name for `satisfied_when` refs |
-| `target` | string | - | **Required.** File path, glob pattern, or command to hash |
-| `kind` | `file` \| `glob` \| `command` | `file` | Target type |
-| `on_change` | `proceed` \| `fail` \| `require` | `proceed` | What a detected change means: `proceed` = step should run; `fail` = unexpected drift; `require` = records `require_step` in the check result. `require` does not currently change what Bivvy runs - the check reaches no verdict either way |
+| `target` | string | - | **Required.** File path, glob pattern, or command to compare. `.` compares all of the [step's inputs](../configuration/completed-checks.md#watch-all-of-a-steps-inputs) with its last run in this folder. |
+| `kind` | `file` \| `glob` \| `command` | `file` | Target type. A `file` target with `*` or `?` is treated as a glob. |
+| `on_change` | `proceed` \| `fail` \| `require` | `proceed` | What a detected change means: `proceed` = the step runs; `fail` = the step runs, and Bivvy reports the change as unexpected; `require` = records `require_step` in the check result. `require` does not currently change what Bivvy runs - the check reaches no verdict either way |
 | `require_step` | string | - | Step named in the check result when `on_change: require` and a change is detected |
-| `baseline` | `each_run` \| `first_run` | `each_run` | When the baseline hash is updated |
+| `baseline` | `each_run` \| `first_run` | `each_run` | Compare with the last successful run, or with the first one |
 | `baseline_snapshot` | string | - | Compare against a named snapshot instead of run-based baseline |
 | `baseline_git` | string | - | Compare against content at a git ref |
-| `size_limit` | int \| `null` | `52428800` (50 MB) | Max total bytes before refusing to hash. `null` = no limit |
-| `scope` | `project` \| `workflow` | `project` | Baseline isolation scope |
+| `size_limit` | int \| `null` | `52428800` (50 MB) | Largest size in bytes that Bivvy compares. `null` = no limit |
+| `scope` | `project` \| `workflow` | `project` | Whether all workflows compare with the same earlier run, or each with its own |
+
+With the target `.`, you can't set `baseline`, `baseline_snapshot`, `baseline_git`, `size_limit`, or `scope`.
 
 #### Combinator Checks
 
@@ -193,11 +195,12 @@ Tagged union - the `type` field determines which other fields apply. All check t
 `all`: every sub-check must pass. `any`: at least one sub-check must pass.
 
 Sub-checks that cannot reach a verdict (for example a `change` check on a file
-that does not exist) are neither passes nor failures. `all` still fails as soon
+that has never existed) are neither passes nor failures. `all` still fails as soon
 as one sub-check definitely fails, but if none fail and any were undecided the
 combinator reports no verdict. `any` still passes as soon as one sub-check
 passes, but if every branch was undecided it reports no verdict rather than a
-failure. In both cases Bivvy moves on to the next satisfaction signal.
+failure. For a step's `check` or `checks`, Bivvy then looks at the step's
+[recorded results](../configuration/state.md#recorded-results).
 
 ### Satisfaction Condition
 
@@ -206,9 +209,9 @@ Used in the step's `satisfied_when` list. Each entry is one of:
 | Form | Fields | Description |
 |------|--------|-------------|
 | Inline check | Same fields as [Check](#check) | Evaluated directly |
-| Named ref | `ref: <name>` | Reference a named check. Unqualified names resolve on the same step; `step_name.check_name` references another step's check |
+| Named ref | `ref: <name>` | Reference a named check. Unqualified names resolve on the same step; `step_name.check_name` references the check of another step that comes earlier in the same run |
 
-All conditions must pass for the step to be satisfied. When `satisfied_when` is present, it takes priority over `check` -- a failing `satisfied_when` prevents the step from being skipped even if `check` would pass.
+All conditions must pass for the step to be satisfied. When a step has `satisfied_when` conditions, they decide alone. If one does not pass, the step runs, even if its `check` would pass.
 
 ### Prompt
 
@@ -234,11 +237,13 @@ All conditions must pass for the step to be satisfied. When `satisfied_when` is 
 | `steps` | list of string or `{ workflow: <name> }` | `[]` | Ordered step names and/or included workflows to execute. See [Including Other Workflows](../configuration/workflows.md#including-other-workflows). |
 | `overrides` | map of [StepOverride](#step-override) | `{}` | Per-step behavior overrides |
 | `settings` | [WorkflowSettings](#workflow-settings) | - | Workflow-level settings |
-| `auto_run_steps` | bool | - | Override `auto_run` for all steps in this workflow. Individual step overrides take precedence. |
-| `env` | map | `{}` | Workflow-level env vars |
-| `env_file` | path | - | Workflow-level env file |
-| `force` | list | `[]` | Steps to always force when this workflow runs (unioned with CLI `--force`); each entry must reference a defined step |
-| `force_all` | bool | `false` | Force every step in this workflow, equivalent to `--force-all` (preconditions still apply) |
+| `auto_run_steps` | bool | - | Override `auto_run` for the steps this workflow lists. Individual step overrides take precedence. |
+| `env` | map | `{}` | Env vars for the steps this workflow lists |
+| `env_file` | path | - | Env file for the steps this workflow lists |
+| `force` | list | `[]` | Steps to always force when this workflow runs (added to CLI `--force`), also steps of included workflows; each entry must reference a defined step |
+| `force_all` | bool | `false` | Force every step this workflow lists (preconditions and `requires_passed` still apply) |
+
+`settings`, `auto_run_steps`, `env`, `env_file`, and `force_all` do not reach the steps of included workflows. `overrides` and `force` do, for the steps you name. See [Which Settings Reach Included Steps](../configuration/workflows.md#which-settings-reach-included-steps).
 
 ### Step Override
 
@@ -256,8 +261,10 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 | `slot_weight` | int \| `"all"` | - | Override step's `slot_weight`. `weight` is another name for this field. |
 | `input_files` | list | - | Override the files that affect the step's recorded result (alias `input_globs`) |
 | `result_key` | object | - | Replace the step's `result_key` |
-| `requires_passed` | list \| object | - | Override the steps that must have passed first |
+| `requires_passed` | list | - | Replace the list of steps that must have passed first (`[]` removes it) |
 | `reuse_recorded_result` | bool | - | Override whether a recorded pass is reused |
+| `env` | map | `{}` | Env vars for this step. They replace the step's own values; a variable set in the shell still wins. |
+| `non_interactive` | bool | - | Override whether the step runs without asking anything |
 
 > **Note:** The schema also accepts `skip_prompt` (bool) and `required` (bool)
 > for backward compatibility, but these fields are not read by the runner.
@@ -269,8 +276,8 @@ Used inside `workflows.<name>.overrides.<step>` to tweak step behavior for a spe
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `non_interactive` | bool | `false` | Force non-interactive mode |
-| `after_always` | bool | - | Default `after_always` setting for steps in this workflow |
+| `non_interactive` | bool | `false` | Run the steps this workflow lists without asking anything |
+| `after_always` | bool | - | Default `after_always` setting for the steps this workflow lists |
 
 ### Template Source
 
@@ -345,7 +352,7 @@ Used inside `steps.<name>.environments.<env>`. All fields are optional - only sp
 | `slot_weight` | int \| `"all"` | Override machine-wide run slots the step uses. `weight` is another name for this field. |
 | `input_files` | list | Override the files that affect the step's recorded result (alias `input_globs`) |
 | `result_key` | object | Replace the step's `result_key` |
-| `requires_passed` | list \| object | Override the steps that must have passed first |
+| `requires_passed` | list | Replace the list of steps that must have passed first (`[]` removes it) |
 | `reuse_recorded_result` | bool | Override whether a recorded pass is reused |
 
 ### Extends
@@ -397,8 +404,9 @@ Used inside the top-level `requirements` map.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `check` | [CustomRequirementCheck](#custom-requirement-check) | **required** | How to verify the requirement |
-| `install_template` | string | - | Template for installation |
-| `install_hint` | string | - | Human-readable install instructions |
+| `install_command` | string | - | Command that installs the tool. Bivvy asks before it runs it. See [Let Bivvy install your tool](../configuration/requirements.md#let-bivvy-install-your-tool). |
+| `install_template` | string | - | Template whose command installs the tool. Used only when `install_command` is not set. |
+| `install_hint` | string | - | Shown when the tool is missing. Bivvy never runs it. |
 
 ### Custom Requirement Check
 
@@ -416,7 +424,7 @@ Tagged union - the `type` field determines which other fields apply.
 
 A self-contained workflow file. The file stem becomes the workflow name, so
 `.bivvy/workflows/release.yml` defines a workflow named `release` that you
-can run with `bivvy run release`.
+can run with `bivvy run -w release`.
 
 A workflow file may carry its own step definitions, vars, and workflow
 declaration. When loaded, its contents are spliced into the merged config at
@@ -465,10 +473,12 @@ adds optional `description`, `steps`, and `vars`.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `description` | string | **required** | Human-readable description |
-| `type` | `string` \| `number` \| `boolean` \| `enum` | **required** | Input type |
+| `type` | `string` \| `number` \| `boolean` \| `enum` \| `path` | **required** | Input type. `path` is a file or folder inside the project. |
 | `required` | bool | `false` | Must be provided |
 | `default` | varies | - | Default value |
 | `values` | list | `[]` | Valid values (for `enum` type) |
+| `example` | string | - | Value to show when a required input is missing |
+| `prompt` | object | - | Question to ask in a terminal when the input is not set: `question`, `type`, and `options` |
 
 ### Template Step
 
@@ -477,9 +487,19 @@ adds optional `description`, `steps`, and `vars`.
 | `title` | string | - | Display title (supports `${input}`) |
 | `description` | string | - | Description |
 | `command` | string | - | Command (supports `${input}`) |
+| `requires` | list | `[]` | Tools the step needs |
 | `check` | [Check](#check) | - | Single completion check |
-| `checks` | list of [Check](#check) | `[]` | Multiple completion checks |
+| `checks` | list of [Check](#check) | - | Multiple completion checks |
+| `satisfied_when` | list of [SatisfactionCondition](#satisfaction-condition) | - | Conditions that decide alone whether the work is done |
+| `precondition` | [Check](#check) | - | Check that must pass before the step runs |
+| `input_files` | list | - | Files that affect the step |
+| `result_key` | object | - | Variables and commands that affect the step |
+| `requires_passed` | list | - | Steps that must have passed first |
+| `force` | bool | - | Run every time |
+| `rerun_window` | string | - | Run again when the last pass is older than this |
 | `env` | map | `{}` | Environment variables |
+
+A project step can replace each of these. See [Override Template Values](../templates/index.md#override-template-values).
 
 ### Environment Impact
 

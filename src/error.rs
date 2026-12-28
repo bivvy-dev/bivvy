@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::config::AddressRefusal;
+use crate::runner::required_steps::StartRefusal;
 
 /// Core error type for Bivvy operations.
 #[derive(Debug, Error)]
@@ -100,6 +101,28 @@ pub enum BivvyError {
     /// A step could not obtain a machine-wide run slot or was refused by a pre-run resource check.
     #[error("{message}")]
     SlotUnavailable { message: String },
+
+    /// A step did not start because steps in its `requires_passed` have not passed.
+    #[error("{0}")]
+    RequiredStepsUnmet(StartRefusal),
+
+    /// Recorded step results could not be read or saved.
+    #[error("Could not save step results to {path}: {source}. Make sure you can read and write that file and its folder, then try again.")]
+    StepResultsNotSaved {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    /// The baselines of a step's last run could not be removed before it runs again.
+    #[error("Could not remove what the last run of step '{step}' watched: {source}. Make sure you can write to bivvy's folder in your home folder, then try again.")]
+    BaselinesNotRemoved {
+        step: String,
+        source: std::io::Error,
+    },
+
+    /// An environment variable that answers a yes/no question has another value.
+    #[error("The environment variable {variable} answers a yes/no question. Set it to yes, no, y, n, true, false, 1 or 0, or unset it to be asked.")]
+    InvalidAnswer { variable: String },
 
     /// Shell operation failed (e.g., spawning a debug shell).
     #[error("Shell error: {message}")]

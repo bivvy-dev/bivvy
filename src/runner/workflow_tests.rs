@@ -412,7 +412,6 @@ fn run_with_ui_executes_simple_step() {
     assert!(result.success);
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
-    // Verify the command actually ran
     assert!(
         marker.exists(),
         "step command should have created marker file"
@@ -473,7 +472,6 @@ fn run_with_ui_interactive_no_check_auto_runs() {
         .unwrap();
 
     assert!(result.success);
-    // Steps with no checks auto-run without prompting
     assert!(ui.prompts_shown().is_empty());
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
@@ -483,7 +481,6 @@ fn run_with_ui_interactive_no_check_auto_runs() {
 fn run_with_ui_incomplete_check_auto_runs() {
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("ran.txt");
-    // Don't create marker.txt — so the check will NOT pass
 
     let config: BivvyConfig = serde_yaml::from_str(
         r#"
@@ -544,16 +541,13 @@ fn run_with_ui_incomplete_check_auto_runs() {
         .unwrap();
 
     assert!(result.success);
-    // Unsatisfied steps auto-run without prompting
     assert!(ui.prompts_shown().is_empty());
-    // Verify command actually ran
     assert!(marker.exists(), "step should run when check does not pass");
 }
 
 #[test]
 fn run_with_ui_auto_skips_when_satisfied() {
     let temp = TempDir::new().unwrap();
-    // Create the file so the check passes
     fs::write(temp.path().join("marker.txt"), "done").unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -615,9 +609,7 @@ fn run_with_ui_auto_skips_when_satisfied() {
         .unwrap();
 
     assert!(result.success);
-    // Satisfied steps auto-skip without prompting
     assert!(ui.prompts_shown().is_empty());
-    // Step should be check-passed (not skipped) since check succeeded
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
     assert!(result.steps[0].check_result.is_some());
@@ -688,9 +680,7 @@ fn run_with_ui_force_reruns_satisfied_step() {
         .unwrap();
 
     assert!(result.success);
-    // No prompts — force bypasses satisfaction and auto-runs
     assert!(ui.prompts_shown().is_empty());
-    // Step should have run (not skipped)
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
 }
@@ -778,7 +768,6 @@ fn run_with_ui_force_all_reruns_every_satisfied_step() {
     assert!(result.success);
     assert!(ui.prompts_shown().is_empty());
     assert_eq!(result.steps.len(), 2);
-    // Both steps ran despite their checks passing.
     assert!(!result.steps[0].skipped);
     assert!(!result.steps[1].skipped);
 }
@@ -846,7 +835,6 @@ fn run_with_ui_step_level_force_reruns_satisfied_step() {
         .unwrap();
 
     assert!(result.success);
-    // Step ran despite the check passing.
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
 }
@@ -865,8 +853,6 @@ fn workflow_force_all_in_yaml_reruns_every_satisfied_step() {
     fs::write(temp.path().join("a.marker"), "done").unwrap();
     fs::write(temp.path().join("b.marker"), "done").unwrap();
 
-    // Workflow declares force_all: true. After merge_force_directives, this
-    // should land in RunOptions.force_all and the runner should bypass checks.
     let config: BivvyConfig = serde_yaml::from_str(
         r#"
             workflows:
@@ -876,15 +862,6 @@ fn workflow_force_all_in_yaml_reruns_every_satisfied_step() {
         "#,
     )
     .unwrap();
-
-    let args = crate::cli::args::RunArgs {
-        workflow: "default".to_string(),
-        ..Default::default()
-    };
-    let (force, force_all) =
-        crate::cli::commands::run::merge_force_directives(&args, config.workflows.get("default"));
-    assert!(force_all, "workflow.force_all should propagate");
-    assert!(force.is_empty());
 
     let mut steps = HashMap::new();
     steps.insert(
@@ -915,11 +892,7 @@ fn workflow_force_all_in_yaml_reruns_every_satisfied_step() {
     );
 
     let mut runner = WorkflowRunner::new(&config, steps);
-    let options = RunOptions {
-        force,
-        force_all,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::default();
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
@@ -964,8 +937,6 @@ fn workflow_force_list_in_yaml_reruns_only_listed_steps() {
     fs::write(temp.path().join("install.marker"), "done").unwrap();
     fs::write(temp.path().join("build.marker"), "done").unwrap();
 
-    // Workflow declares force: [build]. After merging, only "build" is
-    // forced — "install" still skips when its check passes.
     let config: BivvyConfig = serde_yaml::from_str(
         r#"
             workflows:
@@ -975,16 +946,6 @@ fn workflow_force_list_in_yaml_reruns_only_listed_steps() {
         "#,
     )
     .unwrap();
-
-    let args = crate::cli::args::RunArgs {
-        workflow: "default".to_string(),
-        ..Default::default()
-    };
-    let (force, force_all) =
-        crate::cli::commands::run::merge_force_directives(&args, config.workflows.get("default"));
-    assert!(!force_all);
-    assert!(force.contains("build"));
-    assert!(!force.contains("install"));
 
     let mut steps = HashMap::new();
     steps.insert(
@@ -1015,11 +976,7 @@ fn workflow_force_list_in_yaml_reruns_only_listed_steps() {
     );
 
     let mut runner = WorkflowRunner::new(&config, steps);
-    let options = RunOptions {
-        force,
-        force_all,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::default();
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
@@ -1055,14 +1012,10 @@ fn workflow_force_list_in_yaml_reruns_only_listed_steps() {
     assert!(result.success);
     assert_eq!(result.steps.len(), 2);
 
-    // "install" should be check-passed (check satisfied, step not forced)
-    // — that path produces a result with check_result populated and the
-    // command never ran.
     let install_result = result.steps.iter().find(|s| s.name == "install").unwrap();
     assert!(install_result.check_result.is_some());
     assert!(install_result.exit_code.is_none());
 
-    // "build" should have run (forced via workflow.force list).
     let build_result = result.steps.iter().find(|s| s.name == "build").unwrap();
     assert!(build_result.check_result.is_none());
     assert!(build_result.exit_code.is_some());
@@ -1112,7 +1065,6 @@ fn run_with_ui_silent_skip_when_not_interactive() {
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
-    // Not interactive — should silently skip
 
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
@@ -1142,9 +1094,7 @@ fn run_with_ui_silent_skip_when_not_interactive() {
         .unwrap();
 
     assert!(result.success);
-    // No prompts should have been shown
     assert!(ui.prompts_shown().is_empty());
-    // Step should be check-passed (not skipped)
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].skipped);
     assert!(result.steps[0].check_result.is_some());
@@ -1214,7 +1164,6 @@ fn run_with_ui_silent_skip_when_prompt_on_rerun_false() {
         .unwrap();
 
     assert!(result.success);
-    // Should NOT have prompted even though interactive
     assert!(ui.prompts_shown().is_empty());
     assert!(!result.steps[0].skipped);
     assert!(result.steps[0].check_result.is_some());
@@ -1245,7 +1194,6 @@ fn run_with_ui_sensitive_step_prompts() {
 
     let mut ui = MockUI::new();
     ui.set_interactive(true);
-    // Only sensitive prompt is shown — no general run prompt
     ui.set_prompt_response("sensitive_deploy", "yes");
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -1276,7 +1224,6 @@ fn run_with_ui_sensitive_step_prompts() {
         .unwrap();
 
     assert!(result.success);
-    // No run prompt — only sensitive prompt
     assert!(!ui.prompts_shown().contains(&"run_deploy".to_string()));
     assert!(ui.prompts_shown().contains(&"sensitive_deploy".to_string()));
     assert!(!result.steps[0].skipped);
@@ -1308,7 +1255,6 @@ fn run_with_ui_sensitive_not_skippable_declined_errors() {
 
     let mut ui = MockUI::new();
     ui.set_interactive(true);
-    // User declines
     ui.set_prompt_response("sensitive_deploy", "no");
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -1375,7 +1321,6 @@ fn run_with_ui_workflow_non_interactive_suppresses_prompts() {
     let mut ui = MockUI::new();
     ui.set_interactive(true);
 
-    // Even though UI is interactive, workflow_non_interactive should suppress prompts
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
         .run_with_ui(
@@ -1399,7 +1344,6 @@ fn run_with_ui_workflow_non_interactive_suppresses_prompts() {
                 event_bus: &mut EventBus::new(),
             },
             true,
-            // workflow_non_interactive
             &HashMap::new(),
         )
         .unwrap();
@@ -1446,7 +1390,6 @@ fn run_with_ui_step_override_disables_prompt_on_rerun() {
     let mut ui = MockUI::new();
     ui.set_interactive(true);
 
-    // Override prompt_on_rerun to false for this step
     let mut overrides = HashMap::new();
     overrides.insert(
         "install".to_string(),
@@ -1484,7 +1427,6 @@ fn run_with_ui_step_override_disables_prompt_on_rerun() {
         .unwrap();
 
     assert!(result.success);
-    // Should NOT have prompted because override disables it
     assert!(ui.prompts_shown().is_empty());
     assert!(!result.steps[0].skipped);
     assert!(result.steps[0].check_result.is_some());
@@ -1532,9 +1474,7 @@ fn failed_step_stops_dependent_step() {
         })
         .unwrap();
 
-    // Should return Ok (not Err), but marked as failed
     assert!(!result.success);
-    // Only the failing step ran; after_fail was blocked by dependency failure
     assert_eq!(result.steps.len(), 1);
     assert_eq!(result.steps[0].name, "failing");
     assert!(!result.steps[0].success);
@@ -1583,9 +1523,7 @@ fn allow_failure_continues_to_next_step() {
         })
         .unwrap();
 
-    // Workflow reports failure (a step failed)
     assert!(!result.success);
-    // Both steps ran
     assert_eq!(result.steps.len(), 2);
 
     let failing = result.steps.iter().find(|s| s.name == "failing").unwrap();
@@ -1613,8 +1551,6 @@ fn step_execution_error_does_not_abort_workflow() {
     )
     .unwrap();
 
-    // A step with a before-hook that fails causes execute_step to return Err.
-    // With allow_failure, the workflow should continue to the next step.
     let mut broken_step = make_step("broken", "echo main", vec![]);
     broken_step.hooks.before = vec!["exit 1".to_string()];
     broken_step.behavior.allow_failure = true;
@@ -1644,9 +1580,7 @@ fn step_execution_error_does_not_abort_workflow() {
         })
         .unwrap();
 
-    // Workflow completed (not Err), but not fully successful
     assert!(!result.success);
-    // Both steps were processed
     assert_eq!(result.steps.len(), 2);
 
     let broken = result.steps.iter().find(|s| s.name == "broken").unwrap();
@@ -1670,9 +1604,6 @@ fn step_execution_error_stops_when_not_allow_failure() {
     )
     .unwrap();
 
-    // Before-hook failure with allow_failure = false (default).
-    // Previously this returned Err and aborted the entire run.
-    // Now it should produce a WorkflowResult with success=false.
     let mut broken_step = make_step("broken", "echo main", vec![]);
     broken_step.hooks.before = vec!["exit 1".to_string()];
 
@@ -1701,9 +1632,7 @@ fn step_execution_error_stops_when_not_allow_failure() {
         })
         .unwrap();
 
-    // Returns Ok (not Err), marked as failed
     assert!(!result.success);
-    // Only broken step ran; healthy was blocked
     assert_eq!(result.steps.len(), 1);
     assert!(!result.steps[0].success);
     assert!(!marker.exists());
@@ -1834,7 +1763,6 @@ fn run_with_ui_shows_error_output_on_failure() {
         .unwrap();
 
     assert!(!result.success);
-    // Captured stderr should be surfaced as the error output (no internal exit code noise)
     assert!(workflow_display.has_message("something went wrong"));
 }
 
@@ -1895,7 +1823,6 @@ fn run_with_ui_error_block_indent_single_step() {
         !blocks.is_empty(),
         "expected an error block from failed step"
     );
-    // [1/1] is 5 chars wide, plus one space → indent 6
     assert_eq!(
         blocks[0].3, 6,
         "error block indent should match `[1/1] ` width"
@@ -1908,7 +1835,6 @@ fn run_with_ui_error_block_indent_single_step() {
 fn run_with_ui_error_block_indent_two_digit_total() {
     let temp = TempDir::new().unwrap();
 
-    // 10 steps: only the first one runs and fails; the rest are blocked.
     let mut yaml = String::from("workflows:\n  default:\n    steps: [");
     let names: Vec<String> = (1..=10).map(|i| format!("s{}", i)).collect();
     yaml.push_str(&names.join(", "));
@@ -1962,7 +1888,6 @@ fn run_with_ui_error_block_indent_two_digit_total() {
         !blocks.is_empty(),
         "expected an error block from failed step"
     );
-    // [1/10] is 6 chars wide, plus one space → indent 7
     assert_eq!(
         blocks[0].3, 7,
         "error block indent should match `[1/10] ` width"
@@ -1984,7 +1909,6 @@ fn allow_failure_lets_all_dependent_steps_run() {
     )
     .unwrap();
 
-    // Step a fails but has allow_failure; b and c form a chain
     let mut step_a = make_step("a", "exit 1", vec![]);
     step_a.behavior.allow_failure = true;
 
@@ -2022,7 +1946,6 @@ fn allow_failure_lets_all_dependent_steps_run() {
         .unwrap();
 
     assert!(!result.success);
-    // All 3 steps ran despite a's failure
     assert_eq!(result.steps.len(), 3);
 
     let step_a_result = result.steps.iter().find(|s| s.name == "a").unwrap();
@@ -2054,7 +1977,6 @@ fn independent_steps_continue_after_failure() {
         "failing".to_string(),
         make_step("failing", "exit 1", vec![]),
     );
-    // independent has no depends_on, so it should still run
     steps.insert(
         "independent".to_string(),
         make_step(
@@ -2079,7 +2001,6 @@ fn independent_steps_continue_after_failure() {
         .unwrap();
 
     assert!(!result.success);
-    // Both steps should appear in results
     assert_eq!(result.steps.len(), 2);
     let failing = result.steps.iter().find(|s| s.name == "failing").unwrap();
     let independent = result
@@ -2107,7 +2028,6 @@ fn transitive_dependency_blocked() {
     )
     .unwrap();
 
-    // a fails → b blocked (depends on a) → c blocked (depends on b)
     let mut steps = HashMap::new();
     steps.insert("a".to_string(), make_step("a", "exit 1", vec![]));
     steps.insert(
@@ -2142,7 +2062,6 @@ fn transitive_dependency_blocked() {
         .unwrap();
 
     assert!(!result.success);
-    // Only a ran; b and c were blocked
     assert_eq!(result.steps.len(), 1);
     assert_eq!(result.steps[0].name, "a");
     assert!(!marker_b.exists());
@@ -2208,7 +2127,6 @@ fn run_with_ui_auto_runs_all_steps_without_prompting() {
 
     assert!(result.success);
     assert_eq!(result.steps.len(), 2);
-    // Steps auto-run without prompting
     assert!(ui.prompts_shown().is_empty());
     assert!(!result.steps[0].skipped);
     assert!(!result.steps[1].skipped);
@@ -2330,7 +2248,6 @@ fn run_with_ui_no_prompt_when_not_skippable() {
         .unwrap();
 
     assert!(result.success);
-    // No run prompt for non-skippable steps
     assert!(!ui.prompts_shown().contains(&"run_required".to_string()));
 }
 
@@ -2358,7 +2275,6 @@ fn run_with_ui_no_prompt_when_non_interactive() {
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
-    // Not interactive (default)
 
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
@@ -2455,9 +2371,7 @@ fn run_with_ui_satisfied_step_auto_skips_no_prompts() {
         .unwrap();
 
     assert!(result.success);
-    // No prompts at all — satisfied steps auto-skip silently
     assert!(ui.prompts_shown().is_empty());
-    // Step is check-passed (not skipped)
     assert!(!result.steps[0].skipped);
     assert!(result.steps[0].check_result.is_some());
 }
@@ -2519,11 +2433,8 @@ fn run_with_ui_blocked_step_shows_warning() {
         .unwrap();
 
     assert!(!result.success);
-    // The dependent step should show a blocked message naming the failed dep
     assert!(workflow_display.has_message("Blocked (dependency 'failing' failed)"));
 }
-
-// --- 1E-2: Gap checking integration tests ---
 
 use crate::requirements::checker::GapChecker;
 use crate::requirements::probe::EnvironmentProbe;
@@ -2562,7 +2473,6 @@ fn run_with_ui_proceeds_when_all_satisfied() {
 
     let (probe, registry) = make_gap_checker();
     let mut checker = GapChecker::new(&registry, &probe, temp.path());
-    // Pre-cache as satisfied
     checker.seed_cache("fake-tool", RequirementStatus::Satisfied);
 
     let mut ui = MockUI::new();
@@ -2662,9 +2572,7 @@ fn run_with_ui_warns_on_system_only() {
         )
         .unwrap();
 
-    // Should succeed — SystemOnly allows proceeding
     assert!(result.success);
-    // Warning should be shown
     assert!(ui.has_warning("System ruby detected"));
 }
 
@@ -2693,11 +2601,8 @@ fn run_with_ui_errors_on_unknown_requirement() {
 
     let (probe, registry) = make_gap_checker();
     let mut checker = GapChecker::new(&registry, &probe, temp.path());
-    // Unknown is not cached — it's the default for unknown requirements
-    // But we can pre-cache it for clarity
     checker.seed_cache("nonexistent-xyz", RequirementStatus::Unknown);
 
-    // Non-interactive (default MockUI) → engine skips the step (soft block)
     let mut ui = MockUI::new();
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -2727,8 +2632,11 @@ fn run_with_ui_errors_on_unknown_requirement() {
         )
         .unwrap();
 
-    // Engine decides Skip(RequirementNotMet) — step is skipped, workflow continues
-    assert!(!result.steps.is_empty() || !result.skipped.is_empty());
+    assert_eq!(crate::cli::exit_code_for_workflow(&result), 6);
+    assert_eq!(
+        result.step_reports[0].decision_reason.as_deref(),
+        Some("Blocked (nonexistent-xyz is missing: bivvy can't install it). Next: Define nonexistent-xyz under 'requirements' in the config, or correct its name in 'requires', then run bivvy again")
+    );
 }
 
 #[test]
@@ -2764,7 +2672,6 @@ fn run_with_ui_non_interactive_fails_on_missing() {
         },
     );
 
-    // Non-interactive → engine skips the step (soft block)
     let mut ui = MockUI::new();
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -2793,8 +2700,11 @@ fn run_with_ui_non_interactive_fails_on_missing() {
     );
 
     let result = result.unwrap();
-    // Engine decides Skip(RequirementNotMet) — step is skipped, workflow continues
-    assert!(!result.steps.is_empty() || !result.skipped.is_empty());
+    assert_eq!(crate::cli::exit_code_for_workflow(&result), 6);
+    assert_eq!(
+        result.step_reports[0].decision_reason.as_deref(),
+        Some("Blocked (missing-tool is missing: bivvy can't install it). Next: brew install missing-tool, then run bivvy again")
+    );
 }
 
 #[test]
@@ -2867,8 +2777,11 @@ fn run_with_ui_interactive_warns_on_missing() {
         result.step_reports[0].block_reason,
         Some(crate::runner::json_report::BlockReasonKind::RequirementNotMet)
     );
-    assert!(ui.has_warning("Missing requirement"));
-    assert!(ui.has_warning("brew install missing-tool"));
+    assert_eq!(
+        result.step_reports[0].decision_reason.as_deref(),
+        Some("Blocked (missing-tool is missing: bivvy can't install it). Next: brew install missing-tool, then run bivvy again")
+    );
+    assert!(ui.warnings().is_empty());
 }
 
 #[test]
@@ -2884,7 +2797,6 @@ fn run_with_ui_no_gaps_when_requires_empty() {
     )
     .unwrap();
 
-    // Step with empty requires — no gap checking needed
     let step = make_step("hello", "echo hello", vec![]);
 
     let mut steps = HashMap::new();
@@ -2927,7 +2839,6 @@ fn run_with_ui_no_gaps_when_requires_empty() {
         .unwrap();
 
     assert!(result.success);
-    // No warnings should appear
     assert!(ui.warnings().is_empty());
 }
 
@@ -2970,7 +2881,6 @@ fn run_filters_only_environments() {
         })
         .unwrap();
 
-    // ci_only should be skipped in development
     assert_eq!(result.steps.len(), 1);
     assert!(result.skipped.contains(&"ci_only".to_string()));
 }
@@ -3014,7 +2924,6 @@ fn run_includes_matching_only_environments() {
         })
         .unwrap();
 
-    // ci_only should run in ci environment
     assert_eq!(result.steps.len(), 2);
     assert!(result.skipped.is_empty());
 }
@@ -3031,7 +2940,6 @@ fn run_empty_only_environments_runs_always() {
     .unwrap();
 
     let mut steps = HashMap::new();
-    // Empty only_environments = run in all environments
     let step = make_step("always", "echo always", vec![]);
     assert!(step.scoping.only_environments.is_empty());
     steps.insert("always".to_string(), step);
@@ -3159,13 +3067,8 @@ fn run_with_progress_respects_only_environments() {
     assert!(skipped_names.contains(&"ci_only".to_string()));
 }
 
-// --- 7C: Runner environment tests ---
-
 #[test]
 fn runner_env_override_depends_on_changes_graph() {
-    // If CI overrides change depends_on, the graph should reflect the new ordering.
-    // Base: a (no deps), b depends_on [a], c depends_on [b]
-    // CI override: c depends_on [a] instead of [b]  — c can now run right after a.
     let config: BivvyConfig = serde_yaml::from_str(
         r#"
             workflows:
@@ -3181,7 +3084,6 @@ fn runner_env_override_depends_on_changes_graph() {
         "b".to_string(),
         make_step("b", "echo b", vec!["a".to_string()]),
     );
-    // Simulate CI override already applied: c depends_on [a] instead of [b]
     steps.insert(
         "c".to_string(),
         make_step("c", "echo c", vec!["a".to_string()]),
@@ -3190,28 +3092,22 @@ fn runner_env_override_depends_on_changes_graph() {
     let runner = WorkflowRunner::new(&config, steps);
     let graph = runner.build_graph("default").unwrap();
 
-    // c's dependency should be a, not b
     let c_deps = graph.dependencies_of("c").unwrap();
     assert!(c_deps.contains("a"));
     assert!(!c_deps.contains("b"));
 
-    // b and c should be in the same parallel group (both depend only on a)
     let groups = graph.parallel_groups().unwrap();
-    assert_eq!(groups.len(), 2); // [a] then [b, c]
+    assert_eq!(groups.len(), 2);
     assert_eq!(groups[0], vec!["a"]);
     assert!(groups[1].contains(&"b".to_string()));
     assert!(groups[1].contains(&"c".to_string()));
 }
 
-// --- Recovery loop integration tests ---
-
 #[test]
 fn recovery_retry_succeeds() {
-    // Step fails once, user picks Retry, step succeeds on second attempt.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("attempt");
 
-    // Command: create marker on second call (first call fails)
     let cmd = format!(
         "if [ -f {m} ]; then exit 0; else touch {m} && exit 1; fi",
         m = marker.display()
@@ -3276,7 +3172,6 @@ fn recovery_retry_succeeds() {
 
 #[test]
 fn recovery_skip_does_not_block_dependents() {
-    // Step fails, user picks Skip. Dependent step runs.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("dependent_ran.txt");
 
@@ -3339,7 +3234,6 @@ fn recovery_skip_does_not_block_dependents() {
         )
         .unwrap();
 
-    // Skip does NOT add to failed_steps, so dependent should run
     assert_eq!(result.steps.len(), 2);
     let dependent = result.steps.iter().find(|s| s.name == "dependent").unwrap();
     assert!(dependent.success);
@@ -3348,7 +3242,6 @@ fn recovery_skip_does_not_block_dependents() {
 
 #[test]
 fn recovery_abort_stops_workflow() {
-    // Step fails, user picks Abort. No further steps execute.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("should_not_run.txt");
 
@@ -3366,7 +3259,6 @@ fn recovery_abort_stops_workflow() {
         "failing".to_string(),
         make_step("failing", "exit 1", vec![]),
     );
-    // next depends on failing to ensure deterministic ordering
     steps.insert(
         "next".to_string(),
         make_step(
@@ -3414,15 +3306,12 @@ fn recovery_abort_stops_workflow() {
 
     assert!(result.aborted);
     assert!(!result.success);
-    // Only the failing step should have a result; next is blocked by abort
     assert_eq!(result.steps.len(), 1);
     assert!(!marker.exists());
 }
 
 #[test]
 fn recovery_abort_includes_partial_results() {
-    // First step succeeds, second fails and user aborts.
-    // Result should include both steps. Third is blocked by dependency.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -3436,12 +3325,10 @@ fn recovery_abort_includes_partial_results() {
 
     let mut steps = HashMap::new();
     steps.insert("good".to_string(), make_step("good", "echo ok", vec![]));
-    // bad depends on good to enforce ordering
     steps.insert(
         "bad".to_string(),
         make_step("bad", "exit 1", vec!["good".to_string()]),
     );
-    // third depends on bad so it comes after and gets blocked by abort
     steps.insert(
         "third".to_string(),
         make_step("third", "echo third", vec!["bad".to_string()]),
@@ -3484,7 +3371,6 @@ fn recovery_abort_includes_partial_results() {
         .unwrap();
 
     assert!(result.aborted);
-    // good + bad should be in results; third should not
     assert_eq!(result.steps.len(), 2);
     let good = result.steps.iter().find(|s| s.name == "good").unwrap();
     let bad = result.steps.iter().find(|s| s.name == "bad").unwrap();
@@ -3494,7 +3380,6 @@ fn recovery_abort_includes_partial_results() {
 
 #[test]
 fn auto_retry_before_menu() {
-    // retry: 2. Step fails 3 times. Menu shown only after auto-retries exhausted.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -3549,16 +3434,13 @@ fn auto_retry_before_menu() {
         .unwrap();
 
     assert!(result.aborted);
-    // Recovery prompt should have been shown (after auto-retries exhausted)
     assert!(ui.prompts_shown().contains(&"recovery_flaky".to_string()));
-    // Auto-retry messages should appear
     assert!(workflow_display.has_message("Retrying... (attempt 2/3)"));
     assert!(workflow_display.has_message("Retrying... (attempt 3/3)"));
 }
 
 #[test]
 fn auto_retry_succeeds() {
-    // retry: 1. Fails first, succeeds on auto-retry. No menu shown.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("attempt");
 
@@ -3618,15 +3500,12 @@ fn auto_retry_succeeds() {
         .unwrap();
 
     assert!(result.success);
-    // No recovery prompt should have been shown (auto-retry worked)
     assert!(!ui.prompts_shown().contains(&"recovery_flaky".to_string()));
-    // Auto-retry message should appear
     assert!(workflow_display.has_message("Retrying... (attempt 2/2)"));
 }
 
 #[test]
 fn allow_failure_suppresses_menu() {
-    // allow_failure: true. No recovery prompt. Workflow continues.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("next_ran.txt");
 
@@ -3688,16 +3567,13 @@ fn allow_failure_suppresses_menu() {
         )
         .unwrap();
 
-    // No recovery prompt
     assert!(!ui.prompts_shown().contains(&"recovery_failing".to_string()));
-    // Next step still runs
     assert_eq!(result.steps.len(), 2);
     assert!(marker.exists());
 }
 
 #[test]
 fn non_interactive_no_menu() {
-    // Non-interactive: step fails, no prompt, failed_steps populated.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -3720,7 +3596,6 @@ fn non_interactive_no_menu() {
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
-    // Not interactive (default)
 
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
@@ -3751,13 +3626,11 @@ fn non_interactive_no_menu() {
 
     assert!(!result.success);
     assert!(!result.aborted);
-    // No recovery prompt
     assert!(!ui.prompts_shown().contains(&"recovery_failing".to_string()));
 }
 
 #[test]
 fn non_interactive_auto_retry() {
-    // Non-interactive + retry: 1. Retries silently, no menu.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("attempt");
 
@@ -3786,7 +3659,6 @@ fn non_interactive_auto_retry() {
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
-    // Not interactive
 
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
@@ -3816,13 +3688,11 @@ fn non_interactive_auto_retry() {
         .unwrap();
 
     assert!(result.success);
-    // No recovery prompt
     assert!(!ui.prompts_shown().contains(&"recovery_flaky".to_string()));
 }
 
 #[test]
 fn recovery_detail_in_skip() {
-    // After Skip, recovery_detail is set.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -3884,7 +3754,6 @@ fn recovery_detail_in_skip() {
 
 #[test]
 fn recovery_detail_in_retry() {
-    // After successful retry, recovery_detail records the attempt number.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("attempt");
 
@@ -3950,7 +3819,6 @@ fn recovery_detail_in_retry() {
 
 #[test]
 fn hint_shown_on_low_confidence() {
-    // A low-confidence pattern match shows a hint in the error block.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -3962,7 +3830,6 @@ fn hint_shown_on_low_confidence() {
     )
     .unwrap();
 
-    // "command not found: xyz" triggers the low-confidence command_not_found pattern
     let mut steps = HashMap::new();
     steps.insert(
         "broken".to_string(),
@@ -3978,7 +3845,6 @@ fn hint_shown_on_low_confidence() {
     let ctx = InterpolationContext::new();
 
     let mut ui = MockUI::new();
-    // Non-interactive so no recovery menu
     let mut workflow_display = MockWorkflowDisplay::new();
     let result = runner
         .run_with_ui(
@@ -4007,7 +3873,6 @@ fn hint_shown_on_low_confidence() {
         .unwrap();
 
     assert!(!result.success);
-    // Verify hint was passed to show_error_block
     let state = workflow_display.state();
     let blocks = &state.step_error_blocks;
     assert!(!blocks.is_empty());
@@ -4024,11 +3889,9 @@ fn hint_shown_on_low_confidence() {
 
 #[test]
 fn recovery_fix_confirmed_retries() {
-    // User picks Fix, confirms, fix runs, step re-executes.
     let temp = TempDir::new().unwrap();
     let marker = temp.path().join("attempt");
 
-    // Command fails first, succeeds after marker exists
     let cmd = format!(
         "if [ -f {m} ]; then exit 0; else exit 1; fi",
         m = marker.display()
@@ -4043,13 +3906,7 @@ fn recovery_fix_confirmed_retries() {
     )
     .unwrap();
 
-    // Use a command that triggers a known pattern: bundler native ext
     let mut step = make_step("bundler", &cmd, vec![]);
-    // We need stderr to contain the pattern. Since we can't easily produce
-    // stderr with the right pattern from a shell command in a test,
-    // we instead test the fix flow by using explicit prompt responses.
-    // The fix option won't appear without a pattern match, so we use
-    // the custom_fix path instead.
     step.requires = vec![];
 
     let mut steps = HashMap::new();
@@ -4062,11 +3919,8 @@ fn recovery_fix_confirmed_retries() {
     let mut ui = MockUI::new();
     ui.set_interactive(true);
     ui.set_default_prompt_response("yes");
-    // First recovery prompt: pick custom_fix (since no pattern will match)
     ui.queue_prompt_responses("recovery_bundler", vec!["custom_fix"]);
-    // Enter the fix command
     ui.set_prompt_response("custom_fix_bundler", &format!("touch {}", marker.display()));
-    // Confirm fix execution
     ui.set_prompt_response("confirm_fix_bundler", "yes");
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -4102,7 +3956,6 @@ fn recovery_fix_confirmed_retries() {
 
 #[test]
 fn recovery_fix_declined_reprompts() {
-    // User picks Fix, declines confirm, menu re-appears, then aborts.
     let temp = TempDir::new().unwrap();
 
     let config: BivvyConfig = serde_yaml::from_str(
@@ -4124,10 +3977,8 @@ fn recovery_fix_declined_reprompts() {
     let mut ui = MockUI::new();
     ui.set_interactive(true);
     ui.set_default_prompt_response("yes");
-    // First: pick custom_fix, then abort on second prompt
     ui.queue_prompt_responses("recovery_broken", vec!["custom_fix", "abort"]);
     ui.set_prompt_response("custom_fix_broken", "some-fix-cmd");
-    // Decline the fix confirmation
     ui.set_prompt_response("confirm_fix_broken", "no");
 
     let mut workflow_display = MockWorkflowDisplay::new();
@@ -4162,9 +4013,6 @@ fn recovery_fix_declined_reprompts() {
 
 #[test]
 fn runner_env_override_depends_on_cycle_detected() {
-    // If CI override introduces a circular dependency, build_graph succeeds
-    // but topological_order returns an error.
-    // a -> b -> a (cycle)
     let config: BivvyConfig = serde_yaml::from_str(
         r#"
             workflows:
@@ -4175,7 +4023,6 @@ fn runner_env_override_depends_on_cycle_detected() {
     .unwrap();
 
     let mut steps = HashMap::new();
-    // Simulate CI override that created a cycle: a depends_on [b], b depends_on [a]
     steps.insert(
         "a".to_string(),
         make_step("a", "echo a", vec!["b".to_string()]),
@@ -4188,11 +4035,9 @@ fn runner_env_override_depends_on_cycle_detected() {
     let runner = WorkflowRunner::new(&config, steps);
     let graph = runner.build_graph("default").unwrap();
 
-    // Topological order should detect the cycle
     let result = graph.topological_order();
     assert!(result.is_err());
 
-    // find_cycle should also detect it
     let cycle = graph.find_cycle();
     assert!(cycle.is_some());
 }
@@ -4367,7 +4212,7 @@ fn run_with_ui_each_run_change_check_skips_unchanged_and_reruns_after_change() {
         vec![],
     );
     step.execution.check = Some(check);
-    step.behavior.rerun_window = "0".parse().unwrap();
+    step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut steps = HashMap::new();
     steps.insert("test".to_string(), step);
@@ -4478,7 +4323,7 @@ fn run_with_ui_first_run_change_check_skips_unchanged_and_reruns_after_change() 
         vec![],
     );
     step.execution.check = Some(check);
-    step.behavior.rerun_window = "0".parse().unwrap();
+    step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut steps = HashMap::new();
     steps.insert("test".to_string(), step);
@@ -4588,7 +4433,7 @@ fn run_with_ui_workflow_scoped_change_check_skips_unchanged() {
 
     let mut step = make_step("test", "exit 0", vec![]);
     step.execution.check = Some(check);
-    step.behavior.rerun_window = "0".parse().unwrap();
+    step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut steps = HashMap::new();
     steps.insert("test".to_string(), step);
@@ -4798,90 +4643,6 @@ workflows:
 }
 
 #[test]
-fn included_workflow_env_scoping_and_outer_override() {
-    let temp = TempDir::new().unwrap();
-    let outer_out = temp.path().join("outer.txt");
-    let inner_out = temp.path().join("inner.txt");
-
-    let config: BivvyConfig = serde_yaml::from_str(
-        r#"
-settings:
-  env:
-    GLOBAL_VAR: from_global
-    OVERRIDE_ME: from_global
-workflows:
-  inner:
-    steps: [inner_step]
-    env:
-      INNER_ONLY: from_inner
-      OVERRIDE_ME: from_inner
-      OUTER_WINS: from_inner
-  outer:
-    steps:
-      - outer_step
-      - workflow: inner
-    env:
-      OUTER_WINS: from_outer
-"#,
-    )
-    .unwrap();
-
-    let mut steps = HashMap::new();
-    steps.insert(
-        "outer_step".to_string(),
-        make_step(
-            "outer_step",
-            &format!(
-                "printf '%s|%s|%s|%s' \"$GLOBAL_VAR\" \"$INNER_ONLY\" \"$OVERRIDE_ME\" \"$OUTER_WINS\" > {}",
-                outer_out.display()
-            ),
-            vec![],
-        ),
-    );
-    steps.insert(
-        "inner_step".to_string(),
-        make_step(
-            "inner_step",
-            &format!(
-                "printf '%s|%s|%s|%s' \"$GLOBAL_VAR\" \"$INNER_ONLY\" \"$OVERRIDE_ME\" \"$OUTER_WINS\" > {}",
-                inner_out.display()
-            ),
-            vec![],
-        ),
-    );
-
-    let base_env = crate::config::build_yaml_env_stack(&config, "outer", temp.path())
-        .unwrap()
-        .resolve();
-
-    let mut runner = WorkflowRunner::new(&config, steps);
-    let options = RunOptions {
-        workflow: Some("outer".to_string()),
-        ..Default::default()
-    };
-    let ctx = InterpolationContext::new();
-    let result = runner
-        .run(&RunContext {
-            options: &options,
-            interpolation: &ctx,
-            project_root: temp.path(),
-            base_env: &base_env,
-            process_env: &HashMap::new(),
-        })
-        .unwrap();
-
-    assert!(result.success);
-    assert_eq!(
-        fs::read_to_string(&outer_out).unwrap(),
-        "from_global||from_global|from_outer"
-    );
-    assert_eq!(
-        fs::read_to_string(&inner_out).unwrap(),
-        "from_global|from_inner|from_inner|from_outer"
-    );
-}
-
-#[test]
 fn run_with_ui_honors_per_step_non_interactive_and_override_precedence() {
     let temp = TempDir::new().unwrap();
 
@@ -4947,80 +4708,10 @@ workflows:
         .unwrap();
 
     assert!(result.success);
-    // Outer step prompted (outer workflow is interactive), inner step did NOT prompt
-    // (inner workflow has settings.non_interactive: true).
     assert!(ui
         .prompts_shown()
         .contains(&"confirm_outer_confirm".to_string()));
     assert!(!ui
-        .prompts_shown()
-        .contains(&"confirm_inner_confirm".to_string()));
-}
-
-#[test]
-fn run_with_ui_outer_non_interactive_false_overrides_inner_true() {
-    let temp = TempDir::new().unwrap();
-
-    let config: BivvyConfig = serde_yaml::from_str(
-        r#"
-workflows:
-  inner:
-    steps: [inner_confirm]
-    settings:
-      non_interactive: true
-  outer:
-    steps:
-      - workflow: inner
-    settings:
-      non_interactive: false
-"#,
-    )
-    .unwrap();
-
-    let mut inner_step = make_step("inner_confirm", "exit 0", vec![]);
-    inner_step.behavior.confirm = true;
-
-    let mut steps = HashMap::new();
-    steps.insert("inner_confirm".to_string(), inner_step);
-
-    let mut runner = WorkflowRunner::new(&config, steps);
-    let options = RunOptions {
-        workflow: Some("outer".to_string()),
-        ..Default::default()
-    };
-    let ctx = InterpolationContext::new();
-
-    let mut ui = MockUI::new();
-    ui.set_interactive(true);
-    ui.set_prompt_response("confirm_inner_confirm", "true");
-
-    let mut workflow_display = MockWorkflowDisplay::new();
-    let result = runner
-        .run_with_ui(
-            &RunContext {
-                options: &options,
-                interpolation: &ctx,
-                project_root: temp.path(),
-                base_env: &HashMap::new(),
-                process_env: &HashMap::new(),
-            },
-            RunInputs {
-                gap_checker: None,
-                state: None,
-                satisfaction_cache: &mut SatisfactionCache::empty(temp.path().join("sat.json")),
-            },
-            RunChannels {
-                ui: &mut ui,
-                workflow_display: &mut workflow_display,
-                event_bus: &mut EventBus::new(),
-            },
-            false,
-            &HashMap::new(),
-        )
-        .unwrap();
-
-    assert!(result.success);
-    assert!(ui
         .prompts_shown()
         .contains(&"confirm_inner_confirm".to_string()));
 }
@@ -5749,11 +5440,11 @@ workflows:
 
     let mut alpha = make_step("alpha", &barrier_command(&a_started, &b_started), vec![]);
     alpha.execution.check = Some(make_check("a.lock"));
-    alpha.behavior.rerun_window = "0".parse().unwrap();
+    alpha.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut beta = make_step("beta", &barrier_command(&b_started, &a_started), vec![]);
     beta.execution.check = Some(make_check("b.lock"));
-    beta.behavior.rerun_window = "0".parse().unwrap();
+    beta.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut steps = HashMap::new();
     steps.insert("alpha".to_string(), alpha);
@@ -6609,7 +6300,7 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
         vec![],
     );
     revert_step.execution.check = Some(revert_check.clone());
-    revert_step.behavior.rerun_window = "0".parse().unwrap();
+    revert_step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let first_check = Check::Change {
         name: None,
@@ -6629,7 +6320,7 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
         vec![],
     );
     first_step.execution.check = Some(first_check.clone());
-    first_step.behavior.rerun_window = "0".parse().unwrap();
+    first_step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let retry_check = Check::Change {
         name: None,
@@ -6652,7 +6343,7 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
     let mut retry_step = make_step("retry_step", &retry_cmd, vec![]);
     retry_step.execution.check = Some(retry_check.clone());
     retry_step.execution.retry = 1;
-    retry_step.behavior.rerun_window = "0".parse().unwrap();
+    retry_step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let fail_check = Check::Change {
         name: None,
@@ -6668,7 +6359,7 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
     };
     let mut fail_step = make_step("fail_step", "exit 1", vec![]);
     fail_step.execution.check = Some(fail_check.clone());
-    fail_step.behavior.rerun_window = "0".parse().unwrap();
+    fail_step.behavior.rerun_window = Some("0".parse().unwrap());
 
     let mut steps = HashMap::new();
     steps.insert("revert_step".to_string(), revert_step);
@@ -6796,10 +6487,8 @@ fn mid_run_edit_reverted_to_starting_state_skips_and_first_run_freezes_starting_
 }
 
 #[test]
-fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip() {
-    use crate::config::{
-        RequiresPassedConfig, StateMode, StepConfig, WorkflowConfig, WorkflowStepEntry,
-    };
+fn requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip() {
+    use crate::config::{StateMode, StepConfig, WorkflowConfig, WorkflowStepEntry};
     use crate::runner::json_report::{BlockReasonKind, StepRunDecision};
     use crate::state::git_tree::test_support::init_sample_repo;
 
@@ -6819,7 +6508,7 @@ fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip(
     let mut test_cfg = StepConfig::default();
     test_cfg.execution.command = Some(format!("printf x > '{}'", test_marker.display()));
     test_cfg.depends_on = vec!["lint".to_string()];
-    test_cfg.requires_passed = Some(RequiresPassedConfig::Steps(vec!["lint".to_string()]));
+    test_cfg.requires_passed = Some(vec!["lint".to_string()]);
     decline_cfg
         .steps
         .insert("lint".to_string(), lint_decline.clone());
@@ -6848,7 +6537,7 @@ fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip(
     );
 
     let mut runner = WorkflowRunner::new(&decline_cfg, steps)
-        .with_tree_result_store(TreeResultStore::load(results_path.clone()));
+        .with_step_results(StepResultStore::load(results_path.clone()));
     let options = RunOptions::default();
     let ctx = InterpolationContext::new();
     let mut ui = MockUI::new();
@@ -6915,7 +6604,7 @@ fn hard_requires_passed_cannot_be_bypassed_by_interactive_skip_or_recovery_skip(
     );
 
     let mut runner_rec = WorkflowRunner::new(&recovery_cfg, recovery_steps)
-        .with_tree_result_store(TreeResultStore::load(results_path));
+        .with_step_results(StepResultStore::load(results_path));
     let mut ui_rec = MockUI::new();
     ui_rec.set_interactive(true);
     ui_rec.set_default_prompt_response("skip");
@@ -7008,6 +6697,7 @@ fn record_and_persist_step_result_covers_statuses_history_dry_run_and_missing_pr
         "sat-history",
         crate::state::StepState {
             last_run: Some(past),
+            last_success: None,
             status: crate::state::StepStatus::Success,
             duration_ms: Some(99),
             error: None,
@@ -7016,7 +6706,7 @@ fn record_and_persist_step_result_covers_statuses_history_dry_run_and_missing_pr
     );
     let sat_history =
         StepResult::check_passed("sat-history", crate::checks::CheckResult::passed("ok"))
-            .with_satisfied_from_history(true);
+            .with_satisfied_by(crate::steps::SatisfiedBy::RecordedPass);
     record_and_persist_step_result(Some(&mut state), Some(&project_id), &sat_history, false);
 
     let (disk, _) = StateStore::load(&project_id).unwrap();

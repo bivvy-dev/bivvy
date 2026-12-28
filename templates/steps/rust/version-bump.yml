@@ -35,3 +35,4 @@ step:
     type: execution
     command: "cargo set-version --version"
     validation: success
+  force: true

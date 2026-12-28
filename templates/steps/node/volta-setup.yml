@@ -10,13 +10,10 @@ step:
   title: "Install Node toolchain"
   description: "Install pinned Node.js version using Volta"
   command: "volta install node"
-  checks:
-    - type: execution
-      command: "volta which node"
-      validation: success
-    - type: change
-      target: package.json
-      on_change: proceed
+  check:
+    type: execution
+    command: 'volta which node | grep -q ''tools.image.node'''
+    validation: success
 
 environment_impact:
   modifies_path: true

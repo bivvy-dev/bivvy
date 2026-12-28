@@ -26,41 +26,47 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     DEPLOY="${deploy_dir}"
     ISSUES=0
 
     echo "=== PHP Artifact Audit: $DEPLOY ==="
-
-    # 1. Check for .env with real secrets
     if [ -f "$DEPLOY/.env" ]; then
-      if grep -qE 'APP_DEBUG\s*=\s*true' "$DEPLOY/.env" 2>/dev/null; then
+      if has -E 'APP_DEBUG\s*=\s*true' "$DEPLOY/.env"; then
         echo "FAIL: APP_DEBUG=true in .env"
         ISSUES=$((ISSUES + 1))
       fi
-      if grep -qiE '(DB_PASSWORD|APP_KEY|API_KEY|SECRET)\s*=\s*[^$\{]' "$DEPLOY/.env" 2>/dev/null; then
+      if has -iE '(DB_PASSWORD|APP_KEY|API_KEY|SECRET)\s*=\s*[^$\{]' "$DEPLOY/.env"; then
         echo "WARN: .env contains hardcoded credentials — ensure not committed"
       fi
     fi
-
-    # 2. Check for debug mode in config files
-    DEBUG_FILES=$(grep -rlE "('debug'|\"debug\")\s*=>\s*true" "$DEPLOY" --include="*.php" 2>/dev/null || true)
+    DEBUG_FILES=$(list -rlE "('debug'|\"debug\")\s*=>\s*true" "$DEPLOY" --include="*.php")
     if [ -n "$DEBUG_FILES" ]; then
       echo "WARN: Debug mode may be enabled in PHP config:"
-      echo "$DEBUG_FILES" | head -5
+      head -n 5 <<< "$DEBUG_FILES"
     fi
-
-    # 3. Check for Composer dev dependencies
     if [ -f "$DEPLOY/composer.lock" ]; then
-      if grep -q '"dev-package-names"' "$DEPLOY/composer.lock" 2>/dev/null; then
-        DEV_COUNT=$(grep -c '"dev-package-names"' "$DEPLOY/composer.lock" 2>/dev/null || echo 0)
+      if has '"dev-package-names"' "$DEPLOY/composer.lock"; then
         if [ -d "$DEPLOY/vendor/phpunit" ] || [ -d "$DEPLOY/vendor/mockery" ]; then
           echo "FAIL: Dev dependencies (phpunit/mockery) found in vendor — run 'composer install --no-dev'"
           ISSUES=$((ISSUES + 1))
         fi
       fi
     fi
-
-    # 4. Check for exposed sensitive directories
     for DIR in storage/logs storage/framework/sessions .git tests; do
       if [ -d "$DEPLOY/$DIR" ]; then
         if [ "$DIR" = ".git" ]; then
@@ -71,9 +77,8 @@ step:
         fi
       fi
     done
-
-    # 5. Check for phpinfo() calls
-    PHPINFO=$(grep -rl 'phpinfo()' "$DEPLOY" --include="*.php" 2>/dev/null | grep -v vendor || true)
+    PHPINFO=$(list -rl 'phpinfo()' "$DEPLOY" --include="*.php")
+    PHPINFO=$(list -v vendor <<< "$PHPINFO")
     if [ -n "$PHPINFO" ]; then
       echo "FAIL: phpinfo() calls found — exposes server configuration:"
       echo "$PHPINFO"
@@ -81,10 +86,8 @@ step:
     else
       echo "PASS: No phpinfo() calls found"
     fi
-
-    # 6. Check for exposed config files via web
     for FILE in ".env" ".env.backup" "composer.json" "composer.lock" "phpunit.xml"; do
-      if [ -f "$DEPLOY/public/$FILE" ] 2>/dev/null; then
+      if [ -f "$DEPLOY/public/$FILE" ]; then
         echo "FAIL: $FILE is in public directory"
         ISSUES=$((ISSUES + 1))
       fi
@@ -99,16 +102,7 @@ step:
     fi
   requires:
     - php
-  checks:
-    - type: change
-      target: composer.json
-      on_change: proceed
-    - type: change
-      target: composer.lock
-      on_change: proceed
-    - type: change
-      target: .env.example
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify deployment artifacts"

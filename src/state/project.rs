@@ -123,9 +123,9 @@ impl ProjectId {
             .join(&self.hash)
     }
 
-    /// Get the path to the shared tree-keyed step results file.
-    pub fn results_path(&self) -> PathBuf {
-        self.state_dir().join("results.json")
+    /// Get the path to the recorded step results file.
+    pub fn step_results_path(&self) -> PathBuf {
+        self.state_dir().join("step-results.json")
     }
 
     /// Return the legacy per-folder `ProjectId` for this worktree path when
@@ -224,7 +224,7 @@ mod tests {
         let project = ProjectId::from_path(temp.path()).unwrap();
 
         assert!(!project.hash().is_empty());
-        assert_eq!(project.hash().len(), 16); // 8 bytes = 16 hex chars
+        assert_eq!(project.hash().len(), 16);
     }
 
     #[test]
@@ -266,7 +266,6 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = ProjectId::from_path(temp.path()).unwrap();
 
-        // Path should be canonicalized (absolute)
         assert!(project.path().is_absolute());
     }
 
@@ -276,6 +275,24 @@ mod tests {
         let project = ProjectId::from_path(temp.path()).unwrap();
 
         assert!(project.git_remote().is_none());
+    }
+
+    #[test]
+    fn step_results_have_their_own_file_in_both_modes() {
+        use crate::state::git_tree::test_support::init_git_dir;
+
+        let temp = TempDir::new().unwrap();
+        init_git_dir(temp.path());
+
+        for (project, scope) in [
+            (ProjectId::from_path(temp.path()).unwrap(), "projects"),
+            (ProjectId::from_repo(temp.path()).unwrap(), "repos"),
+        ] {
+            let expected = Path::new(scope)
+                .join(project.hash())
+                .join("step-results.json");
+            assert!(project.step_results_path().ends_with(&expected));
+        }
     }
 
     #[test]
@@ -320,7 +337,7 @@ mod tests {
         assert!(id_main.is_repo_scoped());
         assert_eq!(id_main.hash(), id_wt.hash());
         assert_eq!(id_main.state_dir(), id_wt.state_dir());
-        assert_eq!(id_main.results_path(), id_wt.results_path());
+        assert_eq!(id_main.step_results_path(), id_wt.step_results_path());
         assert_ne!(id_main.hash(), id_other.hash());
         assert!(id_main.legacy_folder_id().is_some());
 

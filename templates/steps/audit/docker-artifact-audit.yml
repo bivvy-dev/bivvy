@@ -25,19 +25,41 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     IMAGE="${image_name}"
     ISSUES=0
 
     echo "=== Docker Artifact Audit: $IMAGE ==="
-
-    # Verify image exists
-    if ! docker image inspect "$IMAGE" &>/dev/null; then
-      echo "Image '$IMAGE' not found — nothing to audit."
-      exit 0
+    if ! docker version --format '{{.Server.Version}}' > /dev/null; then
+      echo "AUDIT FAILED: could not reach Docker" >&2
+      exit 1
     fi
-
-    # 1. Check for .env files
-    ENVFILES=$(docker run --rm --entrypoint="" "$IMAGE" find / -maxdepth 4 -name ".env" -o -name ".env.*" 2>/dev/null | grep -v "proc\|sys" || true)
+    if ! IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE"); then
+      echo "AUDIT FAILED: image '$IMAGE' is not on this machine. Build or pull it first" >&2
+      exit 1
+    fi
+    CONTAINER=$(docker create --pull never "$IMAGE_ID" audit)
+    trap 'docker rm "$CONTAINER" > /dev/null' EXIT
+    FILES=$(docker export "$CONTAINER" | tar -tf -)
+    if [ -z "$FILES" ]; then
+      echo "AUDIT FAILED: could not list the files in the image" >&2
+      exit 1
+    fi
+    ENVFILES=$(list -E '^([^/]+/){0,3}\.env(\.[^/]*)?$' <<< "$FILES")
     if [ -n "$ENVFILES" ]; then
       echo "FAIL: .env file(s) found in image:"
       echo "$ENVFILES"
@@ -45,18 +67,14 @@ step:
     else
       echo "PASS: No .env files found"
     fi
-
-    # 2. Check for .git directory
-    GITDIR=$(docker run --rm --entrypoint="" "$IMAGE" find / -maxdepth 4 -type d -name ".git" 2>/dev/null | grep -v "proc\|sys" || true)
-    if [ -n "$GITDIR" ]; then
+    if has -E '^([^/]+/){0,3}\.git/' <<< "$FILES"; then
       echo "FAIL: .git directory found in image"
       ISSUES=$((ISSUES + 1))
     else
       echo "PASS: No .git directory found"
     fi
-
-    # 3. Check for SSH keys
-    SSHKEYS=$(docker run --rm --entrypoint="" "$IMAGE" find / -maxdepth 4 -name "id_rsa" -o -name "id_ed25519" -o -name "*.pem" 2>/dev/null | grep -v "proc\|sys" || true)
+    SSHKEYS=$(list -E '^([^/]+/){0,3}(id_rsa|id_ed25519|[^/]+\.pem)$' <<< "$FILES")
+    SSHKEYS=$(list -vE '^(etc/(ssl|pki)|usr/(share|lib))/' <<< "$SSHKEYS")
     if [ -n "$SSHKEYS" ]; then
       echo "FAIL: SSH keys or PEM files found in image:"
       echo "$SSHKEYS"
@@ -64,34 +82,25 @@ step:
     else
       echo "PASS: No SSH keys found"
     fi
-
-    # 4. Check for source maps
-    MAPS=$(docker run --rm --entrypoint="" "$IMAGE" find / -maxdepth 6 -name "*.map" -path "*/dist/*" -o -name "*.map" -path "*/build/*" -o -name "*.map" -path "*/public/*" 2>/dev/null | head -20 || true)
+    MAPS=$(list -E '^([^/]+/){0,4}(dist|build|public)/([^/]+/)*[^/]+\.map$' <<< "$FILES")
     if [ -n "$MAPS" ]; then
-      COUNT=$(echo "$MAPS" | wc -l | tr -d ' ')
+      COUNT=$(wc -l <<< "$MAPS" | tr -d ' ')
       echo "FAIL: Found $COUNT source map file(s) in image:"
-      echo "$MAPS" | head -10
+      head -n 10 <<< "$MAPS"
       ISSUES=$((ISSUES + 1))
     else
       echo "PASS: No source maps found"
     fi
-
-    # 5. Check for node_modules (if not needed at runtime)
-    NODE_MODULES=$(docker run --rm --entrypoint="" "$IMAGE" find / -maxdepth 4 -type d -name "node_modules" 2>/dev/null | grep -v "proc\|sys" || true)
-    if [ -n "$NODE_MODULES" ]; then
+    if has -E '^([^/]+/){0,3}node_modules/' <<< "$FILES"; then
       echo "WARN: node_modules found in image — verify this is intentional"
     fi
-
-    # 6. Check image size
-    SIZE=$(docker image inspect "$IMAGE" --format '{{.Size}}' 2>/dev/null || echo 0)
+    SIZE=$(docker image inspect "$IMAGE_ID" --format '{{.Size}}' 2>/dev/null || echo 0)
     SIZE_MB=$((SIZE / 1048576))
-    echo "INFO: Image size: ${SIZE_MB}MB"
+    echo "INFO: Image size: $${SIZE_MB}MB"
     if [ "$SIZE_MB" -gt 1000 ]; then
       echo "WARN: Image exceeds 1GB — consider using multi-stage builds"
     fi
-
-    # 7. Check image layer count
-    LAYERS=$(docker image inspect "$IMAGE" --format '{{len .RootFS.Layers}}' 2>/dev/null || echo 0)
+    LAYERS=$(docker image inspect "$IMAGE_ID" --format '{{len .RootFS.Layers}}' 2>/dev/null || echo 0)
     echo "INFO: Image layers: $LAYERS"
 
     echo ""
@@ -103,19 +112,7 @@ step:
     fi
   requires:
     - docker
-  checks:
-    - type: change
-      target: Dockerfile
-      on_change: proceed
-    - type: change
-      target: "docker-compose.yml"
-      on_change: proceed
-    - type: change
-      target: compose.yml
-      on_change: proceed
-    - type: change
-      target: .dockerignore
-      on_change: proceed
+  force: true
 
 environment_impact:
-  note: "Read-only audit — runs containers with --rm, does not modify images"
+  note: "Read-only audit - creates a container to list its files and removes it, does not run or modify the image"

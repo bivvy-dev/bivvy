@@ -1,5 +1,5 @@
 name: nextjs-build
-description: "Set up a Next.js application"
+description: "Set up a Next.js application. Skipped while .next/BUILD_ID exists and no project file changed. If you replace the command, set checks for its output too"
 category: node
 version: "1.0.0"
 platforms: [macos, linux, windows]
@@ -12,18 +12,15 @@ step:
   command: "npx next build"
   requires:
     - node
+  input_files:
+    - "!.next/**"
+    - "!next-env.d.ts"
   checks:
     - type: presence
-      target: .next
+      target: .next/BUILD_ID
+      kind: file
     - type: change
-      target: next.config.js
-      on_change: proceed
-    - type: change
-      target: next.config.mjs
-      on_change: proceed
-    - type: change
-      target: next.config.ts
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Generates optimized production build in .next directory"

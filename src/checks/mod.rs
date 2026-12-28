@@ -18,8 +18,11 @@
 //! to the state store or UI — it's pure evaluation.
 
 pub mod change;
+pub mod change_target;
+pub mod check_folder;
 pub mod evaluator;
 pub mod execution;
+pub mod input_scope;
 pub mod presence;
 
 use schemars::JsonSchema;
@@ -74,6 +77,12 @@ pub enum Check {
     },
 
     /// Detects whether a target has changed from a stored baseline.
+    ///
+    /// With the target `.`, the check compares the files and settings the step's recorded
+    /// results depend on: the files its `input_files` select, or every project file that
+    /// is not ignored. It passes when the step's last run in this folder passed with the
+    /// same ones, fails when that run passed with different ones, and has no verdict
+    /// otherwise.
     Change {
         /// Optional name for referencing this check.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -509,8 +518,6 @@ pub enum SatisfactionCondition {
 mod tests {
     use super::*;
 
-    // --- Check enum serde tests ---
-
     #[test]
     fn presence_check_deserializes_with_file_kind() {
         let yaml = r#"
@@ -834,8 +841,6 @@ mod tests {
         assert_eq!(deserialized.name(), Some("deps"));
     }
 
-    // --- CheckResult tests ---
-
     #[test]
     fn check_result_passed() {
         let result = CheckResult::passed("node_modules exists");
@@ -865,8 +870,6 @@ mod tests {
             CheckOutcome::Indeterminate("No baseline exists".to_string())
         );
     }
-
-    // --- SatisfactionCondition tests ---
 
     #[test]
     fn satisfaction_ref_deserializes() {
@@ -909,8 +912,6 @@ mod tests {
         ));
     }
 
-    // --- OnChange serde tests ---
-
     #[test]
     fn on_change_proceed_deserializes() {
         let yaml = "\"proceed\"";
@@ -925,28 +926,20 @@ mod tests {
         assert_eq!(on_change, OnChange::Fail);
     }
 
-    // --- Validation mode tests ---
-
     #[test]
     fn validation_mode_default_is_success() {
         assert_eq!(ValidationMode::default(), ValidationMode::Success);
     }
-
-    // --- BaselineConfig tests ---
 
     #[test]
     fn baseline_default_is_each_run() {
         assert_eq!(BaselineConfig::default(), BaselineConfig::EachRun);
     }
 
-    // --- SizeLimit tests ---
-
     #[test]
     fn size_limit_default_is_50mb() {
         assert_eq!(SizeLimit::default().max_bytes, Some(50 * 1024 * 1024));
     }
-
-    // --- Serde roundtrip tests for OnChange, BaselineConfig, SizeLimit ---
 
     #[test]
     fn on_change_require_serializes_as_string() {
@@ -1044,8 +1037,6 @@ mod tests {
         }
     }
 
-    // --- PresenceKind inference helper tests ---
-
     #[test]
     fn presence_check_without_kind_deserializes() {
         let yaml = r#"
@@ -1061,8 +1052,6 @@ mod tests {
         }
     }
 
-    // --- Check list (implicit all) deserialization ---
-
     #[test]
     fn check_list_deserializes_as_vec() {
         let yaml = r#"
@@ -1076,8 +1065,6 @@ mod tests {
         assert!(matches!(checks[0], Check::Presence { .. }));
         assert!(matches!(checks[1], Check::Execution { .. }));
     }
-
-    // --- SatisfactionCondition list deserialization ---
 
     #[test]
     fn satisfaction_condition_list_deserializes() {
@@ -1094,8 +1081,6 @@ mod tests {
             SatisfactionCondition::Check(Check::Presence { .. })
         ));
     }
-
-    // --- Change check with all fields ---
 
     #[test]
     fn change_check_with_all_fields() {
@@ -1129,8 +1114,6 @@ mod tests {
             _ => panic!("Expected Change check"),
         }
     }
-
-    // --- has_named_checks tests ---
 
     #[test]
     fn has_named_checks_true_for_named_check() {

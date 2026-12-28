@@ -9,11 +9,11 @@ step:
   description: "Install PostgreSQL database server and client tools"
   command: |
     if command -v brew > /dev/null 2>&1; then
-      brew install postgresql@16
-      brew services start postgresql@16
+      brew install postgresql@16 &&
+        brew services start postgresql@16
     elif command -v apt-get > /dev/null 2>&1; then
-      sudo apt-get update && sudo apt-get install -y postgresql postgresql-client
-      sudo systemctl start postgresql
+      sudo apt-get update && sudo apt-get install -y postgresql postgresql-client &&
+        sudo systemctl start postgresql
     else
       echo "Unsupported package manager. Install PostgreSQL manually." && exit 1
     fi

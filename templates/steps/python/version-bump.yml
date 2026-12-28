@@ -6,7 +6,7 @@ platforms: [macos, linux, windows]
 
 inputs:
   bump:
-    description: "Version bump type (patch, minor, major)"
+    description: "Version bump type (patch, minor, major) or explicit version string (e.g. 1.5.0)"
     type: string
     required: true
     prompt:
@@ -25,9 +25,13 @@ step:
   description: "Update version in pyproject.toml using bump-my-version"
   requires:
     - python
-  command: "bump-my-version bump \"${bump}\" --no-commit --no-tag"
-
+  command: |
+    case "${bump}" in
+      patch|minor|major) bump-my-version bump "${bump}" --no-commit --no-tag ;;
+      *) bump-my-version bump --new-version "${bump}" --no-commit --no-tag ;;
+    esac
   precondition:
-    type: execution
-    command: "bump-my-version --help"
-    validation: success
+    type: presence
+    target: bump-my-version
+    kind: binary
+  force: true

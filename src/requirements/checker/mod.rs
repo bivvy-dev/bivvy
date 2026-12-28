@@ -5,6 +5,7 @@
 
 mod deps;
 mod evaluator;
+mod lookup;
 mod network;
 
 use crate::requirements::probe::EnvironmentProbe;
@@ -13,8 +14,12 @@ use crate::requirements::status::{GapResult, RequirementStatus};
 use crate::steps::resolved::ResolvedStep;
 use deps::DependencyResolver;
 use evaluator::RequirementEvaluator;
+use lookup::Answer;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Checks whether requirements are satisfied on the system.
 ///
@@ -22,8 +27,11 @@ use std::path::Path;
 /// only executes commands once.
 pub struct GapChecker<'a> {
     evaluator: RequirementEvaluator<'a>,
-    resolver: DependencyResolver<'a>,
     cache: HashMap<String, RequirementStatus>,
+    command_checks_run: usize,
+    lookup_time_limit: Duration,
+    /// What commands answered since something may last have been installed or activated.
+    answers: Mutex<HashMap<String, Answer>>,
 }
 
 impl<'a> GapChecker<'a> {
@@ -36,12 +44,22 @@ impl<'a> GapChecker<'a> {
         Self {
             evaluator: RequirementEvaluator {
                 registry,
-                probe,
+                probe: Cow::Borrowed(probe),
                 project_root: project_root.to_path_buf(),
+                activated: Vec::new(),
+                search_path: None,
             },
-            resolver: DependencyResolver { registry, probe },
             cache: HashMap::new(),
+            command_checks_run: 0,
+            lookup_time_limit: lookup::TIME_LIMIT,
+            answers: Mutex::default(),
         }
+    }
+
+    /// Set the PATH the steps get. Without it, they get Bivvy's own.
+    pub fn with_search_path(mut self, search_path: Option<&str>) -> Self {
+        self.evaluator.search_path = search_path.map(str::to_string);
+        self
     }
 
     /// Check all requirements for a step, returning only non-satisfied gaps.
@@ -80,13 +98,108 @@ impl<'a> GapChecker<'a> {
         }
 
         let status = self.evaluator.evaluate(requirement);
+        if self.evaluator.runs_commands(requirement) {
+            self.command_checks_run += 1;
+        }
         self.cache.insert(requirement.to_string(), status.clone());
         status
+    }
+
+    /// Return how often a requirement was checked by running a command.
+    pub fn command_checks_run(&self) -> usize {
+        self.command_checks_run
     }
 
     /// Invalidate a cached result for a specific requirement.
     pub fn invalidate(&mut self, requirement: &str) {
         self.cache.remove(requirement);
+    }
+
+    /// Treat the tools in `folder` as active from now on, and check `requirement` again
+    /// when it is needed.
+    pub fn activate(&mut self, requirement: &str, folder: &Path) {
+        let activated = &mut self.evaluator.activated;
+        if activated.iter().any(|known| known == folder) {
+            self.forget_given_answers();
+        } else {
+            activated.push(folder.to_path_buf());
+            self.forget_all_answers();
+        }
+        self.invalidate(requirement);
+    }
+
+    /// Return the folders whose tools were activated, in the order they were added.
+    pub fn activated_folders(&self) -> &[PathBuf] {
+        &self.evaluator.activated
+    }
+
+    /// Look for version managers and program folders again, because an install may have
+    /// added some. Commands that did not answer before are asked again too.
+    pub fn look_again(&mut self) {
+        self.evaluator.probe.to_mut().refresh();
+        self.forget_all_answers();
+    }
+
+    fn answers_mut(&mut self) -> &mut HashMap<String, Answer> {
+        self.answers
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget_all_answers(&mut self) {
+        self.answers_mut().clear();
+    }
+
+    fn forget_given_answers(&mut self) {
+        self.answers_mut()
+            .retain(|_, answer| *answer == Answer::None);
+    }
+
+    /// Look again for the tools that were not usable, because a step may have installed
+    /// them. Commands that did not answer before are not asked again.
+    pub fn forget_unusable_tools(&mut self) {
+        self.evaluator.probe.to_mut().refresh();
+        self.forget_given_answers();
+        self.cache.retain(|_, status| status.can_proceed());
+    }
+
+    /// Return the folders with programs that are known but may not be on the PATH.
+    pub fn known_folders(&self) -> &[PathBuf] {
+        self.evaluator.probe.augmented_path()
+    }
+
+    /// Return whether the steps already use `program` when they run a program of its name.
+    pub fn is_in_use(&self, program: &Path) -> bool {
+        self.evaluator.is_in_use(program)
+    }
+
+    /// Return whether a program is on the PATH or in a known folder.
+    pub fn knows_program(&self, name: &str) -> bool {
+        self.evaluator.knows_program(name)
+    }
+
+    /// Run a command in the project and return what it printed, or `None` if it failed
+    /// or took too long. The answer is remembered until a step has run or something is
+    /// installed or activated, and only until the latter if there was none.
+    pub fn query(&self, command: &str) -> Option<String> {
+        let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = answers
+            .entry(command.to_string())
+            .or_insert_with(|| self.evaluator.query(command, self.lookup_time_limit));
+        match answer {
+            Answer::Printed(printed) => Some(printed.clone()),
+            Answer::Failed | Answer::None => None,
+        }
+    }
+
+    /// Return the folder of the project.
+    pub fn project_root(&self) -> &Path {
+        &self.evaluator.project_root
+    }
+
+    /// Return the known requirements.
+    pub fn registry(&self) -> &'a RequirementRegistry {
+        self.evaluator.registry
     }
 
     /// Invalidate all cached results.
@@ -99,7 +212,12 @@ impl<'a> GapChecker<'a> {
     /// Returns the ordered list of requirements that need to be installed,
     /// with dependencies before dependents. Max depth 5, detects circular deps.
     pub fn resolve_install_deps(&self, requirement: &str) -> Result<Vec<String>, String> {
-        self.resolver.resolve(requirement)
+        DependencyResolver {
+            registry: self.evaluator.registry,
+            probe: &self.evaluator.probe,
+            project_root: &self.evaluator.project_root,
+        }
+        .resolve(requirement)
     }
 
     /// Check whether the network is reachable.
@@ -108,6 +226,12 @@ impl<'a> GapChecker<'a> {
     /// Returns `true` if the connection succeeds, `false` otherwise.
     pub fn check_network(&self) -> bool {
         network::check_network()
+    }
+
+    /// Limit how long version managers may take to answer in a test.
+    #[cfg(test)]
+    pub(crate) fn limit_lookups(&mut self, limit: Duration) {
+        self.lookup_time_limit = limit;
     }
 
     /// Pre-populate the cache with a known status for testing.
@@ -158,8 +282,6 @@ mod tests {
         ResolvedStep::from_config("test", &config, None)
     }
 
-    // --- Cache tests ---
-
     #[test]
     fn unknown_requirement_returns_unknown() {
         let registry = RequirementRegistry::new();
@@ -169,6 +291,62 @@ mod tests {
 
         let status = checker.check_one("nonexistent-tool-xyz");
         assert!(matches!(status, RequirementStatus::Unknown));
+    }
+
+    #[test]
+    fn answers_are_remembered_until_something_is_installed_or_activated() {
+        let registry = RequirementRegistry::new();
+        let probe = make_probe();
+        let temp = TempDir::new().unwrap();
+        let mut checker = GapChecker::new(&registry, &probe, temp.path());
+        let ask = "echo asked >> asked.txt; exit 1";
+        let times_asked = || {
+            let asked = std::fs::read_to_string(temp.path().join("asked.txt")).unwrap();
+            asked.lines().count()
+        };
+
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(times_asked(), 1);
+
+        checker.activate("ruby", temp.path());
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(times_asked(), 2);
+
+        checker.look_again();
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(times_asked(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_that_does_not_answer_is_asked_again_only_after_an_install_or_activation() {
+        let registry = RequirementRegistry::new();
+        let probe = make_probe();
+        let temp = TempDir::new().unwrap();
+        let mut checker = GapChecker::new(&registry, &probe, temp.path());
+        checker.limit_lookups(Duration::from_secs(2));
+        let ask = "echo asked >> asked.txt; sleep 600";
+
+        let times_asked = || {
+            let asked = std::fs::read_to_string(temp.path().join("asked.txt")).unwrap();
+            asked.lines().count()
+        };
+
+        assert_eq!(checker.query(ask), None);
+        checker.forget_unusable_tools();
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(times_asked(), 1);
+
+        checker.look_again();
+        assert_eq!(checker.query(ask), None);
+        assert_eq!(times_asked(), 2);
+
+        for _ in 0..2 {
+            checker.activate("ruby", temp.path());
+            assert_eq!(checker.query(ask), None);
+            assert_eq!(times_asked(), 3);
+        }
     }
 
     #[test]
@@ -185,6 +363,37 @@ mod tests {
         assert!(matches!(status2, RequirementStatus::Unknown));
 
         assert!(checker.cache_contains("nonexistent-tool-xyz"));
+    }
+
+    #[test]
+    fn only_requirements_checked_by_a_command_are_counted() {
+        let config = |check: &str| {
+            let yaml = format!("check: {check}");
+            serde_yaml::from_str::<crate::config::schema::CustomRequirement>(&yaml).unwrap()
+        };
+        let custom = HashMap::from([
+            (
+                "by-command".to_string(),
+                config("{type: command_succeeds, command: git --version}"),
+            ),
+            (
+                "by-file".to_string(),
+                config("{type: file_exists, path: Cargo.toml}"),
+            ),
+        ]);
+        let registry = RequirementRegistry::new().with_custom(&custom);
+        let probe = make_probe();
+        let temp = TempDir::new().unwrap();
+        let mut checker = GapChecker::new(&registry, &probe, temp.path());
+
+        checker.check_one("by-file");
+        assert_eq!(checker.command_checks_run(), 0);
+        checker.check_one("by-command");
+        checker.check_one("by-command");
+        assert_eq!(checker.command_checks_run(), 1);
+        checker.invalidate_all();
+        checker.check_one("by-command");
+        assert_eq!(checker.command_checks_run(), 2);
     }
 
     #[test]
@@ -215,8 +424,6 @@ mod tests {
         checker.invalidate_all();
         assert!(checker.cache_is_empty());
     }
-
-    // --- Step tests ---
 
     #[test]
     fn check_step_with_provided_skips_requirements() {
@@ -278,8 +485,6 @@ mod tests {
 
         assert!(gaps.is_empty());
     }
-
-    // --- Provided/override integration tests ---
 
     #[test]
     fn provided_and_override_compose() {

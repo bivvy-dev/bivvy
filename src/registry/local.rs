@@ -1,5 +1,6 @@
 //! Local template loading from user and project directories.
 
+use crate::config::requires_passed::{describe_parse_error, YamlFile};
 use crate::error::Result;
 use crate::registry::template::{Template, TemplateSource};
 use std::collections::HashMap;
@@ -17,12 +18,10 @@ impl LocalLoader {
     pub fn new(project_root: Option<&Path>) -> Result<Self> {
         let mut templates = HashMap::new();
 
-        // Load user templates (~/.bivvy/templates/)
         if let Some(user_dir) = Self::user_templates_dir() {
             Self::load_from_dir(&user_dir, TemplateSource::User, &mut templates)?;
         }
 
-        // Load project templates (.bivvy/templates/)
         if let Some(root) = project_root {
             let project_dir = root.join(".bivvy").join("templates");
             Self::load_from_dir(&project_dir, TemplateSource::Project, &mut templates)?;
@@ -46,7 +45,6 @@ impl LocalLoader {
             return Ok(());
         }
 
-        // Load from steps/ subdirectory
         let steps_dir = dir.join("steps");
         if steps_dir.exists() {
             Self::load_templates_recursive(&steps_dir, source, templates)?;
@@ -79,11 +77,10 @@ impl LocalLoader {
                 let template: Template = serde_yaml::from_str(&content).map_err(|e| {
                     crate::error::BivvyError::ConfigParseError {
                         path: path.clone(),
-                        message: e.to_string(),
+                        message: describe_parse_error(&content, &e, YamlFile::Template),
                     }
                 })?;
 
-                // Project templates override user templates
                 let key = format!("{}/{}", template.category, template.name);
                 if source == TemplateSource::Project || !templates.contains_key(&key) {
                     templates.insert(key, (template, source));
@@ -96,11 +93,9 @@ impl LocalLoader {
 
     /// Get a template by name (unqualified — returns first match).
     pub fn get(&self, name: &str) -> Option<&Template> {
-        // Try as qualified key first
         if let Some((t, _)) = self.templates.get(name) {
             return Some(t);
         }
-        // Fall back to unqualified name match
         self.templates
             .values()
             .find(|(t, _)| t.name == name)
@@ -109,11 +104,9 @@ impl LocalLoader {
 
     /// Get a template with its source (unqualified — returns first match).
     pub fn get_with_source(&self, name: &str) -> Option<(&Template, TemplateSource)> {
-        // Try as qualified key first
         if let Some((t, s)) = self.templates.get(name) {
             return Some((t, *s));
         }
-        // Fall back to unqualified name match
         self.templates
             .values()
             .find(|(t, _)| t.name == name)

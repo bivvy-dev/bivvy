@@ -12,15 +12,15 @@ step:
   command: "helm dependency update"
   requires:
     - helm
+  input_files:
+    - "Chart.yaml"
+    - "Chart.lock"
   checks:
-    - type: presence
-      target: charts
+    - type: execution
+      command: 'list=$(helm dependency list) && printf ''%s\n'' "$list" | awk ''NR > 1 && NF && !/^WARNING/ && $NF != "ok" && $NF != "unpacked" { bad = 1 } END { exit bad }'''
+      validation: success
     - type: change
-      target: Chart.yaml
-      on_change: proceed
-    - type: change
-      target: Chart.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Chart dependencies are downloaded to the charts/ directory"

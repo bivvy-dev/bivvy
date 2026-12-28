@@ -1,6 +1,6 @@
 //! Validates `requires_passed` step gate declarations.
 
-use crate::config::state::collect_requires_passed_validation_errors;
+use crate::config::requires_passed::collect_requires_passed_validation_errors;
 use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 
@@ -24,6 +24,10 @@ impl LintRule for RequiresPassedRule {
         Severity::Error
     }
 
+    fn checks_template_fields(&self) -> bool {
+        true
+    }
+
     fn check(&self, config: &BivvyConfig) -> Vec<LintDiagnostic> {
         collect_requires_passed_validation_errors(config)
             .into_iter()
@@ -35,10 +39,7 @@ impl LintRule for RequiresPassedRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        RequiresPassedConfig, RequiresPassedSpec, StepConfig, StepEnvironmentOverride,
-        StepOverride, WorkflowConfig,
-    };
+    use crate::config::{StepConfig, StepEnvironmentOverride, StepOverride, WorkflowConfig};
 
     #[test]
     fn valid_requires_passed_produces_no_diagnostics() {
@@ -49,7 +50,7 @@ mod tests {
 
         let mut test = StepConfig::default();
         test.execution.command = Some("cargo test".to_string());
-        test.requires_passed = Some(RequiresPassedConfig::Steps(vec!["lint".to_string()]));
+        test.requires_passed = Some(vec!["lint".to_string()]);
         config.steps.insert("test".to_string(), test);
 
         assert!(RequiresPassedRule.check(&config).is_empty());
@@ -60,18 +61,15 @@ mod tests {
         let mut config = BivvyConfig::default();
         let mut step = StepConfig::default();
         step.execution.command = Some("cargo test".to_string());
-        step.requires_passed = Some(RequiresPassedConfig::Steps(vec![
+        step.requires_passed = Some(vec![
             "".to_string(),
             "test".to_string(),
             "missing".to_string(),
-        ]));
+        ]);
         step.scoping.environments.insert(
             "ci".to_string(),
             StepEnvironmentOverride {
-                requires_passed: Some(RequiresPassedConfig::Detailed(RequiresPassedSpec {
-                    steps: vec!["env_missing".to_string()],
-                    hard: true,
-                })),
+                requires_passed: Some(vec!["env_missing".to_string()]),
                 ..Default::default()
             },
         );
@@ -81,7 +79,7 @@ mod tests {
         wf.overrides.insert(
             "test".to_string(),
             StepOverride {
-                requires_passed: Some(RequiresPassedConfig::Steps(vec!["wf_missing".to_string()])),
+                requires_passed: Some(vec!["wf_missing".to_string()]),
                 ..Default::default()
             },
         );
@@ -106,7 +104,7 @@ mod tests {
         let mut config = BivvyConfig::default();
         let mut a = StepConfig::default();
         a.execution.command = Some("true".to_string());
-        a.requires_passed = Some(RequiresPassedConfig::Steps(vec!["b".to_string()]));
+        a.requires_passed = Some(vec!["b".to_string()]);
         config.steps.insert("a".to_string(), a);
 
         let mut b = StepConfig::default();

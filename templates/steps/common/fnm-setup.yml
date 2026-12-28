@@ -12,16 +12,10 @@ step:
   command: "fnm install && fnm use"
   requires:
     - fnm
-  checks:
-    - type: execution
-      command: "fnm current 2>&1 | grep -v 'none"
-      validation: success
-    - type: change
-      target: .nvmrc
-      on_change: proceed
-    - type: change
-      target: ".node-version"
-      on_change: proceed
+  check:
+    type: execution
+    command: 'fnm exec node --version'
+    validation: success
 
 environment_impact:
   modifies_path: true

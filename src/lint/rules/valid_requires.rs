@@ -7,6 +7,8 @@ use std::collections::HashSet;
 
 use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
+use crate::registry::Registry;
+use crate::requirements::install_command::template_installs;
 use crate::requirements::registry::{RequirementCheck, RequirementRegistry};
 
 /// Detects `requires` entries that reference unknown requirements.
@@ -106,7 +108,6 @@ impl LintRule for CircularRequirementDepRule {
         let mut diagnostics = Vec::new();
         let mut checked = HashSet::new();
 
-        // Collect all requirement names referenced across steps
         let mut all_reqs = HashSet::new();
         for step_config in config.steps.values() {
             for req in &step_config.requires {
@@ -114,7 +115,6 @@ impl LintRule for CircularRequirementDepRule {
             }
         }
 
-        // Check each referenced requirement for circular deps
         for req_name in all_reqs {
             if checked.contains(req_name) {
                 continue;
@@ -151,7 +151,6 @@ impl CircularRequirementDepRule {
         if let Some(req) = self.registry.get(current) {
             for dep in &req.depends_on {
                 if !visited.insert(dep.clone()) {
-                    // Already visited — cycle found
                     path.push(dep.clone());
                     return Some(path.join(" -> "));
                 }
@@ -208,7 +207,10 @@ impl LintRule for InstallTemplateMissingRule {
                     continue;
                 }
                 if let Some(req) = self.registry.get(req_name) {
-                    if req.install_template.is_none() {
+                    if req.install_template.is_none()
+                        && !is_service_requirement(req)
+                        && self.registry.install_command(req_name).is_none()
+                    {
                         diagnostics.push(
                             LintDiagnostic::new(
                                 self.id(),
@@ -216,7 +218,7 @@ impl LintRule for InstallTemplateMissingRule {
                                 format!("Requirement '{}' has no install template", req_name),
                             )
                             .with_suggestion(format!(
-                                "Add an install_template to the '{}' requirement definition",
+                                "Add an install_command or install_template to the '{}' requirement definition",
                                 req_name
                             )),
                         );
@@ -226,6 +228,135 @@ impl LintRule for InstallTemplateMissingRule {
         }
 
         diagnostics
+    }
+}
+
+/// Warns when the install template of a custom requirement can't install its tool.
+///
+/// Such a requirement used to be installed by running its `install_hint`, which
+/// bivvy only shows now.
+pub struct UnusableInstallTemplateRule {
+    requirements: RequirementRegistry,
+    templates: Registry,
+}
+
+impl UnusableInstallTemplateRule {
+    /// Create a new rule with the given requirements and templates.
+    pub fn new(requirements: RequirementRegistry, templates: Registry) -> Self {
+        Self {
+            requirements,
+            templates,
+        }
+    }
+
+    fn problem(&self, name: &str) -> Option<String> {
+        let requirement = self.requirements.get(name)?;
+        let template = requirement.install_template.as_deref()?;
+        if self.requirements.install_command(name).is_some() {
+            return None;
+        }
+        let problem = if !self.templates.has(template) {
+            "doesn't exist"
+        } else if !template_installs(template, requirement) {
+            "doesn't install it"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "Requirement '{name}' has an install template that {problem}: '{template}'"
+        ))
+    }
+}
+
+impl LintRule for UnusableInstallTemplateRule {
+    fn id(&self) -> RuleId {
+        RuleId::new("unusable-install-template")
+    }
+
+    fn name(&self) -> &str {
+        "Unusable Install Template"
+    }
+
+    fn description(&self) -> &str {
+        "Warns when the install template of a custom requirement can't install its tool"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Warning
+    }
+
+    fn check(&self, config: &BivvyConfig) -> Vec<LintDiagnostic> {
+        let mut names: Vec<&String> = config.requirements.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let problem = self.problem(name)?;
+                Some(
+                    LintDiagnostic::new(self.id(), self.default_severity(), problem)
+                        .with_suggestion(format!(
+                            "Set install_command for '{name}'. Bivvy only shows install_hint and never runs it"
+                        )),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Warns when a requirement that checks a service has an install command.
+///
+/// Bivvy installs missing programs. It never installs a service that can't be reached.
+pub struct UnusedInstallCommandRule {
+    requirements: RequirementRegistry,
+}
+
+impl UnusedInstallCommandRule {
+    /// Create a new rule with the given requirements.
+    pub fn new(requirements: RequirementRegistry) -> Self {
+        Self { requirements }
+    }
+}
+
+impl LintRule for UnusedInstallCommandRule {
+    fn id(&self) -> RuleId {
+        RuleId::new("unused-install-command")
+    }
+
+    fn name(&self) -> &str {
+        "Unused Install Command"
+    }
+
+    fn description(&self) -> &str {
+        "Warns when a requirement that checks a service has an install command"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Warning
+    }
+
+    fn check(&self, config: &BivvyConfig) -> Vec<LintDiagnostic> {
+        let mut names: Vec<&String> = config.requirements.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter(|name| {
+                self.requirements.install_command(name).is_some()
+                    && self
+                        .requirements
+                        .get(name)
+                        .is_some_and(is_service_requirement)
+            })
+            .map(|name| {
+                LintDiagnostic::new(
+                    self.id(),
+                    self.default_severity(),
+                    format!(
+                        "Requirement '{name}' checks a service, so its install_command is never used"
+                    ),
+                )
+                .with_suggestion("Add a requirement that checks for the program with 'command_succeeds', and move the install_command there")
+            })
+            .collect()
     }
 }
 
@@ -324,8 +455,6 @@ mod tests {
         RequirementRegistry::new().with_custom(&custom)
     }
 
-    // --- UnknownRequirementRule tests ---
-
     #[test]
     fn unknown_requirement_detects_unknown() {
         let registry = make_registry();
@@ -389,6 +518,7 @@ mod tests {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "my-tool --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: None,
             },
@@ -468,8 +598,6 @@ mod tests {
         assert_eq!(diagnostics.len(), 2);
     }
 
-    // --- CircularRequirementDepRule tests ---
-
     #[test]
     fn circular_dep_no_cycles_in_builtins() {
         let registry = make_registry();
@@ -543,12 +671,9 @@ mod tests {
             ..Default::default()
         };
 
-        // Should not panic, just produce no cycle diagnostics
         let diagnostics = rule.check(&config);
         assert!(diagnostics.is_empty());
     }
-
-    // --- InstallTemplateMissingRule tests ---
 
     #[test]
     fn install_template_missing_passes_for_builtins() {
@@ -585,6 +710,7 @@ mod tests {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "my-tool --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: Some("Install my-tool manually".to_string()),
             },
@@ -615,6 +741,157 @@ mod tests {
         assert_eq!(diagnostics[0].severity, Severity::Hint);
     }
 
+    fn config_requiring(tool: &str, requirement: &str) -> BivvyConfig {
+        serde_yaml::from_str(&format!(
+            "requirements: {{{tool}: {{check: {{type: command_succeeds, command: {tool} --version}}, {requirement}}}}}\nsteps: {{build: {{command: make, requires: [{tool}]}}}}"
+        ))
+        .unwrap()
+    }
+
+    fn install_diagnostics(config: &BivvyConfig) -> Vec<LintDiagnostic> {
+        let registry = || RequirementRegistry::new().with_custom(&config.requirements);
+        let mut diagnostics = InstallTemplateMissingRule::new(registry()).check(config);
+        diagnostics.extend(
+            UnusableInstallTemplateRule::new(registry(), Registry::new(None).unwrap())
+                .check(config),
+        );
+        diagnostics
+    }
+
+    #[test]
+    fn lint_does_not_ask_for_an_installer_of_a_service() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            "requirements: {mail: {check: {type: service_reachable, command: nc -z localhost 1025}, install_hint: Start mail}}\nsteps: {build: {command: make, requires: [mail]}}",
+        )
+        .unwrap();
+
+        assert!(install_diagnostics(&config).is_empty());
+    }
+
+    #[test]
+    fn lint_accepts_install_command_without_a_template() {
+        for requirement in [
+            "install_command: get graphviz",
+            "install_command: get graphviz, install_hint: Get graphviz",
+            "install_command: get graphviz, install_template: brew-install",
+        ] {
+            let diagnostics = install_diagnostics(&config_requiring("graphviz", requirement));
+
+            assert!(diagnostics.is_empty(), "{requirement}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn lint_suggests_an_install_command_when_there_is_no_installer() {
+        let config = config_requiring("graphviz", "install_hint: get graphviz");
+
+        let diagnostics = install_diagnostics(&config);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].suggestion.as_deref(),
+            Some("Add an install_command or install_template to the 'graphviz' requirement definition")
+        );
+    }
+
+    #[test]
+    fn lint_explains_the_migration_of_a_template_that_can_not_install_the_tool() {
+        for (template, problem) in [
+            (
+                "brew-install",
+                "Requirement 'graphviz' has an install template that doesn't install it: 'brew-install'",
+            ),
+            (
+                "no-such-template",
+                "Requirement 'graphviz' has an install template that doesn't exist: 'no-such-template'",
+            ),
+        ] {
+            let config = config_requiring(
+                "graphviz",
+                &format!("install_template: {template}, install_hint: get graphviz"),
+            );
+
+            let diagnostics = install_diagnostics(&config);
+
+            assert_eq!(diagnostics.len(), 1, "{template}");
+            assert_eq!(diagnostics[0].rule_id, RuleId::new("unusable-install-template"));
+            assert_eq!(diagnostics[0].severity, Severity::Warning);
+            assert_eq!(diagnostics[0].message, problem);
+            assert_eq!(
+                diagnostics[0].suggestion.as_deref(),
+                Some("Set install_command for 'graphviz'. Bivvy only shows install_hint and never runs it")
+            );
+        }
+    }
+
+    #[test]
+    fn lint_explains_the_migration_when_only_the_first_word_of_the_check_matches() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+requirements:
+  libvips: {check: {type: command_succeeds, command: brew list vips}, install_template: brew-install, install_hint: get vips}
+  nextest: {check: {type: command_succeeds, command: cargo nextest --version}, install_template: rust-install}
+steps:
+  build: {command: make, requires: [libvips, nextest]}
+"#,
+        )
+        .unwrap();
+
+        let messages: Vec<String> = install_diagnostics(&config)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+
+        assert_eq!(
+            messages,
+            [
+                "Requirement 'libvips' has an install template that doesn't install it: 'brew-install'",
+                "Requirement 'nextest' has an install template that doesn't install it: 'rust-install'"
+            ]
+        );
+    }
+
+    #[test]
+    fn lint_says_that_the_install_command_of_a_service_is_not_used() {
+        let config: BivvyConfig = serde_yaml::from_str(
+            r#"
+requirements:
+  search: {check: {type: service_reachable, command: search ping}, install_command: get search, install_hint: Start search}
+  tool: {check: {type: command_succeeds, command: tool --version}, install_command: get tool}
+"#,
+        )
+        .unwrap();
+        let requirements = RequirementRegistry::new().with_custom(&config.requirements);
+
+        let diagnostics = UnusedInstallCommandRule::new(requirements).check(&config);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].rule_id,
+            RuleId::new("unused-install-command")
+        );
+        assert_eq!(diagnostics[0].severity, Severity::Warning);
+        assert_eq!(
+            diagnostics[0].message,
+            "Requirement 'search' checks a service, so its install_command is never used"
+        );
+        assert_eq!(
+            diagnostics[0].suggestion.as_deref(),
+            Some("Add a requirement that checks for the program with 'command_succeeds', and move the install_command there")
+        );
+    }
+
+    #[test]
+    fn lint_accepts_a_template_that_installs_the_tool() {
+        for tool in ["ruby", "node"] {
+            let config = config_requiring(tool, &format!("install_template: mise-{tool}"));
+
+            let diagnostics = install_diagnostics(&config);
+
+            assert!(diagnostics.is_empty(), "{tool}: {diagnostics:?}");
+        }
+    }
+
     #[test]
     fn install_template_missing_no_duplicate_for_same_requirement() {
         let mut custom = HashMap::new();
@@ -624,6 +901,7 @@ mod tests {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "my-tool --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: None,
             },
@@ -660,7 +938,6 @@ mod tests {
         };
 
         let diagnostics = rule.check(&config);
-        // Should only produce one diagnostic even though two steps reference it
         assert_eq!(diagnostics.len(), 1);
     }
 
@@ -673,8 +950,6 @@ mod tests {
         let diagnostics = rule.check(&config);
         assert!(diagnostics.is_empty());
     }
-
-    // --- ServiceRequirementWithoutHintRule tests ---
 
     #[test]
     fn service_without_hint_passes_for_builtins() {
@@ -698,7 +973,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Built-in postgres-server has an install_hint
         let diagnostics = rule.check(&config);
         assert!(diagnostics.is_empty());
     }
@@ -712,6 +986,7 @@ mod tests {
                 check: CustomRequirementCheck::ServiceReachable {
                     command: "my-service-check".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: None,
             },
@@ -750,6 +1025,7 @@ mod tests {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "my-tool --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: None,
             },
@@ -774,7 +1050,6 @@ mod tests {
             ..Default::default()
         };
 
-        // CommandSucceeds is not a service check
         let diagnostics = rule.check(&config);
         assert!(diagnostics.is_empty());
     }
@@ -788,6 +1063,7 @@ mod tests {
                 check: CustomRequirementCheck::ServiceReachable {
                     command: "my-service-check".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: Some("Start with: my-service start".to_string()),
             },

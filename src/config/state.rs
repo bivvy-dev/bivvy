@@ -1,113 +1,21 @@
-//! Configuration types for state storage mode and tree-keyed step results.
-
-use std::collections::HashSet;
+//! Configuration types for where step results are kept and what they depend on.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Default maximum cached exact-tree results retained per step key scope.
+/// Default maximum number of recorded results kept for each step.
 pub const DEFAULT_MAX_TREE_ENTRIES: usize = 500;
-
-/// Configuration requiring named steps to have passed on their current inputs
-/// before a step may run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum RequiresPassedConfig {
-    /// Shorthand list of step names (hard gate by default).
-    Steps(Vec<String>),
-    /// Explicit configuration controlling both the required steps and whether
-    /// `--force` can bypass the gate.
-    Detailed(RequiresPassedSpec),
-}
-
-impl RequiresPassedConfig {
-    /// Return the configured required step names in declaration order.
-    pub fn steps(&self) -> &[String] {
-        match self {
-            Self::Steps(steps) => steps,
-            Self::Detailed(spec) => &spec.steps,
-        }
-    }
-
-    /// Return whether this gate is hard (not bypassable by `--force`,
-    /// `--force-all`, `force: true`, or skip prompts).
-    pub fn is_hard(&self) -> bool {
-        match self {
-            Self::Steps(_) => true,
-            Self::Detailed(spec) => spec.hard,
-        }
-    }
-
-    /// Return whether no required steps are listed.
-    pub fn is_empty(&self) -> bool {
-        self.steps().is_empty()
-    }
-
-    /// Resolve into deduplicated ordered step names and hardness flag.
-    pub fn resolve(&self) -> ResolvedRequiresPassed {
-        let mut seen = HashSet::new();
-        let mut steps = Vec::new();
-        for step in self.steps() {
-            if seen.insert(step.clone()) {
-                steps.push(step.clone());
-            }
-        }
-        ResolvedRequiresPassed {
-            steps,
-            hard: self.is_hard(),
-        }
-    }
-}
-
-/// Detailed configuration for a step's `requires_passed` gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RequiresPassedSpec {
-    /// Named steps that must have a recorded pass on their current inputs.
-    #[serde(default)]
-    pub steps: Vec<String>,
-    /// When `true` (default), `--force`, `--force-all`, `force: true`, and skip
-    /// prompts cannot bypass this gate. When `false`, `--force` / `--force-all`
-    /// may bypass it.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub hard: bool,
-}
-
-/// Resolved cross-run prerequisite pass gate for a step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedRequiresPassed {
-    /// Ordered, deduplicated step names that must have passed on their current inputs.
-    pub steps: Vec<String>,
-    /// Whether `--force`, `--force-all`, `force: true`, and skip prompts cannot bypass this gate.
-    pub hard: bool,
-}
-
-impl Default for ResolvedRequiresPassed {
-    fn default() -> Self {
-        Self {
-            steps: Vec::new(),
-            hard: true,
-        }
-    }
-}
-
-impl ResolvedRequiresPassed {
-    /// Return whether this gate requires no steps.
-    pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
-    }
-}
 
 /// Storage and keying mode for persistent step results.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StateMode {
-    /// Store per-step state independently per project directory under
-    /// `~/.bivvy/projects/{hash}/` (default).
+    /// Keep step results for each project folder, under `~/.bivvy/projects/{hash}/`
+    /// (default).
     #[default]
     Folder,
-    /// Key step results to a repo-shared baseline on the baseline branch plus
-    /// each worktree's diff against it, stored under `~/.bivvy/repos/{hash}/`.
+    /// Share step results between all worktrees of a git repository, under
+    /// `~/.bivvy/repos/{hash}/`.
     #[serde(alias = "shared")]
     Tree,
 }
@@ -149,7 +57,7 @@ pub struct ResultKeyConfig {
     pub env: Vec<String>,
 
     /// Commands whose trimmed standard output is folded into the settings hash
-    /// (for example `rustc --version`). If a command exits non-zero, cached
+    /// (for example `rustc --version`). If a command exits non-zero, earlier
     /// results are not reused for that run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
@@ -185,16 +93,17 @@ impl ResultKeyConfig {
     }
 }
 
-/// Project-wide state storage and tree-keyed step result settings.
+/// Where step results are kept, and what makes an earlier result stop counting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateSettings {
-    /// How step state is scoped and reused: `folder` (default) or `tree`.
+    /// Who shares step results: one project `folder` (default) or, with `tree`, all
+    /// worktrees of a git repository.
     #[serde(default, skip_serializing_if = "StateMode::is_default")]
     pub mode: StateMode,
 
-    /// Branch whose clean passing runs establish each step's shared baseline.
-    /// Default: `"main"`.
+    /// Has no effect anymore and can be removed. Still accepted from older
+    /// configurations.
     #[serde(
         default = "default_baseline_branch",
         skip_serializing_if = "is_default_baseline_branch"
@@ -205,7 +114,7 @@ pub struct StateSettings {
     #[serde(default, skip_serializing_if = "ResultKeyConfig::is_default")]
     pub key: ResultKeyConfig,
 
-    /// Maximum number of exact-tree results retained per step key scope.
+    /// Maximum number of recorded results kept for each step.
     /// Defaults to `500` when omitted. Must be at least `1` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_entries: Option<usize>,
@@ -231,17 +140,9 @@ impl StateSettings {
             && self.max_entries.is_none()
     }
 
-    /// Return whether tree-keyed shared-baseline result caching is enabled.
+    /// Return whether results are shared between worktrees.
     pub fn is_tree_mode(&self) -> bool {
         matches!(self.mode, StateMode::Tree)
-    }
-
-    /// Return whether tree-specific options were customized while mode is `folder`.
-    pub fn has_tree_only_customizations(&self) -> bool {
-        !self.is_tree_mode()
-            && (!is_default_baseline_branch(&self.baseline_branch)
-                || !self.key.is_default()
-                || self.max_entries.is_some())
     }
 
     /// Effective per-scope exact-tree entry cap.
@@ -310,7 +211,8 @@ pub fn collect_state_validation_errors(
         .collect();
 
     for (step_name, step) in &config.steps {
-        for (idx, pattern) in step.execution.input_files.iter().enumerate() {
+        let patterns = step.execution.input_files.iter().flatten();
+        for (idx, pattern) in patterns.enumerate() {
             if let Err(err) = validate_input_pattern(pattern) {
                 issues.push(StateValidationIssue {
                     message: format!("Step '{step_name}' input_files[{idx}] is invalid: {err}"),
@@ -358,254 +260,6 @@ pub fn collect_state_validation_errors(
     issues
 }
 
-/// Return whether any step, environment override, or workflow override declares `input_files`.
-pub fn has_configured_input_files(config: &super::schema::BivvyConfig) -> bool {
-    config.steps.values().any(|step| {
-        !step.execution.input_files.is_empty()
-            || step.scoping.environments.values().any(|ov| {
-                ov.input_files
-                    .as_ref()
-                    .is_some_and(|patterns| !patterns.is_empty())
-            })
-    }) || config.workflows.values().any(|wf| {
-        wf.overrides.values().any(|ov| {
-            ov.input_files
-                .as_ref()
-                .is_some_and(|patterns| !patterns.is_empty())
-        })
-    })
-}
-
-/// Return whether any step, environment override, or workflow override declares `requires_passed`.
-pub fn has_configured_requires_passed(config: &super::schema::BivvyConfig) -> bool {
-    config.steps.values().any(|step| {
-        step.requires_passed
-            .as_ref()
-            .is_some_and(|rp| !rp.is_empty())
-            || step
-                .scoping
-                .environments
-                .values()
-                .any(|ov| ov.requires_passed.as_ref().is_some_and(|rp| !rp.is_empty()))
-    }) || config.workflows.values().any(|wf| {
-        wf.overrides
-            .values()
-            .any(|ov| ov.requires_passed.as_ref().is_some_and(|rp| !rp.is_empty()))
-    })
-}
-
-/// Return whether any default, step, environment override, or workflow override
-/// explicitly enables `reuse_recorded_result: true`.
-pub fn has_configured_reuse_recorded_result(config: &super::schema::BivvyConfig) -> bool {
-    config.settings.defaults.reuse_recorded_result == Some(true)
-        || config.steps.values().any(|step| {
-            step.behavior.reuse_recorded_result == Some(true)
-                || step
-                    .scoping
-                    .environments
-                    .values()
-                    .any(|ov| ov.reuse_recorded_result == Some(true))
-        })
-        || config.workflows.values().any(|wf| {
-            wf.overrides
-                .values()
-                .any(|ov| ov.reuse_recorded_result == Some(true))
-        })
-}
-
-/// Validate all `requires_passed` declarations across steps, environment overrides,
-/// and workflow overrides (undefined steps, empty names, self-references, and cycles).
-pub fn collect_requires_passed_validation_errors(
-    config: &super::schema::BivvyConfig,
-) -> Vec<StateValidationIssue> {
-    let mut issues = Vec::new();
-
-    let mut step_names: Vec<&String> = config.steps.keys().collect();
-    step_names.sort();
-
-    for step_name in &step_names {
-        let step = &config.steps[*step_name];
-        if let Some(ref rp) = step.requires_passed {
-            validate_requires_passed_list(
-                config,
-                step_name,
-                rp.steps(),
-                &format!("Step '{step_name}'"),
-                None,
-                &mut issues,
-            );
-        }
-
-        let mut env_names: Vec<&String> = step.scoping.environments.keys().collect();
-        env_names.sort();
-        for env_name in env_names {
-            let env_ov = &step.scoping.environments[env_name];
-            if let Some(ref rp) = env_ov.requires_passed {
-                validate_requires_passed_list(
-                    config,
-                    step_name,
-                    rp.steps(),
-                    &format!("Step '{step_name}' environment '{env_name}'"),
-                    None,
-                    &mut issues,
-                );
-            }
-        }
-    }
-
-    let mut wf_names: Vec<&String> = config.workflows.keys().collect();
-    wf_names.sort();
-    for wf_name in wf_names {
-        let wf = &config.workflows[wf_name];
-        let mut ov_names: Vec<&String> = wf.overrides.keys().collect();
-        ov_names.sort();
-        for step_name in ov_names {
-            let step_ov = &wf.overrides[step_name];
-            if let Some(ref rp) = step_ov.requires_passed {
-                validate_requires_passed_list(
-                    config,
-                    step_name,
-                    rp.steps(),
-                    &format!("Workflow '{wf_name}' override for step '{step_name}'"),
-                    Some(wf_name.as_str()),
-                    &mut issues,
-                );
-            }
-        }
-    }
-
-    collect_requires_passed_cycles(config, &step_names, &mut issues);
-
-    issues
-}
-
-fn validate_requires_passed_list(
-    config: &super::schema::BivvyConfig,
-    owner_step: &str,
-    required: &[String],
-    label: &str,
-    workflow: Option<&str>,
-    issues: &mut Vec<StateValidationIssue>,
-) {
-    for (idx, req) in required.iter().enumerate() {
-        if req.trim().is_empty() {
-            issues.push(StateValidationIssue {
-                message: format!("{label} requires_passed[{idx}] must not be empty"),
-                step: Some(owner_step.to_string()),
-                workflow: workflow.map(str::to_string),
-            });
-        } else if req == owner_step {
-            issues.push(StateValidationIssue {
-                message: format!(
-                    "{label} requires_passed cannot reference itself ('{owner_step}')"
-                ),
-                step: Some(owner_step.to_string()),
-                workflow: workflow.map(str::to_string),
-            });
-        } else if !config.steps.contains_key(req) {
-            issues.push(StateValidationIssue {
-                message: format!("{label} requires_passed references undefined step '{req}'"),
-                step: Some(owner_step.to_string()),
-                workflow: workflow.map(str::to_string),
-            });
-        }
-    }
-}
-
-fn collect_requires_passed_cycles(
-    config: &super::schema::BivvyConfig,
-    sorted_steps: &[&String],
-    issues: &mut Vec<StateValidationIssue>,
-) {
-    let mut reported: HashSet<String> = HashSet::new();
-
-    for start in sorted_steps {
-        let mut path: Vec<String> = Vec::new();
-        let mut used_requires_passed: Vec<bool> = Vec::new();
-        let mut visited: HashSet<String> = HashSet::new();
-        if let Some(cycle) = find_requires_passed_cycle(
-            config,
-            start,
-            &mut visited,
-            &mut path,
-            &mut used_requires_passed,
-        ) {
-            let mut key_nodes: Vec<&str> = cycle[..cycle.len().saturating_sub(1)]
-                .iter()
-                .map(String::as_str)
-                .collect();
-            key_nodes.sort_unstable();
-            let cycle_key = key_nodes.join(",");
-            if reported.insert(cycle_key) {
-                issues.push(StateValidationIssue {
-                    message: format!(
-                        "Circular requires_passed dependency detected: {}",
-                        cycle.join(" -> ")
-                    ),
-                    step: Some((*start).clone()),
-                    workflow: None,
-                });
-            }
-        }
-    }
-}
-
-fn find_requires_passed_cycle(
-    config: &super::schema::BivvyConfig,
-    current: &str,
-    visited: &mut HashSet<String>,
-    path: &mut Vec<String>,
-    edge_is_rp: &mut Vec<bool>,
-) -> Option<Vec<String>> {
-    if let Some(pos) = path.iter().position(|n| n == current) {
-        let cycle_uses_rp = edge_is_rp[pos..].iter().any(|&flag| flag);
-        if cycle_uses_rp {
-            let mut cycle = path[pos..].to_vec();
-            cycle.push(current.to_string());
-            return Some(cycle);
-        }
-        return None;
-    }
-
-    if visited.contains(current) {
-        return None;
-    }
-
-    visited.insert(current.to_string());
-    path.push(current.to_string());
-
-    if let Some(step) = config.steps.get(current) {
-        if let Some(ref rp) = step.requires_passed {
-            for req in rp.steps() {
-                if req != current && config.steps.contains_key(req) {
-                    edge_is_rp.push(true);
-                    if let Some(cycle) =
-                        find_requires_passed_cycle(config, req, visited, path, edge_is_rp)
-                    {
-                        return Some(cycle);
-                    }
-                    edge_is_rp.pop();
-                }
-            }
-        }
-
-        for dep in &step.depends_on {
-            if dep != current && config.steps.contains_key(dep) {
-                edge_is_rp.push(false);
-                if let Some(cycle) =
-                    find_requires_passed_cycle(config, dep, visited, path, edge_is_rp)
-                {
-                    return Some(cycle);
-                }
-                edge_is_rp.pop();
-            }
-        }
-    }
-
-    path.pop();
-    None
-}
-
 /// Validate a single step `input_files` glob pattern.
 pub fn validate_input_pattern(pattern: &str) -> Result<(), String> {
     let trimmed = pattern.trim();
@@ -617,7 +271,65 @@ pub fn validate_input_pattern(pattern: &str) -> Result<(), String> {
             return Err("negated input pattern '!' must include a path or glob".to_string());
         }
     }
+    let path = normalize_input_path(trimmed.strip_prefix('!').unwrap_or(trimmed));
+    if names_outside_path(&path) && has_wildcards(&path) {
+        return Err(outside_glob_message(trimmed));
+    }
     Ok(())
+}
+
+pub(crate) fn outside_glob_message(pattern: &str) -> String {
+    format!("input pattern '{pattern}' uses a wildcard outside the project folder; name each outside file exactly")
+}
+
+pub(crate) fn has_wildcards(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?')
+}
+
+/// Return whether a path from [`normalize_input_path`] leads out of the project folder
+/// whatever that folder is. A leading `/` does not, because it can mean the project folder.
+pub(crate) fn names_outside_path(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    let is_drive = first.len() == 2
+        && first.ends_with(':')
+        && first.starts_with(|c: char| c.is_ascii_alphabetic());
+    first == ".." || first == "~" || is_drive
+}
+
+/// Use `/` separators, drop leading `./` and resolve `..` without reading the disk.
+pub(crate) fn normalize_input_path(raw: &str) -> String {
+    let slashed = raw.trim().replace('\\', "/");
+    let mut path = slashed.as_str();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    if !path.split('/').any(|component| component == "..") {
+        return path.to_string();
+    }
+
+    let is_absolute = path.starts_with('/');
+    let mut kept: Vec<&str> = Vec::new();
+    for component in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        let can_go_up = kept.last().is_some_and(|last| !matches!(*last, ".." | "~"));
+        match component {
+            ".." if can_go_up => {
+                kept.pop();
+            }
+            ".." if is_absolute => {}
+            _ => kept.push(component),
+        }
+    }
+    let joined = kept.join("/");
+    let suffix = if path.ends_with('/') && !joined.is_empty() {
+        "/"
+    } else {
+        ""
+    };
+    match (is_absolute, joined.is_empty()) {
+        (true, _) => format!("/{joined}{suffix}"),
+        (false, true) => ".".to_string(),
+        (false, false) => format!("{joined}{suffix}"),
+    }
 }
 
 fn default_baseline_branch() -> String {
@@ -714,23 +426,54 @@ key:
     }
 
     #[test]
-    fn requires_passed_parses_shorthand_and_detailed_forms() {
-        let shorthand: RequiresPassedConfig = serde_yaml::from_str("[lint, review, lint]").unwrap();
-        assert!(shorthand.is_hard());
-        let resolved = shorthand.resolve();
-        assert_eq!(resolved.steps, vec!["lint", "review"]);
-        assert!(resolved.hard);
+    fn outside_glob_is_a_config_error() {
+        let config: crate::config::BivvyConfig = serde_yaml::from_str(
+            r#"
+steps:
+  build:
+    command: cargo build
+    input_files: ["../shared/**"]
+    environments:
+      ci:
+        input_files: ["src/../../shared/*.toml"]
+workflows:
+  gate:
+    steps: [build]
+    overrides:
+      build:
+        input_files: ["!../shared/?.toml"]
+"#,
+        )
+        .unwrap();
 
-        let detailed_default_hard: RequiresPassedConfig =
-            serde_yaml::from_str("steps: [lint]\n").unwrap();
-        assert!(detailed_default_hard.is_hard());
-        assert_eq!(detailed_default_hard.steps(), &["lint".to_string()]);
+        let messages: Vec<String> = collect_state_validation_errors(&config)
+            .into_iter()
+            .map(|issue| issue.message)
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                "Step 'build' input_files[0] is invalid: input pattern '../shared/**' uses a wildcard outside the project folder; name each outside file exactly",
+                "Step 'build' environment 'ci' input_files[0] is invalid: input pattern 'src/../../shared/*.toml' uses a wildcard outside the project folder; name each outside file exactly",
+                "Workflow 'gate' override for step 'build' input_files[0] is invalid: input pattern '!../shared/?.toml' uses a wildcard outside the project folder; name each outside file exactly",
+            ]
+        );
+    }
 
-        let soft: RequiresPassedConfig =
-            serde_yaml::from_str("steps: [lint, review]\nhard: false\n").unwrap();
-        assert!(!soft.is_hard());
-        let resolved_soft = soft.resolve();
-        assert_eq!(resolved_soft.steps, vec!["lint", "review"]);
-        assert!(!resolved_soft.hard);
+    #[test]
+    fn home_glob_is_rejected_and_exact_outside_files_are_valid() {
+        assert_eq!(
+            validate_input_pattern("~/tools/*.toml"),
+            Err("input pattern '~/tools/*.toml' uses a wildcard outside the project folder; name each outside file exactly".to_string())
+        );
+        for pattern in [
+            "../shared.toml",
+            "~/tool.toml",
+            "/etc/hosts",
+            "src/../lib/**",
+            "/src/**",
+        ] {
+            assert_eq!(validate_input_pattern(pattern), Ok(()), "{pattern}");
+        }
     }
 }

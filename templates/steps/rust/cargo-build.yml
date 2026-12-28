@@ -1,5 +1,5 @@
 name: cargo-build
-description: "Build Rust project using Cargo"
+description: "Build Rust project using Cargo. Skipped while target/debug exists and no project file changed. If you replace the command, set checks for its output too"
 category: rust
 version: "1.0.0"
 platforms: [macos, linux, windows]
@@ -12,15 +12,14 @@ step:
   command: "cargo build"
   requires:
     - rust
+  input_files:
+    - "!target/**"
   checks:
     - type: presence
-      target: target
+      target: target/debug
+      kind: file
     - type: change
-      target: Cargo.toml
-      on_change: proceed
-    - type: change
-      target: Cargo.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Build artifacts are placed in the target/ directory"

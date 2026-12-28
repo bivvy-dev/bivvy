@@ -26,6 +26,21 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     DIST="${dist_dir}"
     ISSUES=0
 
@@ -35,9 +50,7 @@ step:
     fi
 
     echo "=== Python Artifact Audit: $DIST ==="
-
-    # 1. Check for .env files in sdist/wheel
-    ENVFILES=$(find "$DIST" -type f \( -name ".env" -o -name ".env.*" \) ! -name ".env.example" ! -name ".env.sample" 2>/dev/null || true)
+    ENVFILES=$(find "$DIST" -type f \( -name ".env" -o -name ".env.*" \) ! -name ".env.example" ! -name ".env.sample")
     if [ -n "$ENVFILES" ]; then
       echo "FAIL: Found .env file(s) in build output:"
       echo "$ENVFILES"
@@ -45,58 +58,52 @@ step:
     else
       echo "PASS: No .env files found"
     fi
-
-    # 2. Check for secrets in source files
-    SECRETS=$(grep -rlE '(PRIVATE_KEY|_SECRET=|_TOKEN=|_PASSWORD=|api[_-]?key|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' "$DIST" --include="*.py" --include="*.cfg" --include="*.ini" --include="*.json" 2>/dev/null || true)
+    SECRETS=$(list -rlE '(PRIVATE_KEY|_SECRET=|_TOKEN=|_PASSWORD=|api[_-]?key|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' "$DIST" --include="*.py" --include="*.cfg" --include="*.ini" --include="*.json")
     if [ -n "$SECRETS" ]; then
       COUNT=$(echo "$SECRETS" | wc -l | tr -d ' ')
       echo "FAIL: Found $COUNT file(s) with potential secrets:"
-      echo "$SECRETS" | head -20
+      head -n 20 <<< "$SECRETS"
       ISSUES=$((ISSUES + 1))
     else
       echo "PASS: No secret patterns detected"
     fi
-
-    # 3. Inspect wheel contents for unexpected files
-    for WHL in "$DIST"/*.whl; do
-      if [ -f "$WHL" ]; then
+    WHLS=$(find "$DIST" -maxdepth 1 -type f -name "*.whl")
+    while IFS= read -r WHL; do
+      if [ -n "$WHL" ]; then
         echo "--- Inspecting wheel: $(basename "$WHL") ---"
-        CONTENTS=$(python3 -m zipfile -l "$WHL" 2>/dev/null || unzip -l "$WHL" 2>/dev/null || echo "")
-        if echo "$CONTENTS" | grep -qE '\.env$|\.env\.'; then
+        CONTENTS=$(python3 -m zipfile -l "$WHL")
+        if has -E '\.env([. ]|$)' <<< "$CONTENTS"; then
           echo "FAIL: Wheel contains .env file(s)"
           ISSUES=$((ISSUES + 1))
         fi
-        if echo "$CONTENTS" | grep -q '__pycache__'; then
+        if has '__pycache__' <<< "$CONTENTS"; then
           echo "WARN: Wheel contains __pycache__ directories"
         fi
-        if echo "$CONTENTS" | grep -qE '\.pyc$'; then
+        if has -E '\.pyc$' <<< "$CONTENTS"; then
           echo "WARN: Wheel contains compiled .pyc files"
         fi
-        if echo "$CONTENTS" | grep -qE 'test_.*\.py$|.*_test\.py$|tests/'; then
+        if has -E 'test_.*\.py$|.*_test\.py$|tests/' <<< "$CONTENTS"; then
           echo "WARN: Wheel may contain test files"
         fi
       fi
-    done
-
-    # 4. Inspect sdist for .git or secrets
-    for TAR in "$DIST"/*.tar.gz; do
-      if [ -f "$TAR" ]; then
+    done <<< "$WHLS"
+    TARS=$(find "$DIST" -maxdepth 1 -type f -name "*.tar.gz")
+    while IFS= read -r TAR; do
+      if [ -n "$TAR" ]; then
         echo "--- Inspecting sdist: $(basename "$TAR") ---"
-        CONTENTS=$(tar -tzf "$TAR" 2>/dev/null || echo "")
-        if echo "$CONTENTS" | grep -q '\.git/'; then
+        CONTENTS=$(tar -tzf "$TAR")
+        if has '\.git/' <<< "$CONTENTS"; then
           echo "FAIL: sdist contains .git directory"
           ISSUES=$((ISSUES + 1))
         fi
-        if echo "$CONTENTS" | grep -qE '\.env$'; then
+        if has -E '\.env$' <<< "$CONTENTS"; then
           echo "FAIL: sdist contains .env file"
           ISSUES=$((ISSUES + 1))
         fi
       fi
-    done
-
-    # 5. Check MANIFEST.in for overly broad includes
+    done <<< "$TARS"
     if [ -f "MANIFEST.in" ]; then
-      if grep -qE '^graft \.' MANIFEST.in; then
+      if has -E '^graft \.' MANIFEST.in; then
         echo "WARN: MANIFEST.in uses broad 'graft .' — may include unintended files"
       fi
     fi
@@ -110,23 +117,7 @@ step:
     fi
   requires:
     - python
-  precondition:
-    type: execution
-    command: "test -d ${dist_dir}"
-    validation: success
-  checks:
-    - type: change
-      target: pyproject.toml
-      on_change: proceed
-    - type: change
-      target: setup.py
-      on_change: proceed
-    - type: change
-      target: setup.cfg
-      on_change: proceed
-    - type: change
-      target: MANIFEST.in
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

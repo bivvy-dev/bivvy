@@ -55,6 +55,12 @@ pub enum RequirementStatus {
         install_hint: Option<String>,
     },
 
+    /// Tool is installed and running, but doesn't accept this user.
+    NoAccess {
+        /// What the user has to do to get access
+        hint: String,
+    },
+
     /// Requirement name isn't in the registry. Config error — lint should catch this.
     Unknown,
 }

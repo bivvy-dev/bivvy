@@ -7,12 +7,12 @@ platforms: [macos, linux]
 step:
   title: "Install Node.js"
   description: "Install the project's Node.js version using mise"
-  command: "mise install node"
+  command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise install node"
   requires:
     - mise
   check:
     type: execution
-    command: "mise where node"
+    command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise where node"
     validation: success
 
 environment_impact:

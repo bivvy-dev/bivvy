@@ -4,11 +4,12 @@
 //! producing a fully-specified step that can be executed.
 
 use crate::checks::{Check, SatisfactionCondition};
+use crate::config::requires_passed::unique_step_names;
 use crate::config::run_slots::SlotWeight;
 use crate::config::schema::{PromptConfig, StepEnvironmentOverride, TimeoutValue};
-use crate::config::state::ResolvedRequiresPassed;
 use crate::config::{StepConfig, StepResultKeyConfig};
 use crate::registry::template::Template;
+use crate::steps::template_defaults::with_template_defaults;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,6 +25,10 @@ pub struct ResolvedExecution {
 
     /// Multiple checks (implicit `all`).
     pub checks: Vec<Check>,
+
+    /// Whether the checks also find programs in the folders where installers put them,
+    /// because the current shell may not have those on its PATH yet.
+    pub checks_look_in_known_folders: bool,
 
     /// Precondition that must pass before running.
     pub precondition: Option<Check>,
@@ -48,7 +53,7 @@ pub struct ResolvedExecution {
     pub result_key: Option<StepResultKeyConfig>,
 
     /// Named steps that must have passed on their current inputs before this step may run.
-    pub requires_passed: ResolvedRequiresPassed,
+    pub requires_passed: Vec<String>,
 }
 
 impl ResolvedExecution {
@@ -111,8 +116,8 @@ pub struct ResolvedBehavior {
     /// Sensitive step.
     pub sensitive: bool,
 
-    /// How long a previous successful run counts as recent enough.
-    pub rerun_window: crate::runner::RerunWindow,
+    /// The rerun window that was set for the step, or `None` for the default one.
+    pub rerun_window: Option<crate::runner::RerunWindow>,
 
     /// Always re-run this step, bypassing its checks.
     pub force: bool,
@@ -137,7 +142,7 @@ impl Default for ResolvedBehavior {
             prompt_on_rerun: false,
             allow_failure: false,
             sensitive: false,
-            rerun_window: crate::runner::RerunWindow::default(),
+            rerun_window: None,
             force: false,
             run_lock: false,
             slot_weight: None,
@@ -231,89 +236,17 @@ impl ResolvedStep {
         inputs: &HashMap<String, serde_yaml::Value>,
         environment: Option<&str>,
     ) -> Self {
-        let step = &template.step;
+        let filled =
+            with_template_defaults(config, &template.step_with_inputs(inputs), environment);
+        let resolved_inputs = template.input_values(inputs);
 
-        let resolved_inputs = resolve_template_inputs(&template.inputs, inputs);
-
-        let mut resolved = Self {
-            name: name.to_string(),
-            title: config
-                .title
-                .clone()
-                .or_else(|| step.title.clone())
-                .unwrap_or_else(|| name.to_string()),
-            description: config
-                .description
-                .clone()
-                .or_else(|| step.description.clone()),
-            depends_on: config.depends_on.clone(),
-            requires: merge_requires(&step.requires, &config.requires),
-            inputs: resolved_inputs.clone(),
-            satisfied_when: config.satisfied_when.clone(),
-            execution: ResolvedExecution {
-                command: config
-                    .execution
-                    .command
-                    .clone()
-                    .or_else(|| step.command.clone())
-                    .unwrap_or_default(),
-                check: config.execution.check.clone(),
-                checks: config.execution.checks.clone(),
-                precondition: config.execution.precondition.clone(),
-                retry: config.execution.retry,
-                requires_sudo: config.execution.requires_sudo,
-                timeout: resolve_timeout(config.execution.timeout.as_ref()),
-                no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
-                input_files: config.execution.input_files.clone(),
-                result_key: config.execution.result_key.clone(),
-                requires_passed: config
-                    .requires_passed
-                    .as_ref()
-                    .map(|rp| rp.resolve())
-                    .unwrap_or_default(),
-            },
-            env_vars: ResolvedEnvironmentVars {
-                env: merge_env(&step.env, &config.env_vars.env),
-                env_file: config.env_vars.env_file.clone(),
-                env_file_optional: config.env_vars.env_file_optional,
-            },
-            behavior: ResolvedBehavior {
-                skippable: config.behavior.skippable,
-                required: config.behavior.required,
-                confirm: config.behavior.confirm,
-                auto_run: config.behavior.auto_run.unwrap_or(true),
-                prompt_on_rerun: config.behavior.prompt_on_rerun.unwrap_or(false),
-                allow_failure: config.behavior.allow_failure,
-                sensitive: config.behavior.sensitive,
-                rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
-                force: config.behavior.force,
-                run_lock: config.behavior.run_lock,
-                slot_weight: config.behavior.slot_weight,
-                reuse_recorded_result: config.behavior.reuse_recorded_result,
-            },
-            hooks: ResolvedHooks {
-                before: config.hooks.before.clone(),
-                after: config.hooks.after.clone(),
-                after_always: config.hooks.after_always,
-            },
-            output: ResolvedOutput {
-                prompts: merge_template_prompts(
-                    &config.output_settings.prompts,
-                    &template.inputs,
-                    &resolved_inputs,
-                ),
-            },
-            scoping: ResolvedScoping {
-                only_environments: config.scoping.only_environments.clone(),
-            },
-        };
-
-        if let Some(env_name) = environment {
-            if let Some(overrides) = config.scoping.environments.get(env_name) {
-                resolved.apply_environment_overrides(overrides);
-            }
-        }
-
+        let mut resolved = Self::from_config(name, &filled, environment);
+        resolved.output.prompts = merge_template_prompts(
+            &config.output_settings.prompts,
+            &template.inputs,
+            &resolved_inputs,
+        );
+        resolved.inputs = resolved_inputs;
         resolved
     }
 
@@ -329,22 +262,23 @@ impl ResolvedStep {
             depends_on: config.depends_on.clone(),
             requires: config.requires.clone(),
             inputs: HashMap::new(),
-            satisfied_when: config.satisfied_when.clone(),
+            satisfied_when: config.satisfied_when.clone().unwrap_or_default(),
             execution: ResolvedExecution {
                 command: config.execution.command.clone().unwrap_or_default(),
                 check: config.execution.check.clone(),
-                checks: config.execution.checks.clone(),
+                checks: config.execution.checks.clone().unwrap_or_default(),
+                checks_look_in_known_folders: false,
                 precondition: config.execution.precondition.clone(),
                 retry: config.execution.retry,
                 requires_sudo: config.execution.requires_sudo,
                 timeout: resolve_timeout(config.execution.timeout.as_ref()),
                 no_output_timeout: resolve_timeout(config.execution.no_output_timeout.as_ref()),
-                input_files: config.execution.input_files.clone(),
+                input_files: config.execution.input_files.clone().unwrap_or_default(),
                 result_key: config.execution.result_key.clone(),
                 requires_passed: config
                     .requires_passed
                     .as_ref()
-                    .map(|rp| rp.resolve())
+                    .map(|names| unique_step_names(names))
                     .unwrap_or_default(),
             },
             env_vars: ResolvedEnvironmentVars {
@@ -361,7 +295,7 @@ impl ResolvedStep {
                 allow_failure: config.behavior.allow_failure,
                 sensitive: config.behavior.sensitive,
                 rerun_window: resolve_rerun_window(config.behavior.rerun_window.as_deref()),
-                force: config.behavior.force,
+                force: config.behavior.force.unwrap_or(false),
                 run_lock: config.behavior.run_lock,
                 slot_weight: config.behavior.slot_weight,
                 reuse_recorded_result: config.behavior.reuse_recorded_result,
@@ -475,8 +409,8 @@ impl ResolvedStep {
         if let Some(ref result_key) = overrides.result_key {
             self.execution.result_key = Some(result_key.clone());
         }
-        if let Some(ref rp) = overrides.requires_passed {
-            self.execution.requires_passed = rp.resolve();
+        if let Some(ref names) = overrides.requires_passed {
+            self.execution.requires_passed = unique_step_names(names);
         }
         if let Some(reuse) = overrides.reuse_recorded_result {
             self.behavior.reuse_recorded_result = Some(reuse);
@@ -500,66 +434,27 @@ pub(crate) fn resolve_timeout(value: Option<&TimeoutValue>) -> Option<Duration> 
     }
 }
 
-/// Resolve a rerun window string to a `RerunWindow`, falling back to the default.
+/// Resolve a rerun window string, or return `None` for the default window.
 ///
 /// If `window_str` is `Some` and fails to parse, this logs a warning and
 /// falls back to the default. The hard surface for malformed values is
 /// the `rerun-window-format` lint rule, which fires during config
 /// validation; the runtime warning is a secondary defense for callers
 /// who skip lint.
-fn resolve_rerun_window(window_str: Option<&str>) -> crate::runner::RerunWindow {
-    match window_str {
-        Some(s) => match s.parse() {
-            Ok(window) => window,
-            Err(e) => {
-                tracing::warn!(
-                    "invalid rerun_window value '{}' ({}); falling back to default. \
-                     Run 'bivvy lint' to surface this as an error.",
-                    s,
-                    e
-                );
-                crate::runner::RerunWindow::default()
-            }
-        },
-        None => crate::runner::RerunWindow::default(),
-    }
-}
-
-/// Convert a serde_yaml::Value to a String for interpolation.
-fn yaml_value_to_string(value: &serde_yaml::Value) -> String {
-    match value {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Bool(b) => b.to_string(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        other => format!("{:?}", other),
-    }
-}
-
-/// Resolve template inputs: for each input defined in the template,
-/// use the provided value from config or fall back to the template default.
-fn resolve_template_inputs(
-    template_inputs: &HashMap<String, crate::registry::template::TemplateInput>,
-    provided: &HashMap<String, serde_yaml::Value>,
-) -> HashMap<String, String> {
-    let mut resolved = HashMap::new();
-    for (name, input_def) in template_inputs {
-        let provided_val = provided.get(name);
-        if let Some(effective) = input_def.effective_value(provided_val) {
-            resolved.insert(name.clone(), yaml_value_to_string(effective));
+fn resolve_rerun_window(window_str: Option<&str>) -> Option<crate::runner::RerunWindow> {
+    let window_str = window_str?;
+    match window_str.parse() {
+        Ok(window) => Some(window),
+        Err(e) => {
+            tracing::warn!(
+                "invalid rerun_window value '{}' ({}); falling back to default. \
+                 Run 'bivvy lint' to surface this as an error.",
+                window_str,
+                e
+            );
+            None
         }
     }
-    resolved
-}
-
-fn merge_requires(template_requires: &[String], config_requires: &[String]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-    for r in template_requires.iter().chain(config_requires.iter()) {
-        if seen.insert(r.clone()) {
-            result.push(r.clone());
-        }
-    }
-    result
 }
 
 /// Merge config-level prompts with template input prompts.
@@ -580,12 +475,10 @@ fn merge_template_prompts(
             continue;
         };
 
-        // Skip if already provided statically
         if resolved_inputs.contains_key(input_name) {
             continue;
         }
 
-        // Skip if config already defines a prompt for this key
         if prompts.iter().any(|p| p.key == *input_name) {
             continue;
         }
@@ -600,15 +493,6 @@ fn merge_template_prompts(
     }
 
     prompts
-}
-
-fn merge_env(
-    template_env: &HashMap<String, String>,
-    config_env: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut result = template_env.clone();
-    result.extend(config_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    result
 }
 
 #[cfg(test)]
@@ -641,6 +525,7 @@ mod tests {
                     env
                 },
                 requires: vec![],
+                ..Default::default()
             },
             environment_impact: None,
         }
@@ -798,8 +683,6 @@ mod tests {
 
         assert!(resolved.requires.is_empty());
     }
-
-    // --- Precondition resolution tests ---
 
     #[test]
     fn resolved_step_includes_precondition() {
@@ -1192,8 +1075,6 @@ mod tests {
         assert_eq!(resolved.scoping.only_environments, vec!["ci"]);
     }
 
-    // --- 7B: Resolution override tests ---
-
     #[test]
     fn resolved_step_env_overrides_title() {
         let config = StepConfig {
@@ -1422,8 +1303,6 @@ mod tests {
         );
     }
 
-    // --- Template input resolution tests ---
-
     #[test]
     fn from_template_resolves_provided_inputs() {
         use crate::registry::template::{InputType, TemplateInput};
@@ -1438,6 +1317,7 @@ mod tests {
                 default: None,
                 values: vec![],
                 prompt: None,
+                example: None,
             },
         );
 
@@ -1467,6 +1347,7 @@ mod tests {
                 default: Some(serde_yaml::Value::String("patch".to_string())),
                 values: vec![],
                 prompt: None,
+                example: None,
             },
         );
 
@@ -1491,6 +1372,7 @@ mod tests {
                 default: None,
                 values: vec![],
                 prompt: None,
+                example: None,
             },
         );
 
@@ -1560,8 +1442,6 @@ mod tests {
         assert_eq!(resolved.output.prompts[0].key, "name");
     }
 
-    // --- satisfied_when propagation tests ---
-
     #[test]
     fn from_config_carries_satisfied_when() {
         use crate::checks::{Check, PresenceKind, SatisfactionCondition};
@@ -1571,12 +1451,12 @@ mod tests {
                 command: Some("echo test".to_string()),
                 ..Default::default()
             },
-            satisfied_when: vec![SatisfactionCondition::Check(Check::Presence {
+            satisfied_when: Some(vec![SatisfactionCondition::Check(Check::Presence {
                 name: None,
                 target: Some("node_modules".to_string()),
                 kind: Some(PresenceKind::File),
                 command: None,
-            })],
+            })]),
             ..Default::default()
         };
 
@@ -1597,9 +1477,9 @@ mod tests {
 
         let template = make_template();
         let config = StepConfig {
-            satisfied_when: vec![SatisfactionCondition::Ref {
+            satisfied_when: Some(vec![SatisfactionCondition::Ref {
                 check_ref: "deps_installed".to_string(),
-            }],
+            }]),
             ..Default::default()
         };
 
@@ -1755,7 +1635,7 @@ mod tests {
         let mut config = StepConfig {
             execution: ExecutionConfig {
                 command: Some("true".to_string()),
-                input_files: vec!["src/**".to_string()],
+                input_files: Some(vec!["src/**".to_string()]),
                 ..Default::default()
             },
             ..Default::default()
@@ -1776,7 +1656,7 @@ mod tests {
         resolved.apply_environment_overrides(&env_override);
         assert_eq!(resolved.execution.input_files, vec!["src/**", "tests/**"]);
 
-        config.execution.input_files.clear();
+        config.execution.input_files = None;
         let empty = ResolvedStep::from_config("empty", &config, None);
         assert!(empty.execution.input_files.is_empty());
     }
@@ -1824,14 +1704,12 @@ mod tests {
 
     #[test]
     fn requires_passed_and_reuse_recorded_result_propagate_from_config_template_and_env() {
-        use crate::config::{RequiresPassedConfig, RequiresPassedSpec};
-
         let config = StepConfig {
             execution: ExecutionConfig {
                 command: Some("cargo test".to_string()),
                 ..Default::default()
             },
-            requires_passed: Some(RequiresPassedConfig::Steps(vec!["lint".to_string()])),
+            requires_passed: Some(vec!["lint".to_string()]),
             behavior: crate::config::BehaviorConfig {
                 reuse_recorded_result: Some(true),
                 ..Default::default()
@@ -1840,30 +1718,22 @@ mod tests {
         };
 
         let mut resolved = ResolvedStep::from_config("test", &config, None);
-        assert_eq!(resolved.execution.requires_passed.steps, vec!["lint"]);
-        assert!(resolved.execution.requires_passed.hard);
+        assert_eq!(resolved.execution.requires_passed, vec!["lint"]);
         assert_eq!(resolved.behavior.reuse_recorded_result, Some(true));
 
         let template = make_template();
         let from_tpl =
             ResolvedStep::from_template("from_tpl", &template, &config, &HashMap::new(), None);
-        assert_eq!(from_tpl.execution.requires_passed.steps, vec!["lint"]);
+        assert_eq!(from_tpl.execution.requires_passed, vec!["lint"]);
         assert_eq!(from_tpl.behavior.reuse_recorded_result, Some(true));
 
         let env_override = StepEnvironmentOverride {
-            requires_passed: Some(RequiresPassedConfig::Detailed(RequiresPassedSpec {
-                steps: vec!["lint".to_string(), "review".to_string()],
-                hard: false,
-            })),
+            requires_passed: Some(vec!["lint".to_string(), "review".to_string()]),
             reuse_recorded_result: Some(false),
             ..Default::default()
         };
         resolved.apply_environment_overrides(&env_override);
-        assert_eq!(
-            resolved.execution.requires_passed.steps,
-            vec!["lint", "review"]
-        );
-        assert!(!resolved.execution.requires_passed.hard);
+        assert_eq!(resolved.execution.requires_passed, vec!["lint", "review"]);
         assert_eq!(resolved.behavior.reuse_recorded_result, Some(false));
     }
 }

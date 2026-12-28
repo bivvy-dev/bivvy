@@ -3,12 +3,13 @@
 //! Executes resolved steps with proper environment handling,
 //! interpolation, and hook execution.
 
+use crate::checks::check_folder::CheckFolder;
 use crate::checks::evaluator::{capture_run_baselines, CapturedBaselines};
 use crate::checks::CheckResult;
 use crate::config::interpolation::{resolve_string, InterpolationContext};
 use crate::config::SlotWeight;
 use crate::error::{BivvyError, Result};
-use crate::runner::json_report::{build_json_secret_masker, SENSITIVE_COMMAND_PLACEHOLDER};
+use crate::runner::json_report::{build_step_secret_masker, SENSITIVE_COMMAND_PLACEHOLDER};
 use crate::runner::run_lock::process::{
     begin_cancelled_teardown, is_signal_cancelled, set_active_child_pgid,
 };
@@ -18,9 +19,9 @@ use crate::runner::run_slots::{
 };
 use crate::secrets::{OutputMasker, SecretMatcher};
 use crate::shell::{
-    execute, execute_streaming, CommandOptions, OutputCallback, SpawnHook, TerminationReason,
+    execute, execute_streaming, CommandOptions, OutputCallback, OutputLine, OutputSink, SpawnHook,
+    TerminationReason,
 };
-use crate::state::git_tree::{capture_worktree_tree, is_clean_on_baseline_branch};
 use crate::steps::resolved::ResolvedStep;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -138,13 +139,36 @@ impl std::fmt::Display for StepStatus {
     }
 }
 
-/// Git worktree snapshot captured right before a step command starts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapturedStartingTree {
-    /// Worktree git tree OID captured before execution.
-    pub tree: String,
-    /// Whether the worktree was cleanly checked out on the configured baseline branch before execution.
-    pub clean_on_baseline_branch: bool,
+/// Keeps track of a step's attempts to run, such as in a file other processes read.
+pub trait RunRecorder: Send + Sync {
+    /// Save that the step starts. Called after the step holds its run lock and run
+    /// slot, and before its first `before` hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the step may not start, or if the start could not be saved.
+    /// The step does not run then.
+    fn start(&self) -> Result<()>;
+
+    /// Save what a successful attempt watched, before [`finish`](Self::finish) is called.
+    ///
+    /// A recorder that saves baselines itself leaves only the saved ones in
+    /// `baselines`. The default leaves all of them to the caller.
+    fn save_baselines(&self, _baselines: &mut CapturedBaselines) {}
+
+    /// Save how the attempt that started last ended.
+    fn finish(&self, result: &Result<StepResult>);
+}
+
+/// Why a step did not have to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SatisfiedBy {
+    /// Its `check` or `checks` passed.
+    Check,
+    /// Its `satisfied_when` conditions passed.
+    SatisfiedWhen,
+    /// It passed before with the same inputs.
+    RecordedPass,
 }
 
 /// Result of executing a step.
@@ -180,7 +204,7 @@ pub struct StepResult {
     /// Error message (if failed).
     pub error: Option<String>,
 
-    /// Captured output (if available).
+    /// Captured output with secret values masked (if available).
     pub output: Option<String>,
 
     /// Captured standard output stream (secret-masked, `None` for sensitive steps or non-executed steps).
@@ -212,12 +236,37 @@ pub struct StepResult {
     /// Automatic change-check baselines captured before the step command started.
     pub captured_baselines: Option<CapturedBaselines>,
 
-    /// Git worktree snapshot captured right before the step command started,
-    /// when tree-keyed state capture is enabled.
-    pub starting_tree: Option<CapturedStartingTree>,
+    /// Why the step ran, if it did.
+    pub run_reason: Option<String>,
 
-    /// Whether a check-passed satisfaction came solely from execution history (`rerun_window`).
-    pub satisfied_from_history: bool,
+    /// Why the step did not have to run, if it was satisfied.
+    pub satisfied_by: Option<SatisfiedBy>,
+
+    pub(crate) unmasked_output: Option<UnmaskedOutput>,
+}
+
+/// Output of a failed step as it was printed, for finding a fix. It can hold secret
+/// values, so it is never shown, logged or saved.
+pub(crate) struct UnmaskedOutput(pub(crate) String);
+
+impl std::fmt::Debug for UnmaskedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnmaskedOutput")
+    }
+}
+
+struct MaskedSink {
+    sink: OutputCallback,
+    masker: OutputMasker,
+}
+
+impl OutputSink for MaskedSink {
+    fn write_line(&self, line: OutputLine) {
+        self.sink.write_line(match line {
+            OutputLine::Stdout(text) => OutputLine::Stdout(self.masker.mask(&text)),
+            OutputLine::Stderr(text) => OutputLine::Stderr(self.masker.mask(&text)),
+        });
+    }
 }
 
 impl StepResult {
@@ -244,8 +293,9 @@ impl StepResult {
             termination_reason: None,
             after_hook_errors: Vec::new(),
             captured_baselines: None,
-            starting_tree: None,
-            satisfied_from_history: false,
+            run_reason: None,
+            satisfied_by: None,
+            unmasked_output: None,
         }
     }
 
@@ -275,8 +325,9 @@ impl StepResult {
             termination_reason: None,
             after_hook_errors: Vec::new(),
             captured_baselines: None,
-            starting_tree: None,
-            satisfied_from_history: false,
+            run_reason: None,
+            satisfied_by: None,
+            unmasked_output: None,
         }
     }
 
@@ -308,8 +359,9 @@ impl StepResult {
             termination_reason: None,
             after_hook_errors: Vec::new(),
             captured_baselines: None,
-            starting_tree: None,
-            satisfied_from_history: false,
+            run_reason: None,
+            satisfied_by: None,
+            unmasked_output: None,
         }
     }
 
@@ -336,9 +388,15 @@ impl StepResult {
             termination_reason: None,
             after_hook_errors: Vec::new(),
             captured_baselines: None,
-            starting_tree: None,
-            satisfied_from_history: false,
+            run_reason: None,
+            satisfied_by: None,
+            unmasked_output: None,
         }
+    }
+
+    /// Create the result of a step that was not allowed to start, because of `reason`.
+    pub fn blocked(name: &str, reason: String) -> Self {
+        Self::failure(name, Duration::ZERO, reason, None).with_attempts(0)
     }
 
     /// Create a cancelled result.
@@ -369,8 +427,9 @@ impl StepResult {
             termination_reason: None,
             after_hook_errors: Vec::new(),
             captured_baselines: None,
-            starting_tree: None,
-            satisfied_from_history: false,
+            run_reason: None,
+            satisfied_by: None,
+            unmasked_output: None,
         }
     }
 
@@ -428,16 +487,15 @@ impl StepResult {
         self
     }
 
-    /// Attach the git worktree snapshot captured right before the step command started.
-    pub fn with_starting_tree(mut self, starting_tree: Option<CapturedStartingTree>) -> Self {
-        self.starting_tree = starting_tree;
+    /// Set why the step did not have to run.
+    pub fn with_satisfied_by(mut self, satisfied_by: SatisfiedBy) -> Self {
+        self.satisfied_by = Some(satisfied_by);
         self
     }
 
-    /// Mark whether a check-passed result came from execution history (`rerun_window`).
-    pub fn with_satisfied_from_history(mut self, satisfied_from_history: bool) -> Self {
-        self.satisfied_from_history = satisfied_from_history;
-        self
+    /// Whether a recorded pass is why the step was skipped, not its own conditions.
+    pub fn satisfied_from_history(&self) -> bool {
+        self.satisfied_by == Some(SatisfiedBy::RecordedPass)
     }
 
     /// Get the status of this result.
@@ -451,6 +509,11 @@ impl StepResult {
         } else {
             StepStatus::Failed
         }
+    }
+
+    /// Whether the step was not allowed to start.
+    pub fn was_blocked(&self) -> bool {
+        self.status() == StepStatus::Failed && self.attempts == 0
     }
 
     /// Whether this result represents a step whose check passed without
@@ -511,7 +574,7 @@ fn format_duration(duration: Duration) -> String {
 
 /// Options for step execution.
 #[derive(Clone, Default)]
-pub struct ExecutionOptions {
+pub struct ExecutionOptions<'a> {
     /// Force run even if completed.
     pub force: bool,
 
@@ -555,12 +618,14 @@ pub struct ExecutionOptions {
     /// Optional callback notified while waiting for run slots or delayed checks.
     pub wait_callback: Option<WaitStatusCallback>,
 
-    /// Baseline branch name used to capture the starting git worktree tree right
-    /// before execution when tree-keyed state mode is active.
-    pub capture_tree_baseline_branch: Option<String>,
+    /// Records when the step starts and how it ends. Not used in a dry run.
+    pub recorder: Option<Arc<dyn RunRecorder + 'a>>,
+
+    /// The PATH the step's checks use, or `None` when they use Bivvy's own.
+    pub check_search_path: Option<String>,
 }
 
-impl std::fmt::Debug for ExecutionOptions {
+impl std::fmt::Debug for ExecutionOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionOptions")
             .field("force", &self.force)
@@ -579,10 +644,8 @@ impl std::fmt::Debug for ExecutionOptions {
             .field("run_slots", &self.run_slots)
             .field("slot_weight_override", &self.slot_weight_override)
             .field("wait_callback", &self.wait_callback.is_some())
-            .field(
-                "capture_tree_baseline_branch",
-                &self.capture_tree_baseline_branch,
-            )
+            .field("recorder", &self.recorder.is_some())
+            .field("check_search_path", &self.check_search_path)
             .finish()
     }
 }
@@ -662,11 +725,11 @@ pub fn execute_step(
     context: &InterpolationContext,
     base_env: &HashMap<String, String>,
     process_env: &HashMap<String, String>,
-    options: &ExecutionOptions,
+    options: &ExecutionOptions<'_>,
     output_callback: Option<OutputCallback>,
 ) -> Result<StepResult> {
-    let check_context = context;
-    let context = &context.with_step_inputs(&step.inputs);
+    let check_context = &context.with_step_inputs(&step.inputs);
+    let context = check_context;
 
     let env = build_step_env(step, project_root, base_env, process_env)?;
 
@@ -674,7 +737,11 @@ pub fn execute_step(
     ctx_with_env.env = env.clone();
     let context = &ctx_with_env;
 
-    let json_masker = build_json_secret_masker(&env, &options.secret_patterns);
+    let json_masker = build_step_secret_masker(&env, context, &options.secret_patterns);
+    let output_callback = output_callback.map(|sink| {
+        let masker = build_step_secret_masker(&env, context, &options.secret_patterns);
+        Box::new(MaskedSink { sink, masker }) as OutputCallback
+    });
 
     if options.dry_run {
         let (display, resolved_cmd) = if step.behavior.sensitive {
@@ -685,7 +752,7 @@ pub fn execute_step(
         } else {
             let command = resolve_string(&step.execution.command, context)?;
             let masked = json_masker.mask(&command);
-            (format!("Would run: {}", command), masked)
+            (format!("Would run: {}", masked), masked)
         };
         return Ok(
             StepResult::success(&step.name, Duration::ZERO, None, Some(display))
@@ -760,29 +827,21 @@ pub fn execute_step(
         None
     };
 
-    let captured_baselines = step.execution.effective_check().map(|check| {
+    if let Some(recorder) = &options.recorder {
+        recorder.start()?;
+    }
+    let mut captured_baselines = step.execution.effective_check().map(|check| {
         capture_run_baselines(
             &check,
-            project_root,
+            CheckFolder {
+                project_root,
+                search_path: options.check_search_path.as_deref(),
+            },
             check_context,
             &step.name,
             options.run_lock_workflow.as_deref(),
         )
     });
-    let starting_tree =
-        options
-            .capture_tree_baseline_branch
-            .as_deref()
-            .and_then(|baseline_branch| {
-                capture_worktree_tree(project_root).map(|tree| {
-                    let clean_on_baseline_branch =
-                        is_clean_on_baseline_branch(project_root, baseline_branch, &tree);
-                    CapturedStartingTree {
-                        tree,
-                        clean_on_baseline_branch,
-                    }
-                })
-            });
 
     let started_at = Utc::now();
     let step_start = Instant::now();
@@ -812,11 +871,24 @@ pub fn execute_step(
         step_start,
         effective_timeout,
         effective_no_output_timeout,
-    )?;
+    );
+    if let Some(recorder) = &options.recorder {
+        if let (true, Some(baselines)) = (is_completed(&result), &mut captured_baselines) {
+            recorder.save_baselines(baselines);
+        }
+        recorder.finish(&result);
+    }
 
-    Ok(result
-        .with_captured_baselines(captured_baselines)
-        .with_starting_tree(starting_tree))
+    let mut result = result?;
+    if let Some(output) = result.output.take() {
+        result.output = Some(json_masker.mask(&output));
+        result.unmasked_output = (!result.success).then_some(UnmaskedOutput(output));
+    }
+    Ok(result.with_captured_baselines(captured_baselines))
+}
+
+fn is_completed(result: &Result<StepResult>) -> bool {
+    matches!(result, Ok(result) if result.status() == StepStatus::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -827,7 +899,7 @@ fn execute_step_body(
     command: &str,
     safe_command: &str,
     json_masker: &OutputMasker,
-    options: &ExecutionOptions,
+    options: &ExecutionOptions<'_>,
     output_callback: Option<OutputCallback>,
     hook_ctx: &HookExecutionContext<'_>,
     cancel_state: &mut StepCancellationState,
@@ -1029,7 +1101,7 @@ struct HookExecutionContext<'a> {
     project_root: &'a Path,
     context: &'a InterpolationContext,
     env: &'a HashMap<String, String>,
-    options: &'a ExecutionOptions,
+    options: &'a ExecutionOptions<'a>,
     effective_timeout: Option<Duration>,
     effective_no_output_timeout: Option<Duration>,
 }
@@ -1046,7 +1118,7 @@ impl StepCancellationState {
     fn setup(
         step: &ResolvedStep,
         project_root: &Path,
-        options: &ExecutionOptions,
+        options: &ExecutionOptions<'_>,
         after_always: bool,
         has_timeouts: bool,
     ) -> Result<Self> {
@@ -1289,7 +1361,11 @@ fn finish_or_err(
                 after_errors,
             ));
         }
-        let masker = build_json_secret_masker(hook_ctx.env, &hook_ctx.options.secret_patterns);
+        let masker = build_step_secret_masker(
+            hook_ctx.env,
+            hook_ctx.context,
+            &hook_ctx.options.secret_patterns,
+        );
         let safe_err = sanitize_step_error(&err, hook_ctx.step.behavior.sensitive, &masker);
         Ok(
             StepResult::failure(&hook_ctx.step.name, step_start.elapsed(), safe_err, None)
@@ -1335,7 +1411,7 @@ fn run_before_hooks(
     after_always: bool,
     step_start: Instant,
 ) -> Result<Option<StepResult>> {
-    let masker = build_hook_masker(hook_ctx.env, &hook_ctx.options.secret_patterns);
+    let masker = build_hook_masker(hook_ctx, hook_ctx.env);
     for hook in &hook_ctx.step.hooks.before {
         if cancel_state.is_cancelled() {
             return Ok(Some(finish_cancelled(
@@ -1451,7 +1527,7 @@ fn run_after_hooks_default(
     );
     let mut after_context = hook_ctx.context.clone();
     after_context.env = after_env.clone();
-    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+    let masker = build_hook_masker(hook_ctx, &after_env);
 
     for hook in &hook_ctx.step.hooks.after {
         if cancel_state.is_cancelled() {
@@ -1538,7 +1614,7 @@ fn run_after_hooks_always(
     let after_env = build_after_hook_env(hook_ctx.env, &hook_ctx.step.name, outcome, exit_code);
     let mut after_context = hook_ctx.context.clone();
     after_context.env = after_env.clone();
-    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+    let masker = build_hook_masker(hook_ctx, &after_env);
     let mut errors = Vec::new();
     let enforce_step_timeout = outcome == StepHookOutcome::Passed;
 
@@ -1633,7 +1709,7 @@ fn run_after_hooks_post_cancel(
     );
     let mut after_context = hook_ctx.context.clone();
     after_context.env = after_env.clone();
-    let masker = build_hook_masker(&after_env, &hook_ctx.options.secret_patterns);
+    let masker = build_hook_masker(hook_ctx, &after_env);
     let spawn_hook = cancel_state.make_teardown_spawn_hook();
     let mut errors = Vec::new();
 
@@ -1725,10 +1801,13 @@ fn build_after_hook_env(
     env
 }
 
-fn build_hook_masker(env: &HashMap<String, String>, custom_patterns: &[String]) -> OutputMasker {
-    let matcher = SecretMatcher::with_builtins_and_custom(custom_patterns);
+fn build_hook_masker(
+    hook_ctx: &HookExecutionContext<'_>,
+    env: &HashMap<String, String>,
+) -> OutputMasker {
+    let matcher = SecretMatcher::with_builtins_and_custom(&hook_ctx.options.secret_patterns);
     let mut masker = OutputMasker::new();
-    for (key, value) in env {
+    for (key, value) in env.iter().chain(hook_ctx.context.given_values()) {
         if key != "PWD" && key != "OLDPWD" && matcher.is_secret(key) {
             masker.add_secret(value);
         }
@@ -2079,13 +2158,13 @@ mod tests {
     fn process_env_overrides_step_env() {
         let temp = TempDir::new().unwrap();
 
-        let mut step = make_step("echo $DATABASE_URL");
+        let mut step = make_step("echo $SERVICE_URL");
         step.env_vars
             .env
-            .insert("DATABASE_URL".to_string(), "from_step".to_string());
+            .insert("SERVICE_URL".to_string(), "from_step".to_string());
 
         let mut process_env = HashMap::new();
-        process_env.insert("DATABASE_URL".to_string(), "from_shell".to_string());
+        process_env.insert("SERVICE_URL".to_string(), "from_shell".to_string());
 
         let ctx = InterpolationContext::new();
         let options = ExecutionOptions {
@@ -3443,10 +3522,42 @@ mod tests {
     }
 
     #[test]
+    fn execute_step_masks_secret_values_in_its_output() {
+        let temp = TempDir::new().unwrap();
+        let base_env = HashMap::from([("API_TOKEN".to_string(), "unit-secret".to_string())]);
+        let run = |command: &str, dry_run: bool| {
+            let options = ExecutionOptions {
+                capture_output: true,
+                dry_run,
+                ..Default::default()
+            };
+            execute_step(
+                &make_step(command),
+                temp.path(),
+                &InterpolationContext::new(),
+                &base_env,
+                &HashMap::new(),
+                &options,
+                None,
+            )
+            .unwrap()
+            .output
+            .unwrap()
+        };
+
+        assert_eq!(run("echo ${API_TOKEN}", false).trim_end(), "***");
+        assert_eq!(
+            run("echo ${API_TOKEN} >&2; exit 1", false).trim_end(),
+            "***"
+        );
+        assert_eq!(run("echo ${API_TOKEN}", true), "Would run: echo ***");
+    }
+
+    #[test]
     fn sanitize_step_error_redacts_sensitive_command_and_masks_source() {
         let mut env = HashMap::new();
         env.insert("API_SECRET".to_string(), "unit-secret-alpha".to_string());
-        let masker = build_json_secret_masker(&env, &[]);
+        let masker = build_step_secret_masker(&env, &InterpolationContext::new(), &[]);
 
         let err = BivvyError::CommandFailed {
             command: "deploy-sensitive --flag unit-secret-alpha".to_string(),
@@ -3468,7 +3579,7 @@ mod tests {
     fn sanitize_step_error_masks_non_sensitive_command_and_other_errors() {
         let mut env = HashMap::new();
         env.insert("API_TOKEN".to_string(), "unit-secret-beta".to_string());
-        let masker = build_json_secret_masker(&env, &[]);
+        let masker = build_step_secret_masker(&env, &InterpolationContext::new(), &[]);
 
         let cmd_err = BivvyError::CommandFailed {
             command: "deploy --token unit-secret-beta".to_string(),
@@ -3539,85 +3650,105 @@ mod tests {
         assert_eq!(merged.get("SHARED").map(String::as_str), Some("from_proc"));
     }
 
-    #[test]
-    fn execute_step_captures_starting_tree_and_clean_flag_before_command_runs() {
+    #[derive(Default)]
+    struct EventRecorder {
+        events: Mutex<Vec<String>>,
+        refuses: bool,
+        marker: Option<PathBuf>,
+    }
+
+    impl RunRecorder for EventRecorder {
+        fn start(&self) -> Result<()> {
+            let hook_ran = self.marker.as_ref().is_some_and(|marker| marker.exists());
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("start, hook ran: {hook_ran}"));
+            if self.refuses {
+                return Err(BivvyError::Io(std::io::Error::other("disk full")));
+            }
+            Ok(())
+        }
+
+        fn finish(&self, result: &Result<StepResult>) {
+            let ending = match result {
+                Ok(result) => result.status().to_string(),
+                Err(_) => "error".to_string(),
+            };
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("finish, {ending}"));
+        }
+    }
+
+    fn run_recorded(step: &ResolvedStep, recorder: &Arc<EventRecorder>, dry_run: bool) -> bool {
         let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        crate::state::git_tree::test_support::init_sample_repo(&repo);
-
-        let clean_tree = capture_worktree_tree(&repo).expect("clean worktree tree");
-        let ctx = InterpolationContext::new();
+        let options = ExecutionOptions {
+            capture_output: true,
+            dry_run,
+            recorder: Some(recorder.clone()),
+            ..Default::default()
+        };
         let env = HashMap::new();
+        let context = InterpolationContext::new();
+        execute_step(step, temp.path(), &context, &env, &env, &options, None)
+            .is_ok_and(|result| result.success)
+    }
 
-        let edit_src_step = make_step("echo edited-mid-run > src/lib.rs");
-        let capture_opts = ExecutionOptions {
-            capture_output: true,
-            capture_tree_baseline_branch: Some("main".to_string()),
+    #[test]
+    fn recorder_is_told_before_the_first_hook_and_after_the_step() {
+        let temp = TempDir::new().unwrap();
+        let marker = temp.path().join("hook-ran");
+        let recorder = Arc::new(EventRecorder {
+            marker: Some(marker.clone()),
             ..Default::default()
-        };
-        let clean_res =
-            execute_step(&edit_src_step, &repo, &ctx, &env, &env, &capture_opts, None).unwrap();
-        assert!(clean_res.success);
-        let after_first = capture_worktree_tree(&repo).expect("post-edit tree");
-        assert_ne!(after_first, clean_tree);
+        });
+        let mut step = make_step("git --version");
+        step.hooks.before = vec![format!("touch '{}'", marker.display())];
+
+        assert!(run_recorded(&step, &recorder, false));
+
         assert_eq!(
-            clean_res.starting_tree,
-            Some(CapturedStartingTree {
-                tree: clean_tree,
-                clean_on_baseline_branch: true,
-            })
+            *recorder.events.lock().unwrap(),
+            ["start, hook ran: false", "finish, completed"]
         );
+    }
 
-        let edit_docs_step = make_step("echo docs-mid-run > docs/readme.md");
-        let dirty_res = execute_step(
-            &edit_docs_step,
-            &repo,
-            &ctx,
-            &env,
-            &env,
-            &capture_opts,
-            None,
-        )
-        .unwrap();
-        assert!(dirty_res.success);
-        let after_second = capture_worktree_tree(&repo).expect("post-docs-edit tree");
-        assert_ne!(after_second, after_first);
-        assert_eq!(
-            dirty_res.starting_tree,
-            Some(CapturedStartingTree {
-                tree: after_first,
-                clean_on_baseline_branch: false,
-            })
-        );
+    #[test]
+    fn recorder_is_told_about_failures_and_hook_errors() {
+        let failing_command = make_step("exit 3");
+        let mut failing_hook = make_step("git --version");
+        failing_hook.hooks.before = vec!["exit 3".to_string()];
 
-        let unset_opts = ExecutionOptions {
-            capture_output: true,
+        for step in [failing_command, failing_hook] {
+            let recorder = Arc::new(EventRecorder::default());
+            assert!(!run_recorded(&step, &recorder, false));
+            let events = recorder.events.lock().unwrap();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert!(
+                ["finish, failed", "finish, error"].contains(&events[1].as_str()),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_does_not_run_when_the_recorder_refuses_or_in_a_dry_run() {
+        let temp = TempDir::new().unwrap();
+        let marker = temp.path().join("ran");
+        let step = make_step(&format!("touch '{}'", marker.display()));
+        let refusing = Arc::new(EventRecorder {
+            refuses: true,
             ..Default::default()
-        };
-        let unset_res = execute_step(
-            &make_step("echo ok"),
-            &repo,
-            &ctx,
-            &env,
-            &env,
-            &unset_opts,
-            None,
-        )
-        .unwrap();
-        assert!(unset_res.success);
-        assert!(unset_res.starting_tree.is_none());
+        });
+        let unused = Arc::new(EventRecorder::default());
 
-        let dry_run_opts = ExecutionOptions {
-            dry_run: true,
-            capture_output: true,
-            capture_tree_baseline_branch: Some("main".to_string()),
-            ..Default::default()
-        };
-        let dry_res =
-            execute_step(&edit_src_step, &repo, &ctx, &env, &env, &dry_run_opts, None).unwrap();
-        assert!(dry_res.success);
-        assert!(dry_res.starting_tree.is_none());
-        assert!(dry_res.captured_baselines.is_none());
+        assert!(!run_recorded(&step, &refusing, false));
+        assert!(run_recorded(&step, &unused, true));
+
+        assert_eq!(refusing.events.lock().unwrap().len(), 1);
+        assert!(unused.events.lock().unwrap().is_empty());
+        assert!(!marker.exists());
     }
 }

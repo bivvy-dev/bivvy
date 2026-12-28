@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::Result;
+use crate::secrets::OutputMasker;
 use crate::shell::{execute_streaming, CommandOptions, OutputCallback};
 use crate::ui::{FixOutputSink, OutputWriter, Prompt, PromptOption, PromptType, Prompter};
 
@@ -38,13 +39,14 @@ pub enum RecoveryAction {
 /// match exists, which adds a "Fix (custom)" option for the user to enter
 /// their own command. The `fix_history` set tracks which fix commands have
 /// already been attempted — if the suggested fix was already tried, it is
-/// not offered again.
+/// not offered again. `masker` masks secret values in what is shown.
 pub fn prompt_recovery(
     ui: &mut (impl Prompter + OutputWriter + ?Sized),
     step_name: &str,
     fix: Option<&FixSuggestion>,
     has_hint: bool,
     fix_history: &HashSet<String>,
+    masker: &OutputMasker,
     step_indent: usize,
 ) -> Result<RecoveryAction> {
     let pad = " ".repeat(step_indent);
@@ -57,11 +59,12 @@ pub fn prompt_recovery(
         if fix_history.contains(&f.command) {
             ui.warning(&format!(
                 "{}Previous fix `{}` did not resolve this error.",
-                pad, f.command
+                pad,
+                masker.mask(&f.command)
             ));
         } else {
             options.push(PromptOption {
-                label: format!("Fix — {}", f.label),
+                label: format!("Fix — {}", masker.mask(&f.label)),
                 value: "fix".to_string(),
             });
         }
@@ -118,7 +121,6 @@ pub fn prompt_recovery(
             let input = ui.prompt(&input_prompt)?;
             let cmd = input.as_string();
             if cmd.trim().is_empty() {
-                // User entered nothing, treat as retry
                 Ok(RecoveryAction::Retry)
             } else {
                 Ok(RecoveryAction::CustomFix(cmd))
@@ -135,12 +137,14 @@ pub fn prompt_recovery(
 ///
 /// Shows up to 3 high-confidence fixes (>= 0.6) and up to 2 suggestions
 /// (0.3–0.59). Resolutions already in `fix_history` are demoted with a
-/// warning instead of being offered again.
+/// warning instead of being offered again. `masker` masks secret values in
+/// what is shown.
 pub fn prompt_recovery_multi(
     ui: &mut (impl Prompter + OutputWriter + ?Sized),
     step_name: &str,
     resolutions: &[ResolutionCandidate],
     fix_history: &HashSet<String>,
+    masker: &OutputMasker,
     step_indent: usize,
 ) -> Result<RecoveryAction> {
     let pad = " ".repeat(step_indent);
@@ -149,7 +153,6 @@ pub fn prompt_recovery_multi(
         value: "retry".to_string(),
     }];
 
-    // Collect actionable resolutions (with runnable commands)
     let mut fix_count = 0;
     let mut suggestion_count = 0;
     let mut fix_commands: Vec<String> = Vec::new();
@@ -163,21 +166,22 @@ pub fn prompt_recovery_multi(
         if fix_history.contains(cmd) {
             ui.warning(&format!(
                 "{}Previous fix `{}` did not resolve this error.",
-                pad, cmd
+                pad,
+                masker.mask(cmd)
             ));
             continue;
         }
 
         if resolution.confidence >= 0.6 && fix_count < 3 {
             options.push(PromptOption {
-                label: format!("Fix — {}", resolution.label),
+                label: format!("Fix — {}", masker.mask(&resolution.label)),
                 value: format!("fix_{}", fix_count),
             });
             fix_commands.push(cmd.clone());
             fix_count += 1;
         } else if resolution.confidence >= 0.3 && suggestion_count < 2 {
             options.push(PromptOption {
-                label: format!("Suggestion — {}", resolution.label),
+                label: format!("Suggestion — {}", masker.mask(&resolution.label)),
                 value: format!("fix_{}", fix_commands.len()),
             });
             fix_commands.push(cmd.clone());
@@ -185,7 +189,6 @@ pub fn prompt_recovery_multi(
         }
     }
 
-    // Custom fix is available when any resolution exists
     let has_any = !resolutions.is_empty();
     if has_any {
         options.push(PromptOption {
@@ -238,7 +241,6 @@ pub fn prompt_recovery_multi(
         "shell" => Ok(RecoveryAction::Shell),
         "abort" => Ok(RecoveryAction::Abort),
         other => {
-            // Parse "fix_N" to get the command
             if let Some(idx_str) = other.strip_prefix("fix_") {
                 if let Ok(idx) = idx_str.parse::<usize>() {
                     if let Some(cmd) = fix_commands.get(idx) {
@@ -261,7 +263,7 @@ pub fn confirm_fix(ui: &mut dyn Prompter, step_name: &str, command: &str) -> Res
     };
 
     let answer = ui.prompt(&prompt)?;
-    Ok(answer.as_bool().unwrap_or(true))
+    answer.yes_or_no(&prompt.key)
 }
 
 /// Execute a fix command with the step's environment and working directory.
@@ -281,8 +283,6 @@ pub fn run_fix(command: &str, project_root: &Path, env: &HashMap<String, String>
 
     let result = execute_streaming(command, &options, callback)?;
 
-    // Drain buffered terminal input to prevent queued keypresses
-    // from triggering unintended recovery menu actions.
     #[cfg(unix)]
     crate::shell::command::drain_input();
 
@@ -294,12 +294,50 @@ mod tests {
     use super::*;
     use crate::runner::patterns::{Confidence, FixSuggestion};
     use crate::ui::MockUI;
+    use crate::ui::PromptResult;
+
+    fn prompt_recovery(
+        ui: &mut MockUI,
+        step_name: &str,
+        fix: Option<&FixSuggestion>,
+        has_hint: bool,
+        fix_history: &HashSet<String>,
+        step_indent: usize,
+    ) -> Result<RecoveryAction> {
+        let masker = OutputMasker::new();
+        super::prompt_recovery(
+            ui,
+            step_name,
+            fix,
+            has_hint,
+            fix_history,
+            &masker,
+            step_indent,
+        )
+    }
+
+    fn prompt_recovery_multi(
+        ui: &mut MockUI,
+        step_name: &str,
+        resolutions: &[ResolutionCandidate],
+        fix_history: &HashSet<String>,
+        step_indent: usize,
+    ) -> Result<RecoveryAction> {
+        let masker = OutputMasker::new();
+        super::prompt_recovery_multi(
+            ui,
+            step_name,
+            resolutions,
+            fix_history,
+            &masker,
+            step_indent,
+        )
+    }
 
     #[test]
     fn prompt_recovery_default_is_retry() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // No response set — falls back to default "retry"
         let action = prompt_recovery(&mut ui, "bundler", None, false, &HashSet::new(), 0).unwrap();
         assert_eq!(action, RecoveryAction::Retry);
     }
@@ -389,6 +427,34 @@ mod tests {
         assert!(result);
     }
 
+    struct TextAnswer(&'static str);
+
+    impl Prompter for TextAnswer {
+        fn prompt(&mut self, _prompt: &Prompt) -> Result<PromptResult> {
+            Ok(PromptResult::String(self.0.to_string()))
+        }
+    }
+
+    #[test]
+    fn confirm_fix_reads_text_as_yes_or_no() {
+        for (text, expected) in [
+            ("no", false),
+            ("false", false),
+            ("N", false),
+            ("0", false),
+            ("yes", true),
+            ("1", true),
+        ] {
+            let answer = confirm_fix(&mut TextAnswer(text), "bundler", "bundle update");
+            assert_eq!(answer.unwrap(), expected, "{text}");
+        }
+        let error = confirm_fix(&mut TextAnswer("maybe"), "bundler", "bundle update").unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::BivvyError::InvalidAnswer { variable } if variable == "CONFIRM_FIX_BUNDLER"
+        ));
+    }
+
     #[test]
     fn confirm_fix_false_on_no() {
         let mut ui = MockUI::new();
@@ -416,7 +482,6 @@ mod tests {
     fn prompt_recovery_skips_fix_already_in_history() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // When "fix" is not an option (already in history), the default "retry" is returned
         ui.set_prompt_response("recovery_bundler", "retry");
 
         let fix = FixSuggestion {
@@ -430,11 +495,8 @@ mod tests {
         history.insert("bundle update nokogiri".to_string());
 
         let action = prompt_recovery(&mut ui, "bundler", Some(&fix), false, &history, 0).unwrap();
-        // Fix was in history, so "fix" option was not offered and default "retry" is returned
         assert_eq!(action, RecoveryAction::Retry);
     }
-
-    // --- prompt_recovery_multi tests ---
 
     fn make_resolution(label: &str, command: &str, confidence: f32) -> ResolutionCandidate {
         ResolutionCandidate {
@@ -503,21 +565,17 @@ mod tests {
     fn prompt_recovery_multi_limits_fixes_to_three() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // Try to select the 4th fix: only 3 are offered (fix_0..fix_2),
-        // so the 4th high-confidence resolution overflows to suggestion (fix_3).
-        // We verify the first 3 are fixes and the 4th is available as suggestion.
         ui.set_prompt_response("recovery_test", "fix_3");
 
         let resolutions = vec![
             make_resolution("fix1", "cmd1", 0.9),
             make_resolution("fix2", "cmd2", 0.8),
             make_resolution("fix3", "cmd3", 0.7),
-            make_resolution("fix4", "cmd4", 0.65), // 4th high-confidence → becomes suggestion
+            make_resolution("fix4", "cmd4", 0.65),
         ];
 
         let action =
             prompt_recovery_multi(&mut ui, "test", &resolutions, &HashSet::new(), 0).unwrap();
-        // fix_3 maps to the overflowed suggestion
         assert_eq!(action, RecoveryAction::Fix("cmd4".to_string()));
     }
 
@@ -525,7 +583,6 @@ mod tests {
     fn prompt_recovery_multi_caps_total_options() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // 3 fixes + 2 suggestions = 5 total. 6th should not be offered.
         ui.set_prompt_response("recovery_test", "fix_5");
 
         let resolutions = vec![
@@ -534,12 +591,11 @@ mod tests {
             make_resolution("fix3", "cmd3", 0.7),
             make_resolution("sug1", "cmd4", 0.5),
             make_resolution("sug2", "cmd5", 0.4),
-            make_resolution("sug3", "cmd6", 0.35), // Should be capped
+            make_resolution("sug3", "cmd6", 0.35),
         ];
 
         let action =
             prompt_recovery_multi(&mut ui, "test", &resolutions, &HashSet::new(), 0).unwrap();
-        // fix_5 doesn't exist, falls through to Retry
         assert_eq!(action, RecoveryAction::Retry);
     }
 
@@ -547,7 +603,6 @@ mod tests {
     fn prompt_recovery_multi_shows_suggestions_for_medium_confidence() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // fix_0 is the suggestion (medium confidence, no high-confidence fixes)
         ui.set_prompt_response("recovery_test", "fix_0");
 
         let resolutions = vec![make_resolution(
@@ -568,7 +623,6 @@ mod tests {
     fn prompt_recovery_multi_skips_fix_in_history() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // Only retry is available since the fix is in history
         ui.set_prompt_response("recovery_test", "retry");
 
         let resolutions = vec![make_resolution("install pkg", "apt install pkg", 0.8)];
@@ -627,7 +681,6 @@ mod tests {
     fn prompt_recovery_multi_no_custom_fix_without_resolutions() {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // With no resolutions, "custom_fix" shouldn't be offered
         ui.set_prompt_response("recovery_test", "skip");
 
         let action = prompt_recovery_multi(&mut ui, "test", &[], &HashSet::new(), 0).unwrap();
@@ -641,7 +694,6 @@ mod tests {
         ui.queue_prompt_responses("recovery_test", vec!["custom_fix"]);
         ui.set_prompt_response("custom_fix_test", "manual fix");
 
-        // Advisory-only resolution (no command) — still enables custom fix option
         let resolutions = vec![ResolutionCandidate {
             label: "check service logs".to_string(),
             command: None,

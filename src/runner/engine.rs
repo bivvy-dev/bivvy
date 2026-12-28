@@ -2,7 +2,7 @@
 //!
 //! The `evaluate_step()` function is the single entry point for the decision matrix.
 //! It evaluates a step through the full hierarchy: resolve dependencies (recursive),
-//! hard blocks, soft blocks, force, satisfaction, and prompt decisions.
+//! blocks, force, satisfaction, and prompt decisions.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -11,10 +11,13 @@ use crate::checks::evaluator::CheckEvaluator;
 use crate::checks::CheckResult;
 use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
-use crate::runner::decision::{BlockReason, SkipReason, StepDecision};
-use crate::runner::satisfaction::{self, ComputedSatisfaction};
-use crate::runner::tree_cache::{RequiredStepsGateOutcome, TreeSatisfactionOutcome};
-use crate::runner::RerunWindow;
+use crate::runner::decision::{effective_auto_run, BlockReason, SkipReason, StepDecision};
+use crate::runner::required_steps::RequiredStepsBlock;
+use crate::runner::rerun_policy::RerunAction;
+use crate::runner::satisfaction::ComputedSatisfaction;
+use crate::runner::skip_decision::{decide_skip, SkipInputs, StepHistory};
+use crate::runner::step_input_scope::StepInputScope;
+use crate::secrets::OutputMasker;
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
 use crate::state::StateStore;
@@ -29,6 +32,62 @@ pub struct EvaluationResult {
     pub reason: String,
     /// Computed satisfaction details (if satisfaction was evaluated).
     pub satisfaction: Option<ComputedSatisfaction>,
+    /// Why the step runs, if it does. Set also when the user is asked first.
+    pub run_reason: Option<String>,
+}
+
+impl EvaluationResult {
+    fn undecided(decision: StepDecision, reason: String) -> Self {
+        Self {
+            decision,
+            reason,
+            satisfaction: None,
+            run_reason: None,
+        }
+    }
+
+    /// Hide the secret values that `masker` knows in everything this says.
+    pub(super) fn masked_with(mut self, masker: &OutputMasker) -> Self {
+        self.reason = masker.mask(&self.reason);
+        self.run_reason = self.run_reason.map(|reason| masker.mask(&reason));
+        if let Some(satisfaction) = &mut self.satisfaction {
+            satisfaction.description = masker.mask(&satisfaction.description);
+        }
+        if let StepDecision::Block {
+            reason: BlockReason::PreconditionFailed { description },
+        } = &mut self.decision
+        {
+            *description = masker.mask(description);
+        }
+        self
+    }
+
+    pub(super) fn will_run(&self) -> bool {
+        matches!(
+            self.decision,
+            StepDecision::AutoRun | StepDecision::Run | StepDecision::Prompt { .. }
+        )
+    }
+
+    pub(super) fn is_blocked_by_precondition(&self) -> bool {
+        matches!(
+            self.decision,
+            StepDecision::Block {
+                reason: BlockReason::PreconditionFailed { .. }
+            }
+        )
+    }
+
+    fn asking(prompt: &str, step_name: &str, reason: &str, run_reason: String) -> Self {
+        Self {
+            decision: StepDecision::Prompt {
+                prompt_key: format!("{prompt}_{step_name}"),
+            },
+            reason: reason.to_string(),
+            satisfaction: None,
+            run_reason: Some(run_reason),
+        }
+    }
 }
 
 /// Context needed by the decision engine to evaluate steps.
@@ -66,13 +125,12 @@ pub struct EngineContext<'a> {
     pub satisfied_steps: &'a HashSet<String>,
     /// Workflow name for workflow-scoped snapshot keys.
     pub workflow_name: Option<&'a str>,
-    /// Steps with unresolved requirement gaps (after install attempts).
-    /// The orchestrator populates this after attempting installation.
-    pub unresolved_gaps: &'a HashSet<String>,
-    /// Pre-computed tree-keyed satisfaction verdict when `settings.state.mode` is `tree`.
-    pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
-    /// Pre-computed verdict for this step's `requires_passed` prerequisite gate.
-    pub required_steps_gate: Option<&'a RequiredStepsGateOutcome>,
+    /// Recorded results to compare the step with.
+    pub history: Option<StepHistory<'a>>,
+    /// Whether the user can be asked.
+    pub interactive: bool,
+    /// Why this step cannot run, when steps in its `requires_passed` have not passed.
+    pub required_steps_block: Option<&'a RequiredStepsBlock>,
 }
 
 /// Evaluate a step through the full decision matrix.
@@ -81,192 +139,199 @@ pub struct EngineContext<'a> {
 /// through the hierarchy defined in the plan:
 ///
 /// 1. Check decision cache (return early if already evaluated this session)
-/// 2. Hard blocks (dependency failed/blocked, precondition failed)
-/// 3. Force override → Run
-/// 4. Compute satisfaction (satisfied_when > checks > rerun window)
+/// 2. Blocks (dependency failed/blocked, precondition failed)
+/// 3. Force → Run, or Prompt when only the step sets `force` and it asks first
+/// 4. Compute satisfaction (satisfied_when > checks > recorded results)
 /// 5. Satisfied → AutoSkip
 /// 6. Not satisfied → sensitive? Prompt : confirm? Prompt : AutoRun
 pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> EvaluationResult {
     if let Some(cached) = ctx.evaluated.get(step_name) {
         return cached.clone();
     }
-
-    let step = match ctx.steps.get(step_name) {
-        Some(s) => s,
-        None => {
-            return EvaluationResult {
-                decision: StepDecision::Block {
-                    reason: BlockReason::DependencyFailed {
-                        dependency: step_name.to_string(),
-                    },
-                },
-                reason: format!("Step '{}' not found", step_name),
-                satisfaction: None,
-            };
-        }
-    };
-
-    if let Some(gate) = ctx.required_steps_gate {
-        if gate.hard && !gate.is_satisfied() {
-            let reason = BlockReason::RequiredStepsNotPassed {
-                missing_steps: gate.missing_steps.clone(),
-                detail: gate.detail.clone(),
-            };
-            let result = EvaluationResult {
-                reason: reason.message(),
-                decision: StepDecision::Block { reason },
-                satisfaction: None,
-            };
-            ctx.evaluated.insert(step_name.to_string(), result.clone());
-            return result;
-        }
-    }
-
-    if let Some(failed_dep) = step
-        .depends_on
-        .iter()
-        .find(|dep| ctx.failed_steps.contains(*dep))
-    {
-        let result = EvaluationResult {
-            decision: StepDecision::Block {
+    let Some(step) = ctx.steps.get(step_name) else {
+        return EvaluationResult::undecided(
+            StepDecision::Block {
                 reason: BlockReason::DependencyFailed {
-                    dependency: failed_dep.clone(),
+                    dependency: step_name.to_string(),
                 },
             },
-            reason: format!("dependency '{}' failed", failed_dep),
-            satisfaction: None,
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
+            format!("Step '{}' not found", step_name),
+        );
+    };
+    let result = blocked(step, step_name, ctx)
+        .or_else(|| forced(step, step_name, ctx))
+        .unwrap_or_else(|| decide_by_satisfaction(step, step_name, ctx));
+    ctx.evaluated.insert(step_name.to_string(), result.clone());
+    result
+}
 
-    if let Some(blocked_dep) = step
-        .depends_on
-        .iter()
-        .find(|dep| ctx.blocked_steps.contains(*dep))
-    {
-        let result = EvaluationResult {
-            decision: StepDecision::Block {
-                reason: BlockReason::DependencyUnsatisfied {
-                    dependency: blocked_dep.clone(),
-                },
-            },
-            reason: format!("dependency '{}' not satisfied", blocked_dep),
-            satisfaction: None,
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
+fn blocked(
+    step: &ResolvedStep,
+    step_name: &str,
+    ctx: &mut EngineContext<'_>,
+) -> Option<EvaluationResult> {
+    if let Some(blocked) = required_steps_block(ctx) {
+        return Some(blocked);
     }
-
-    if let Some(skipped_dep) = step
-        .depends_on
-        .iter()
-        .find(|dep| ctx.user_skipped_steps.contains(*dep) && !ctx.satisfied_steps.contains(*dep))
-    {
-        let result = EvaluationResult {
-            decision: StepDecision::Block {
-                reason: BlockReason::DependencySkipped {
-                    dependency: skipped_dep.clone(),
-                },
-            },
-            reason: format!("dependency '{}' skipped and not satisfied", skipped_dep),
-            satisfaction: None,
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
+    if let Some(blocked) = dependency_block(step, ctx) {
+        return Some(blocked);
     }
-
     if let Some(precondition) = step.execution.effective_precondition() {
-        let mut evaluator =
-            CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
-                .with_step(step_name);
-        if let Some(workflow_name) = ctx.workflow_name {
-            evaluator = evaluator.with_workflow(workflow_name);
-        }
-        let precond_result = evaluator.evaluate(&precondition);
+        let scope = input_scope(step, ctx);
+        let precond_result =
+            step_evaluator(step, step_name, ctx, scope.as_ref()).evaluate(&precondition);
         if !precond_result.passed_check() {
-            let result = EvaluationResult {
-                decision: StepDecision::Block {
+            return Some(EvaluationResult::undecided(
+                StepDecision::Block {
                     reason: BlockReason::PreconditionFailed {
                         description: precond_result.description.clone(),
                     },
                 },
-                reason: format!("precondition failed: {}", precond_result.description),
-                satisfaction: None,
-            };
-            ctx.evaluated.insert(step_name.to_string(), result.clone());
-            return result;
+                format!("precondition failed: {}", precond_result.description),
+            ));
         }
     }
+    None
+}
 
-    if ctx.unresolved_gaps.contains(step_name) {
-        let result = EvaluationResult {
-            decision: StepDecision::Skip {
-                reason: SkipReason::RequirementNotMet,
-            },
-            reason: "requirement not met".to_string(),
-            satisfaction: None,
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
+fn required_steps_block(ctx: &EngineContext<'_>) -> Option<EvaluationResult> {
+    let reason = BlockReason::RequiredStepsNotPassed(ctx.required_steps_block?.clone());
+    let message = reason.message();
+    Some(EvaluationResult::undecided(
+        StepDecision::Block { reason },
+        message,
+    ))
+}
 
-    let is_forced = ctx.force_all || ctx.force.contains(step_name) || step.behavior.force;
+fn dependency_block(step: &ResolvedStep, ctx: &EngineContext<'_>) -> Option<EvaluationResult> {
+    let find = |is_blocking: &dyn Fn(&String) -> bool| {
+        step.depends_on.iter().find(|dep| is_blocking(dep)).cloned()
+    };
+    let (reason, message) = if let Some(dependency) = find(&|dep| ctx.failed_steps.contains(dep)) {
+        let message = format!("dependency '{}' failed", dependency);
+        (BlockReason::DependencyFailed { dependency }, message)
+    } else if let Some(dependency) = find(&|dep| ctx.blocked_steps.contains(dep)) {
+        let message = format!("dependency '{}' not satisfied", dependency);
+        (BlockReason::DependencyUnsatisfied { dependency }, message)
+    } else {
+        let dependency = find(&|dep| {
+            ctx.user_skipped_steps.contains(dep) && !ctx.satisfied_steps.contains(dep)
+        })?;
+        let message = format!("dependency '{}' skipped and not satisfied", dependency);
+        (BlockReason::DependencySkipped { dependency }, message)
+    };
+    Some(EvaluationResult::undecided(
+        StepDecision::Block { reason },
+        message,
+    ))
+}
 
-    if let Some(gate) = ctx.required_steps_gate {
-        if !gate.hard && !gate.is_satisfied() && !is_forced {
-            let reason = BlockReason::RequiredStepsNotPassed {
-                missing_steps: gate.missing_steps.clone(),
-                detail: gate.detail.clone(),
-            };
-            let result = EvaluationResult {
-                reason: reason.message(),
-                decision: StepDecision::Block { reason },
-                satisfaction: None,
-            };
-            ctx.evaluated.insert(step_name.to_string(), result.clone());
-            return result;
-        }
-    }
-
-    if is_forced {
-        let result = EvaluationResult {
-            decision: StepDecision::Run,
-            reason: "forced".to_string(),
-            satisfaction: None,
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
-
-    let rerun_window = resolve_effective_rerun_window(step, step_name, ctx.step_overrides);
-    let last_success = ctx.state.and_then(|s| {
-        let step_state = s.get_step(step_name)?;
-        if step_state.status == crate::state::StepStatus::Success {
-            step_state.last_run
-        } else {
-            None
-        }
-    });
-
-    let mut evaluator =
-        CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
-            .with_step(step_name);
-    if let Some(workflow_name) = ctx.workflow_name {
-        evaluator = evaluator.with_workflow(workflow_name);
-    }
-
-    let computed = satisfaction::compute_satisfaction_with_tree(
+fn input_scope<'a>(step: &'a ResolvedStep, ctx: &EngineContext<'a>) -> Option<StepInputScope<'a>> {
+    let history = ctx.history?;
+    Some(StepInputScope {
+        session: history.session,
         step,
-        &mut evaluator,
-        ctx.named_check_results,
-        step_name,
-        &rerun_window,
-        last_success,
-        ctx.tree_outcome,
-    );
+        interpolation: ctx.interpolation,
+        interactive: ctx.interactive,
+        tools: history.tools,
+    })
+}
 
-    if computed.satisfied {
+fn step_evaluator<'c>(
+    step: &ResolvedStep,
+    step_name: &str,
+    ctx: &'c mut EngineContext<'_>,
+    scope: Option<&'c StepInputScope<'c>>,
+) -> CheckEvaluator<'c> {
+    let evaluator = CheckEvaluator::new(ctx.project_root, ctx.interpolation, ctx.snapshot_store)
+        .with_step(step_name)
+        .with_step_inputs(&step.inputs);
+    let evaluator = match ctx.history {
+        Some(history) => evaluator
+            .with_command_observer(history.session)
+            .with_search_path(history.session.check_search_path(step)),
+        None => evaluator,
+    };
+    let evaluator = match scope {
+        Some(scope) => evaluator.with_input_scope(scope),
+        None => evaluator,
+    };
+    match ctx.workflow_name {
+        Some(workflow_name) => evaluator.with_workflow(workflow_name),
+        None => evaluator,
+    }
+}
+
+fn is_forced_for_this_run(step_name: &str, ctx: &EngineContext<'_>) -> bool {
+    ctx.force_all || ctx.force.contains(step_name)
+}
+
+fn forced(
+    step: &ResolvedStep,
+    step_name: &str,
+    ctx: &EngineContext<'_>,
+) -> Option<EvaluationResult> {
+    let forced = "forced".to_string();
+    if is_forced_for_this_run(step_name, ctx) {
+        return Some(EvaluationResult {
+            run_reason: Some(forced.clone()),
+            ..EvaluationResult::undecided(StepDecision::Run, forced)
+        });
+    }
+    if !step.behavior.force {
+        return None;
+    }
+    Some(
+        confirmation(step, step_name, &forced).unwrap_or_else(|| EvaluationResult {
+            run_reason: Some(forced.clone()),
+            ..EvaluationResult::undecided(StepDecision::Run, forced.clone())
+        }),
+    )
+}
+
+fn confirmation(
+    step: &ResolvedStep,
+    step_name: &str,
+    run_reason: &str,
+) -> Option<EvaluationResult> {
+    let (prompt, reason) = if step.behavior.sensitive {
+        ("sensitive", "sensitive step requires confirmation")
+    } else if step.behavior.confirm {
+        ("confirm", "step requires confirmation")
+    } else {
+        return None;
+    };
+    Some(EvaluationResult::asking(
+        prompt,
+        step_name,
+        reason,
+        run_reason.to_string(),
+    ))
+}
+
+fn decide_by_satisfaction(
+    step: &ResolvedStep,
+    step_name: &str,
+    ctx: &mut EngineContext<'_>,
+) -> EvaluationResult {
+    let inputs = SkipInputs {
+        step,
+        step_overrides: ctx.step_overrides,
+        interpolation: ctx.interpolation,
+        named_check_results: ctx.named_check_results,
+        history: ctx.history,
+        state: ctx.state,
+        interactive: ctx.interactive,
+    };
+    let scope = input_scope(step, ctx);
+    let decision = decide_skip(
+        &inputs,
+        &mut step_evaluator(step, step_name, ctx, scope.as_ref()),
+    );
+    let computed = decision.computed;
+    let description = computed.description.clone();
+
+    if matches!(decision.action, RerunAction::Satisfied | RerunAction::Ask) {
         let record = SatisfactionRecord {
             satisfied: true,
             source: computed.source.clone(),
@@ -276,101 +341,66 @@ pub fn evaluate_step(step_name: &str, ctx: &mut EngineContext<'_>) -> Evaluation
             step_hash: None,
         };
         ctx.satisfaction_cache.store(step_name, record);
+    }
 
-        let is_rerun =
-            computed.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory;
-        let prompt_rerun =
-            super::decision::effective_prompt_on_rerun(step, step_name, ctx.step_overrides);
-
-        if is_rerun && prompt_rerun {
-            let result = EvaluationResult {
-                decision: StepDecision::Prompt {
-                    prompt_key: format!("rerun_{}", step_name),
-                },
-                reason: computed.description.clone(),
-                satisfaction: Some(computed),
-            };
-            ctx.evaluated.insert(step_name.to_string(), result.clone());
-            return result;
-        }
-
-        let result = EvaluationResult {
-            decision: StepDecision::Skip {
+    let result = match decision.action {
+        RerunAction::Satisfied => EvaluationResult::undecided(
+            StepDecision::Skip {
                 reason: SkipReason::AutoSatisfied,
             },
-            reason: computed.description.clone(),
-            satisfaction: Some(computed),
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
-
-    if step.behavior.sensitive {
-        let result = EvaluationResult {
-            decision: StepDecision::Prompt {
-                prompt_key: format!("sensitive_{}", step_name),
+            description,
+        ),
+        RerunAction::Ask => EvaluationResult::asking(
+            "rerun",
+            step_name,
+            &description,
+            "asked to run again".to_string(),
+        ),
+        RerunAction::PolicySkip => EvaluationResult::undecided(
+            StepDecision::Skip {
+                reason: SkipReason::PromptPolicy,
             },
-            reason: "sensitive step requires confirmation".to_string(),
-            satisfaction: Some(computed),
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
-
-    if step.behavior.confirm {
-        let result = EvaluationResult {
-            decision: StepDecision::Prompt {
-                prompt_key: format!("confirm_{}", step_name),
-            },
-            reason: "step requires confirmation".to_string(),
-            satisfaction: Some(computed),
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
-
-    let effective_auto_run =
-        super::decision::effective_auto_run(step, step_name, ctx.step_overrides);
-    if !effective_auto_run {
-        let result = EvaluationResult {
-            decision: StepDecision::Prompt {
-                prompt_key: format!("autorun_{}", step_name),
-            },
-            reason: "auto_run disabled — awaiting user confirmation".to_string(),
-            satisfaction: Some(computed),
-        };
-        ctx.evaluated.insert(step_name.to_string(), result.clone());
-        return result;
-    }
-
-    let result = EvaluationResult {
-        decision: StepDecision::AutoRun,
-        reason: computed.description.clone(),
-        satisfaction: Some(computed),
+            SkipReason::PromptPolicy.message().to_string(),
+        ),
+        RerunAction::Run { reason } => run_or_ask(step, step_name, ctx, reason),
     };
-    ctx.evaluated.insert(step_name.to_string(), result.clone());
-    result
+    EvaluationResult {
+        satisfaction: Some(computed),
+        ..result
+    }
 }
 
-/// Resolve the effective rerun window for a step, considering overrides.
-fn resolve_effective_rerun_window(
+fn run_or_ask(
     step: &ResolvedStep,
     step_name: &str,
-    step_overrides: &HashMap<String, StepOverride>,
-) -> RerunWindow {
-    if let Some(override_cfg) = step_overrides.get(step_name) {
-        if let Some(ref window_str) = override_cfg.rerun_window {
-            if let Ok(w) = window_str.parse() {
-                return w;
-            }
-        }
+    ctx: &EngineContext<'_>,
+    run_reason: String,
+) -> EvaluationResult {
+    if let Some(asking) = confirmation(step, step_name, &run_reason) {
+        return asking;
     }
-    step.behavior.rerun_window.clone()
+    if !effective_auto_run(step, step_name, ctx.step_overrides) {
+        return EvaluationResult::asking(
+            "autorun",
+            step_name,
+            "auto_run disabled - awaiting user confirmation",
+            run_reason,
+        );
+    }
+    EvaluationResult {
+        run_reason: Some(run_reason.clone()),
+        ..EvaluationResult::undecided(StepDecision::AutoRun, run_reason)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::required_steps::{RepeatedFlags, UnmetStep};
+    use crate::runner::result_reuse::{ResultSession, RunScope, SharedResults};
+    use crate::runner::tool_lookup::StepTools;
+    use crate::state::StepResultStore;
+    use crate::steps::StepResult;
     use crate::steps::{
         ResolvedBehavior, ResolvedEnvironmentVars, ResolvedExecution, ResolvedHooks,
         ResolvedOutput, ResolvedScoping, ResolvedStep,
@@ -396,18 +426,65 @@ mod tests {
             scoping: ResolvedScoping::default(),
         }
     }
-
-    // Shared empty collections for tests
     static EMPTY_OVERRIDES: std::sync::LazyLock<HashMap<String, StepOverride>> =
         std::sync::LazyLock::new(HashMap::new);
     static EMPTY_FORCE: std::sync::LazyLock<HashSet<String>> =
         std::sync::LazyLock::new(HashSet::new);
     static EMPTY_NAMED_CHECKS: std::sync::LazyLock<HashMap<String, CheckResult>> =
         std::sync::LazyLock::new(HashMap::new);
-    static EMPTY_GAPS: std::sync::LazyLock<HashSet<String>> =
-        std::sync::LazyLock::new(HashSet::new);
     static EMPTY_BLOCKED: std::sync::LazyLock<HashSet<String>> =
         std::sync::LazyLock::new(HashSet::new);
+
+    static EMPTY_ENV: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
+    static EMPTY_BASE_ENVS: std::sync::LazyLock<HashMap<String, HashMap<String, String>>> =
+        std::sync::LazyLock::new(HashMap::new);
+    static NO_FLAGS: std::sync::LazyLock<RepeatedFlags> =
+        std::sync::LazyLock::new(Default::default);
+    static FOLDER_MODE: std::sync::LazyLock<crate::config::StateSettings> =
+        std::sync::LazyLock::new(Default::default);
+
+    fn results_with_a_pass<'a>(
+        step: &str,
+        project_root: &'a Path,
+        steps: &'a HashMap<String, ResolvedStep>,
+        results_folder: &Path,
+    ) -> ResultSession<'a> {
+        let store = StepResultStore::load(results_folder.join("step-results.json"));
+        let session = ResultSession::new(
+            Some(SharedResults::new(store)),
+            RunScope {
+                state_settings: &FOLDER_MODE,
+                project_root,
+                workflow_name: None,
+                active_environment: None,
+                steps,
+                step_overrides: &EMPTY_OVERRIDES,
+                step_base_envs: &EMPTY_BASE_ENVS,
+                base_env: &EMPTY_ENV,
+                process_env: &EMPTY_ENV,
+                provided_requirements: &EMPTY_BLOCKED,
+                reuse_default: None,
+                fresh: false,
+                has_workflow_env: false,
+                repeated_flags: &NO_FLAGS,
+            },
+        )
+        .unwrap();
+        let recorder = session
+            .recorder(
+                &steps[step],
+                &InterpolationContext::new(),
+                StepTools::new(),
+                None,
+            )
+            .unwrap();
+        recorder.start().unwrap();
+        let duration = std::time::Duration::from_secs(1);
+        recorder.finish(&Ok(StepResult::success(step, duration, Some(0), None)));
+        drop(recorder);
+        session
+    }
 
     fn make_context<'a>(
         steps: &'a HashMap<String, ResolvedStep>,
@@ -435,9 +512,9 @@ mod tests {
             user_skipped_steps,
             satisfied_steps,
             workflow_name: None,
-            unresolved_gaps: &EMPTY_GAPS,
-            tree_outcome: None,
-            required_steps_gate: None,
+            history: None,
+            interactive: true,
+            required_steps_block: None,
         }
     }
 
@@ -633,7 +710,6 @@ mod tests {
             &skipped,
             &satisfied,
         );
-        // Empty force set — force_all alone should run the step.
         ctx.force_all = true;
 
         let result = evaluate_step("build", &mut ctx);
@@ -739,9 +815,9 @@ mod tests {
             user_skipped_steps: &skipped,
             satisfied_steps: &satisfied,
             workflow_name: None,
-            unresolved_gaps: &HashSet::new(),
-            tree_outcome: None,
-            required_steps_gate: None,
+            history: None,
+            interactive: true,
+            required_steps_block: None,
         };
 
         let result = evaluate_step("build", &mut ctx);
@@ -775,12 +851,8 @@ mod tests {
             &skipped,
             &satisfied,
         );
-
-        // First call
         let result1 = evaluate_step("build", &mut ctx);
         assert_eq!(result1.decision, StepDecision::AutoRun);
-
-        // Second call returns cached result
         let result2 = evaluate_step("build", &mut ctx);
         assert_eq!(result2.decision, StepDecision::AutoRun);
     }
@@ -798,7 +870,7 @@ mod tests {
         let failed = HashSet::new();
         let mut skipped = HashSet::new();
         skipped.insert("a".to_string());
-        let satisfied = HashSet::new(); // "a" is NOT satisfied
+        let satisfied = HashSet::new();
 
         let mut ctx = make_context(
             &steps,
@@ -841,7 +913,7 @@ mod tests {
         let mut skipped = HashSet::new();
         skipped.insert("a".to_string());
         let mut satisfied = HashSet::new();
-        satisfied.insert("a".to_string()); // "a" IS satisfied
+        satisfied.insert("a".to_string());
 
         let mut ctx = make_context(
             &steps,
@@ -854,7 +926,6 @@ mod tests {
         );
 
         let result = evaluate_step("b", &mut ctx);
-        // Should auto-run (not blocked) since dependency is satisfied
         assert_eq!(result.decision, StepDecision::AutoRun);
     }
 
@@ -929,15 +1000,9 @@ mod tests {
         let skipped = HashSet::new();
         let satisfied = HashSet::new();
 
-        // Create a state store with a recent successful run
-        let mut state = crate::state::StateStore::new(
-            &crate::state::ProjectId::from_path(temp.path()).unwrap(),
-        );
-        state.record_step_result(
-            "build",
-            crate::state::StepStatus::Success,
-            std::time::Duration::from_secs(1),
-        );
+        let project = tempfile::TempDir::new().unwrap();
+        let results = results_with_a_pass("build", project.path(), &steps, temp.path());
+        let tools = StepTools::new();
 
         let mut ctx = make_context(
             &steps,
@@ -948,10 +1013,12 @@ mod tests {
             &skipped,
             &satisfied,
         );
-        ctx.state = Some(&state);
+        ctx.history = Some(StepHistory {
+            session: &results,
+            tools: &tools,
+        });
 
         let result = evaluate_step("build", &mut ctx);
-        // Should prompt for rerun since satisfied via history + prompt_on_rerun
         assert!(
             matches!(result.decision, StepDecision::Prompt { ref prompt_key } if prompt_key.starts_with("rerun_")),
             "expected Prompt(rerun_*), got {:?}",
@@ -979,14 +1046,9 @@ mod tests {
         let skipped = HashSet::new();
         let satisfied = HashSet::new();
 
-        let mut state = crate::state::StateStore::new(
-            &crate::state::ProjectId::from_path(temp.path()).unwrap(),
-        );
-        state.record_step_result(
-            "build",
-            crate::state::StepStatus::Success,
-            std::time::Duration::from_secs(1),
-        );
+        let project = tempfile::TempDir::new().unwrap();
+        let results = results_with_a_pass("build", project.path(), &steps, temp.path());
+        let tools = StepTools::new();
 
         let mut ctx = make_context(
             &steps,
@@ -997,10 +1059,10 @@ mod tests {
             &skipped,
             &satisfied,
         );
-        ctx.state = Some(&state);
-
-        // Without the check the recent success would auto-skip this step, exactly as
-        // satisfied_via_history_without_prompt_on_rerun_auto_skips asserts.
+        ctx.history = Some(StepHistory {
+            session: &results,
+            tools: &tools,
+        });
         let result = evaluate_step("build", &mut ctx);
         assert_eq!(
             result.decision,
@@ -1025,14 +1087,9 @@ mod tests {
         let skipped = HashSet::new();
         let satisfied = HashSet::new();
 
-        let mut state = crate::state::StateStore::new(
-            &crate::state::ProjectId::from_path(temp.path()).unwrap(),
-        );
-        state.record_step_result(
-            "build",
-            crate::state::StepStatus::Success,
-            std::time::Duration::from_secs(1),
-        );
+        let project = tempfile::TempDir::new().unwrap();
+        let results = results_with_a_pass("build", project.path(), &steps, temp.path());
+        let tools = StepTools::new();
 
         let mut ctx = make_context(
             &steps,
@@ -1043,7 +1100,10 @@ mod tests {
             &skipped,
             &satisfied,
         );
-        ctx.state = Some(&state);
+        ctx.history = Some(StepHistory {
+            session: &results,
+            tools: &tools,
+        });
 
         let result = evaluate_step("build", &mut ctx);
         assert!(matches!(
@@ -1147,7 +1207,6 @@ mod tests {
         );
 
         let result = evaluate_step("deploy", &mut ctx);
-        // sensitive prompt takes priority over auto_run prompt
         assert!(
             matches!(result.decision, StepDecision::Prompt { ref prompt_key } if prompt_key.starts_with("sensitive_")),
             "expected Prompt(sensitive_*), got {:?}",
@@ -1182,7 +1241,6 @@ mod tests {
         );
 
         let result = evaluate_step("deploy", &mut ctx);
-        // confirm prompt takes priority over auto_run prompt
         assert!(
             matches!(result.decision, StepDecision::Prompt { ref prompt_key } if prompt_key.starts_with("confirm_")),
             "expected Prompt(confirm_*), got {:?}",
@@ -1192,7 +1250,6 @@ mod tests {
 
     #[test]
     fn auto_run_false_does_not_affect_satisfied_steps() {
-        // When a step is satisfied, auto_run doesn't matter — prompt_on_rerun controls it
         let mut step = make_step("build", vec![]);
         step.behavior.auto_run = false;
         step.behavior.prompt_on_rerun = false;
@@ -1207,14 +1264,9 @@ mod tests {
         let skipped = HashSet::new();
         let satisfied = HashSet::new();
 
-        let mut state = crate::state::StateStore::new(
-            &crate::state::ProjectId::from_path(temp.path()).unwrap(),
-        );
-        state.record_step_result(
-            "build",
-            crate::state::StepStatus::Success,
-            std::time::Duration::from_secs(1),
-        );
+        let project = tempfile::TempDir::new().unwrap();
+        let results = results_with_a_pass("build", project.path(), &steps, temp.path());
+        let tools = StepTools::new();
 
         let mut ctx = make_context(
             &steps,
@@ -1225,10 +1277,12 @@ mod tests {
             &skipped,
             &satisfied,
         );
-        ctx.state = Some(&state);
+        ctx.history = Some(StepHistory {
+            session: &results,
+            tools: &tools,
+        });
 
         let result = evaluate_step("build", &mut ctx);
-        // Should auto-skip because satisfied, regardless of auto_run: false
         assert!(
             matches!(
                 result.decision,
@@ -1473,7 +1527,7 @@ mod tests {
 
         let mut step = make_step("test", vec![]);
         step.execution.check = Some(check);
-        step.behavior.rerun_window = "0".parse().unwrap();
+        step.behavior.rerun_window = Some("0".parse().unwrap());
         let mut steps = HashMap::new();
         steps.insert("test".to_string(), step);
 
@@ -1563,7 +1617,7 @@ mod tests {
 
         let mut step = make_step("test", vec![]);
         step.execution.check = Some(check);
-        step.behavior.rerun_window = "0".parse().unwrap();
+        step.behavior.rerun_window = Some("0".parse().unwrap());
         let mut steps = HashMap::new();
         steps.insert("test".to_string(), step);
 
@@ -1625,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_requires_passed_blocks_even_with_force_and_user_skipped_dep() {
+    fn requires_passed_blocks_even_with_force_and_user_skipped_dep() {
         let mut steps = HashMap::new();
         let mut test_step = make_step("test", vec!["lint".to_string()]);
         test_step.behavior.force = true;
@@ -1643,10 +1697,14 @@ mod tests {
         let mut force = HashSet::new();
         force.insert("test".to_string());
 
-        let hard_gate = RequiredStepsGateOutcome {
-            hard: true,
-            missing_steps: vec!["lint".to_string(), "review".to_string()],
-            detail: None,
+        let block = RequiredStepsBlock {
+            unmet: ["lint", "review"]
+                .map(|step| UnmetStep {
+                    step: step.to_string(),
+                    cause: "failed in this run".to_string(),
+                })
+                .to_vec(),
+            advice: None,
         };
 
         let mut ctx = make_context(
@@ -1660,77 +1718,16 @@ mod tests {
         );
         ctx.force = &force;
         ctx.force_all = true;
-        ctx.required_steps_gate = Some(&hard_gate);
+        ctx.required_steps_block = Some(&block);
 
         let result = evaluate_step("test", &mut ctx);
         assert_eq!(
             result.decision,
             StepDecision::Block {
-                reason: BlockReason::RequiredStepsNotPassed {
-                    missing_steps: vec!["lint".to_string(), "review".to_string()],
-                    detail: None,
-                },
+                reason: BlockReason::RequiredStepsNotPassed(block.clone()),
             }
         );
         assert!(result.reason.contains("'lint'"));
         assert!(result.reason.contains("'review'"));
-    }
-
-    #[test]
-    fn soft_requires_passed_blocks_without_force_and_allows_with_force() {
-        let mut steps = HashMap::new();
-        steps.insert("test".to_string(), make_step("test", vec![]));
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let mut snapshots = SnapshotStore::new(temp.path().to_path_buf());
-        let context = InterpolationContext::new();
-        let mut cache = SatisfactionCache::empty(temp.path().join("satisfaction.json"));
-        let failed = HashSet::new();
-        let user_skipped = HashSet::new();
-        let satisfied = HashSet::new();
-
-        let soft_gate = RequiredStepsGateOutcome {
-            hard: false,
-            missing_steps: vec!["lint".to_string()],
-            detail: None,
-        };
-
-        {
-            let mut ctx = make_context(
-                &steps,
-                &mut snapshots,
-                &context,
-                &mut cache,
-                &failed,
-                &user_skipped,
-                &satisfied,
-            );
-            ctx.required_steps_gate = Some(&soft_gate);
-            let result = evaluate_step("test", &mut ctx);
-            assert!(matches!(
-                result.decision,
-                StepDecision::Block {
-                    reason: BlockReason::RequiredStepsNotPassed { .. }
-                }
-            ));
-        }
-
-        {
-            let mut force = HashSet::new();
-            force.insert("test".to_string());
-            let mut ctx = make_context(
-                &steps,
-                &mut snapshots,
-                &context,
-                &mut cache,
-                &failed,
-                &user_skipped,
-                &satisfied,
-            );
-            ctx.force = &force;
-            ctx.required_steps_gate = Some(&soft_gate);
-            let result = evaluate_step("test", &mut ctx);
-            assert_eq!(result.decision, StepDecision::Run);
-        }
     }
 }

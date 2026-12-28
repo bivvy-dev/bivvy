@@ -12,12 +12,14 @@ step:
   command: "mvn dependency:resolve"
   requires:
     - mvn
-  checks:
-    - type: presence
-      target: target
-    - type: change
-      target: pom.xml
-      on_change: proceed
+  input_files:
+    - "**/pom.xml"
+    - ".mvn/**"
+    - "!**/target/**"
+  check:
+    type: execution
+    command: 'mvn -o -q dependency:resolve'
+    validation: success
 
 environment_impact:
   note: "Dependencies are downloaded to the local Maven repository (~/.m2)"

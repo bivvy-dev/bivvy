@@ -110,7 +110,6 @@ impl EnvLayerStack {
     ///
     /// Returns the value from the highest priority layer that contains the key.
     pub fn get(&self, key: &str) -> Option<&str> {
-        // Higher index = higher priority
         for layer in self.layers.iter().rev() {
             if let Some(value) = layer.vars.get(key) {
                 return Some(value);
@@ -193,12 +192,12 @@ pub fn build_yaml_env_stack(
 ///
 /// 1. `settings.env_vars.env_file`
 /// 2. `settings.env_vars.env`
-/// 3. For each workflow from innermost to outermost:
-///    - `workflows.<name>.env_file`
-///    - `workflows.<name>.env`
+/// 3. `workflows.<innermost>.env_file`
+/// 4. `workflows.<innermost>.env`
 ///
-/// This ensures an included workflow's `env` and `env_file` apply to its own
-/// steps while any outer workflow overrides them.
+/// The innermost workflow is the one that lists the step. The `env` and
+/// `env_file` of the workflows that include it apply only to the steps they
+/// list themselves.
 ///
 /// # Errors
 ///
@@ -228,7 +227,7 @@ pub fn build_yaml_env_stack_for_chain(
         stack.push(layer);
     }
 
-    for workflow_name in workflow_chain.iter().rev() {
+    if let Some(workflow_name) = workflow_chain.last() {
         if let Some(workflow) = config.workflows.get(workflow_name) {
             if let Some(ref env_file) = workflow.env_file {
                 let resolved = project_root.join(env_file);
@@ -551,55 +550,66 @@ workflows:
         }
 
         #[test]
-        fn chain_layers_outer_over_inner_over_settings() {
+        fn chain_uses_only_the_workflow_that_writes_the_step() {
             let temp = TempDir::new().unwrap();
-            fs::write(
-                temp.path().join(".env.inner"),
-                "FROM_INNER_FILE=1\nSHARED=inner_file\n",
-            )
-            .unwrap();
-            fs::write(
-                temp.path().join(".env.outer"),
-                "SHARED=outer_file\nOUTER_FILE=2\n",
-            )
-            .unwrap();
-
+            for workflow in ["inner", "middle", "outer"] {
+                fs::write(
+                    temp.path().join(format!(".env.{workflow}")),
+                    format!("FROM_FILE={workflow}\nIN_BOTH={workflow}_file\n"),
+                )
+                .unwrap();
+            }
             let config = parse(
                 r#"
 app_name: test
 settings:
-  env:
-    GLOBAL_ONLY: global
-    SHARED: global
-    INNER_WINS_GLOBAL: global
+  env: { GLOBAL_ONLY: global, FROM_FILE: global, IN_BOTH: global }
 workflows:
   inner:
     steps: []
     env_file: .env.inner
-    env:
-      INNER_ONLY: inner
-      INNER_WINS_GLOBAL: inner
-      OUTER_WINS_INNER: inner
-      SHARED: inner_env
-  outer:
+    env: { IN_BOTH: inner }
+  middle:
     steps: [{ workflow: inner }]
+    env_file: .env.middle
+    env: { IN_BOTH: middle, MIDDLE_ONLY: middle }
+  outer:
+    steps: [{ workflow: middle }]
     env_file: .env.outer
-    env:
-      OUTER_WINS_INNER: outer
+    env: { IN_BOTH: outer, OUTER_ONLY: outer }
 "#,
             );
 
-            let chain = vec!["outer".to_string(), "inner".to_string()];
+            let chain = ["outer", "middle", "inner"].map(String::from);
             let stack = build_yaml_env_stack_for_chain(&config, &chain, temp.path()).unwrap();
 
             assert_eq!(stack.get("GLOBAL_ONLY"), Some("global"));
-            assert_eq!(stack.get("FROM_INNER_FILE"), Some("1"));
-            assert_eq!(stack.get("INNER_ONLY"), Some("inner"));
-            assert_eq!(stack.get("INNER_WINS_GLOBAL"), Some("inner"));
-            assert_eq!(stack.get("OUTER_WINS_INNER"), Some("outer"));
-            assert_eq!(stack.get("OUTER_FILE"), Some("2"));
-            assert_eq!(stack.get("SHARED"), Some("outer_file"));
-            assert_eq!(stack.source_of("SHARED"), Some("workflows.outer.env_file"));
+            assert_eq!(stack.get("FROM_FILE"), Some("inner"));
+            assert_eq!(stack.get("IN_BOTH"), Some("inner"));
+            assert_eq!(stack.source_of("IN_BOTH"), Some("workflows.inner.env"));
+            assert_eq!(stack.get("MIDDLE_ONLY"), None);
+            assert_eq!(stack.get("OUTER_ONLY"), None);
+        }
+
+        #[test]
+        fn chain_ignores_a_missing_env_file_of_an_including_workflow() {
+            let config = parse(
+                r#"
+app_name: test
+workflows:
+  inner:
+    steps: []
+  outer:
+    steps: [{ workflow: inner }]
+    env_file: .env.missing
+"#,
+            );
+            let temp = TempDir::new().unwrap();
+            let chain = ["outer", "inner"].map(String::from);
+
+            let stack = build_yaml_env_stack_for_chain(&config, &chain, temp.path()).unwrap();
+
+            assert_eq!(stack.layer_count(), 0);
         }
     }
 }

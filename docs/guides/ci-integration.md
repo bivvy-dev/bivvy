@@ -101,6 +101,41 @@ To read the results in a script, ask for a JSON report on stdout:
 
 See [JSON Output](../commands/run.md#json-output) for the fields in the report.
 
+### Which steps run in CI
+
+A fresh CI machine has no [recorded results](../configuration/state.md#recorded-results).
+Every step runs unless its own `check` or `satisfied_when` passes.
+
+If your CI machine keeps the home folder between jobs, Bivvy also skips steps
+that already passed with the same inputs. To run them again anyway, ignore
+recorded results:
+
+```yaml
+- name: Setup environment
+  run: bivvy run --env ci --fresh
+```
+
+On such a machine, a step with
+[`prompt_on_rerun: true`](auto-run.md#prompt_on_rerun) that succeeded recently
+does not run again, even if its inputs changed. `--fresh` runs it. This does not
+apply with `settings.state.mode: tree`.
+
+### If git reports "dubious ownership"
+
+In some containers, the project folder belongs to another user, and git refuses
+to read it. Bivvy then can't compare a step with earlier runs, so the step runs
+each time and does not count for `requires_passed`.
+
+Tell git to trust the folder before you run Bivvy:
+
+```yaml
+- name: Trust the project folder
+  run: git config --global --add safe.directory "$PWD"
+```
+
+Bivvy does not see this setting if you pass it through the `GIT_CONFIG_COUNT`
+environment variables.
+
 ### Remote configs and scripts
 
 If your config uses `extends:`, `scripts:`, or `template_sources:` URLs, CI
@@ -126,11 +161,28 @@ how approval works. For a private repository, set the token variable named
 in `token_env` from your CI system's secret store. See
 [Sign in to a private GitHub repository](../configuration/index.md#sign-in-to-a-private-github-repository).
 
+### Missing tools
+
+Bivvy installs nothing in CI, because nobody can answer the install question.
+If a step needs a tool that is missing, Bivvy blocks that step and the steps
+that depend on it. All other steps still run, and the run exits with code `6`.
+
+- Install the tools your steps need before you run Bivvy.
+- Start services, such as a database, before you run Bivvy.
+- You don't need to activate a version manager. If the tool is installed, Bivvy
+  finds it and uses it for the rest of the run.
+- Set the inputs of [version-bump templates](../templates/builtin.md#version-bump-templates)
+  in the config. Nobody can answer their question in CI.
+- Variables such as `INSTALL_NODE=yes` have no effect in CI.
+
+The message of each blocked step says what is missing. See
+[What the messages mean](../configuration/requirements.md#what-the-messages-mean).
+With `--json`, such a step has `block_reason: "requirement_not_met"`.
+
 ### Provided requirements
 
-CI pipelines typically manage services (databases, caches) outside of
-Bivvy. Use `provided_requirements` to skip gap checks for tools that
-are already available:
+If Bivvy can't see a service or tool that you know is there, list it under
+`provided_requirements`. Bivvy then does not look for it:
 
 ```yaml
 # .bivvy/config.yml
@@ -143,8 +195,8 @@ settings:
         - docker
 ```
 
-This prevents Bivvy from trying to install or start services that the
-pipeline already provides.
+If something on this list is missing after all, the step runs and its command
+fails.
 
 ### Environment-specific workflows
 
@@ -180,6 +232,7 @@ The lint command returns:
 Use `--strict` to treat warnings as errors.
 
 For `bivvy run`, exit code `1` means a step failed, `6` means a step was
-blocked (for example, an unmet requirement or no free run slot), and `130`
+blocked (for example, a step in `requires_passed` has not passed, or a
+tool is missing), and `130`
 means the run was interrupted or cancelled. See
 [Exit Codes](../commands/run.md#exit-codes) for the full list.

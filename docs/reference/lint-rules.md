@@ -284,8 +284,9 @@ steps:
 Validates that template inputs match their contracts.
 
 **Checks:**
-- Required inputs without defaults must be provided (Error)
-- Input types must match the template contract (Error)
+- Required inputs without defaults must be provided, unless the template asks for them (Error)
+- Input types must match the template (Error)
+- An input of type `path` must be a file or folder inside the project (Error)
 - Unknown inputs produce a warning (Warning)
 
 **Example - Invalid (missing required):**
@@ -313,6 +314,106 @@ steps:
     inputs:
       packages: [git, node]
       enabled: true
+```
+
+---
+
+### template-command-override
+
+**Severity:** Warning
+**Auto-fix:** No
+
+A step replaces the `command` of its template but keeps the template's checks.
+Those checks look for what the template's own command creates, so your step may
+run every time or be skipped by mistake.
+
+Set `checks` for your own command. If the message names `satisfied_when`, set that
+instead. If the template's checks also fit your command, you can ignore the
+warning.
+
+**Example - Invalid:**
+```yaml
+steps:
+  build:
+    template: vite-build
+    command: "yarn build"
+```
+
+**Example - Valid:**
+```yaml
+steps:
+  build:
+    template: vite-build
+    command: "yarn build"
+    checks:
+      - type: presence
+        target: build/index.html
+      - type: change
+        target: "."
+    input_files:
+      - "!build/**"
+```
+
+---
+
+### unused-template-check
+
+**Severity:** Warning
+**Auto-fix:** No
+
+A step sets `check` or `checks`, but its template has `satisfied_when`, which
+decides alone. The step's check is never used.
+
+**Example - Invalid:**
+```yaml
+steps:
+  setup:
+    template: laravel-setup
+    check:
+      type: presence
+      target: .env
+```
+
+**Example - Valid:**
+```yaml
+steps:
+  setup:
+    template: laravel-setup
+    satisfied_when: []
+    check:
+      type: presence
+      target: .env
+```
+
+---
+
+### presence-kind
+
+**Severity:** Warning
+**Auto-fix:** No
+
+A `presence` check has a target without `/` or `.`, and no `kind`. Bivvy then looks
+for a program with that name, not for a file or folder.
+
+**Example - Invalid:**
+```yaml
+steps:
+  deps:
+    command: "npm install"
+    check:
+      type: presence
+      target: node_modules
+```
+
+**Example - Valid:**
+```yaml
+steps:
+  deps:
+    command: "npm install"
+    check:
+      type: presence
+      target: node_modules
+      kind: file
 ```
 
 ---
@@ -547,8 +648,57 @@ Circular dependency detected in per-environment `depends_on` overrides.
 **Severity:** Hint
 **Auto-fix:** No
 
-A requirement has no install template, so Bivvy cannot offer automatic
-installation.
+A requirement has neither an `install_command` nor an `install_template`, so Bivvy
+can't offer to install it. Requirements that check a service are not reported, because
+Bivvy never installs those.
+
+---
+
+### unusable-install-template
+
+**Severity:** Warning
+**Auto-fix:** No
+
+The `install_template` of a custom requirement can't install its tool.
+
+**Checks:**
+- The template exists (Warning)
+- A built-in template installs the tool that the requirement checks (Warning)
+
+Set `install_command` instead. A requirement with an `install_command` is not
+reported. See [Let Bivvy install your tool](../configuration/requirements.md#let-bivvy-install-your-tool).
+
+**Example - Invalid:**
+```yaml
+requirements:
+  graphviz:
+    check:
+      type: command_succeeds
+      command: "dot -V"
+    install_template: brew-install
+```
+
+**Example - Valid:**
+```yaml
+requirements:
+  graphviz:
+    check:
+      type: command_succeeds
+      command: "dot -V"
+    install_command: "brew install graphviz"
+```
+
+---
+
+### unused-install-command
+
+**Severity:** Warning
+**Auto-fix:** No
+
+A requirement that checks a service has an `install_command`. Bivvy never
+installs services, so the command is never used. Add a second requirement that
+checks for the program with `command_succeeds`, and move the `install_command`
+there.
 
 ---
 
@@ -947,26 +1097,33 @@ settings:
 
 ### state-settings
 
-**Severity:** Error (Warning when tree options are set under `mode: folder`)
+**Severity:** Error, or Warning where noted
 **Auto-fix:** No
 
-Validates `settings.state` and step `input_files` and `result_key` settings.
+Checks `settings.state`, `input_files`, `result_key`, and `reuse_recorded_result`, on steps, environment overrides, and workflow overrides.
 
 **Checks:**
-- `settings.state.baseline_branch` is not empty (Error)
 - `settings.state.max_entries` is at least `1` when set (Error)
+- `settings.state.baseline_branch` is not empty (Error)
 - Entries in `settings.state.key.env` and `settings.state.key.commands` are not empty (Error)
-- Patterns in `input_files` (on steps, environment overrides, and workflow overrides) are not empty and not a bare `!` (Error)
-- Entries in `result_key.env` and `result_key.commands` (on steps, environment overrides, and workflow overrides) are not empty (Error)
+- Patterns in `input_files` are not empty and not a bare `!` (Error)
+- Patterns in `input_files` that point outside the project folder have no wildcards (Error)
+- Entries in `result_key.env` and `result_key.commands` are not empty (Error)
 - `result_key` with `files: false` has at least one entry in `env` or `commands` (Error)
-- Warns if `input_files`, `result_key`, `requires_passed`, `reuse_recorded_result: true`, or tree-mode state options are configured while `settings.state.mode` is still `folder` (Warning)
+- `result_key` with `files: false` is not set beside `input_files`, which then have no effect (Warning)
+- `settings.state.baseline_branch` is not set to a branch other than `main`. The setting does nothing anymore, so you can remove it. (Warning)
+- `reuse_recorded_result: true` is not set where it does nothing. Bivvy already skips steps that passed with the same inputs, so you can remove it. (Warning)
+
+`reuse_recorded_result: true` is not reported when a `false` elsewhere applies to
+the same step, because `true` may be needed to override it.
+
+All of these settings work the same with `mode: folder` and `mode: tree`. The rule
+also checks what a step takes from its template.
 
 `bivvy run` also refuses to start when any of the errors above are
 present, and exits with code `2`.
 
-The warning matters for `requires_passed`: in `folder` mode, a step with
-`requires_passed` is blocked on every run and Bivvy exits with code `6`.
-See [Tree-Keyed State and Shared Baselines](../configuration/settings.md#tree-keyed-state-and-shared-baselines)
+See [State and Recorded Results](../configuration/settings.md#state-and-recorded-results)
 and [Input Files](../configuration/steps.md#input-files-input_files).
 
 **Example - Invalid:**
@@ -974,13 +1131,13 @@ and [Input Files](../configuration/steps.md#input-files-input_files).
 settings:
   state:
     mode: tree
-    baseline_branch: ""
     max_entries: 0
 steps:
   test:
     command: "cargo test"
     input_files:
       - "!"
+      - "../shared/**"
 ```
 
 **Example - Valid:**
@@ -988,13 +1145,13 @@ steps:
 settings:
   state:
     mode: tree
-    baseline_branch: main
 steps:
   test:
     command: "cargo test"
     input_files:
       - "src/**"
       - "!src/generated/**"
+      - "../shared/config.toml"
 ```
 
 ---
@@ -1004,15 +1161,18 @@ steps:
 **Severity:** Error
 **Auto-fix:** No
 
-Validates `requires_passed` declarations across steps, environment overrides, and workflow overrides.
+Checks the `requires_passed` lists of steps, environment overrides, and workflow overrides.
 
 **Checks:**
-- Every named step in `requires_passed` is non-empty and exists in `steps` (Error)
+- Every name in `requires_passed` is non-empty and exists in `steps` (Error)
 - A step does not list itself in `requires_passed` (Error)
-- No circular dependencies exist across `requires_passed` and `depends_on` (Error)
+- No steps need each other in a circle through `requires_passed` and `depends_on`, in any environment or workflow (Error)
 
 `bivvy run` also refuses to start with these errors and exits with code `2`.
 See [Requiring Passed Steps Across Runs](../configuration/steps.md#requiring-passed-steps-across-runs-requires_passed).
+
+An object such as `{ steps: [lint], hard: false }` is reported as a
+`parse-error` that shows the list to write.
 
 **Example - Invalid:**
 ```yaml
@@ -1024,15 +1184,47 @@ steps:
 
 **Example - Valid:**
 ```yaml
-settings:
-  state:
-    mode: tree
 steps:
   lint:
     command: "cargo clippy"
   test:
     command: "cargo test"
     requires_passed: [lint]
+```
+
+---
+
+### change-check-settings
+
+**Severity:** Error
+**Auto-fix:** No
+
+Checks `change` checks with the target `.`, which compare [all of a step's inputs](../configuration/completed-checks.md#watch-all-of-a-steps-inputs) with its last run in this folder.
+
+**Checks:**
+- Such a check does not set `baseline`, `baseline_snapshot`, `baseline_git`, `scope`, or `size_limit` (Error)
+
+`bivvy run` also refuses to start with these errors and exits with code `2`.
+
+**Example - Invalid:**
+```yaml
+steps:
+  build:
+    command: "yarn build"
+    check:
+      type: change
+      target: "."
+      baseline_git: main
+```
+
+**Example - Valid:**
+```yaml
+steps:
+  build:
+    command: "yarn build"
+    check:
+      type: change
+      target: "."
 ```
 
 ---

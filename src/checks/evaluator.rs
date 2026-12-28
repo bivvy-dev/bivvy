@@ -10,12 +10,22 @@
 //!
 //! It does NOT access the state store, UI, or gap checker.
 
-use super::change::{compute_target_hash, evaluate_change_result, HashResult};
+use super::change::{compute_target_hash, evaluate_change, without_baseline, HashResult};
+use super::change_target::{compares_own_inputs, effective_kind, unusable_settings};
+use super::check_folder::CheckFolder;
 use super::execution::evaluate_execution;
-use super::presence::evaluate_presence;
-use super::{BaselineConfig, Check, CheckOutcome, CheckResult, SnapshotScope};
+use super::input_scope::{evaluate_scope_comparison, InputScope, ScopeComparison};
+use super::presence::{check_custom, evaluate_presence, infer_kind};
+use super::{
+    BaselineConfig, Check, CheckOutcome, CheckResult, OnChange, PresenceKind, SnapshotScope,
+};
 use crate::config::interpolation::{interpolate_if_needed, InterpolationContext};
-use crate::snapshots::{SnapshotKey, SnapshotStore};
+use crate::snapshots::{
+    SnapshotKey, SnapshotStore, ABSENT_TARGET, FIRST_RUN_BASELINE, LAST_RUN_BASELINE, NOT_COMPARED,
+    UNFINISHED_RUN_BASELINE,
+};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A single automatic change-check baseline captured before step execution starts.
@@ -26,6 +36,7 @@ pub struct CapturedBaseline {
     hash: String,
     target: String,
     if_absent: bool,
+    previous: Option<String>,
 }
 
 impl CapturedBaseline {
@@ -39,12 +50,13 @@ impl CapturedBaseline {
         &self.baseline_name
     }
 
-    /// Hash computed before the step started.
+    /// Hash computed before the step started, or a marker when the target was missing
+    /// or could not be compared.
     pub fn hash(&self) -> &str {
         &self.hash
     }
 
-    /// Resolved target string that was hashed.
+    /// The configured target that was hashed, without the values of its variables.
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -52,6 +64,29 @@ impl CapturedBaseline {
     /// Whether this baseline should only be recorded when absent (`first_run`).
     pub fn is_if_absent(&self) -> bool {
         self.if_absent
+    }
+
+    /// Return whether it replaces `existing`. A `first_run` baseline stays as it is, and
+    /// a target that was never there is not recorded as missing.
+    pub(crate) fn replaces(&self, existing: Option<&str>) -> bool {
+        match existing {
+            Some(existing) if self.if_absent => {
+                existing == NOT_COMPARED && self.hash != ABSENT_TARGET
+            }
+            Some(_) => true,
+            None => self.hash != ABSENT_TARGET,
+        }
+    }
+
+    /// Return whether `existing` is removed without a new value: a `first_run` baseline
+    /// that could not be compared, when the target is missing now.
+    pub(crate) fn clears(&self, existing: Option<&str>) -> bool {
+        self.if_absent && existing == Some(NOT_COMPARED) && self.hash == ABSENT_TARGET
+    }
+
+    /// Set the value it replaced.
+    pub(crate) fn set_previous(&mut self, previous: Option<String>) {
+        self.previous = previous;
     }
 }
 
@@ -62,6 +97,7 @@ impl CapturedBaseline {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapturedBaselines {
     entries: Vec<CapturedBaseline>,
+    is_saved: bool,
 }
 
 impl CapturedBaselines {
@@ -80,23 +116,41 @@ impl CapturedBaselines {
         &self.entries
     }
 
-    /// Persist all captured baselines into `snapshots`.
+    /// Keep only the baselines `is_saved` accepts, which are on disk from now on.
+    pub(crate) fn keep_saved(&mut self, is_saved: impl FnMut(&mut CapturedBaseline) -> bool) {
+        self.entries.retain_mut(is_saved);
+        self.is_saved = true;
+    }
+
+    /// Forget all captured baselines, because they must not be recorded.
+    pub fn discard(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Record all captured baselines in `snapshots`. Baselines that are on disk
+    /// already are not saved again with it.
     pub fn record_into(&self, snapshots: &mut SnapshotStore) {
         for entry in &self.entries {
-            if entry.if_absent {
-                snapshots.record_baseline_if_absent(
+            let (hash, target) = (entry.hash.clone(), entry.target.clone());
+            if self.is_saved {
+                let previous = entry.previous.clone();
+                snapshots.note_saved_baseline(
                     &entry.key,
                     &entry.baseline_name,
-                    entry.hash.clone(),
-                    entry.target.clone(),
+                    hash,
+                    target,
+                    previous,
                 );
+                continue;
+            }
+            let existing = snapshots.get_baseline(&entry.key, &entry.baseline_name);
+            if !entry.replaces(existing.as_deref()) {
+                continue;
+            }
+            if entry.if_absent && existing.is_none() {
+                snapshots.record_baseline_if_absent(&entry.key, &entry.baseline_name, hash, target);
             } else {
-                snapshots.record_baseline(
-                    &entry.key,
-                    &entry.baseline_name,
-                    entry.hash.clone(),
-                    entry.target.clone(),
-                );
+                snapshots.record_baseline(&entry.key, &entry.baseline_name, hash, target);
             }
         }
     }
@@ -106,11 +160,12 @@ impl CapturedBaselines {
 ///
 /// Walks the check tree and hashes all `Change` leaves that use automatic
 /// baselines (`each_run` or `first_run`), skipping named snapshots and git
-/// baselines. Pass the returned [`CapturedBaselines`] to
+/// baselines. A target that is missing or can't be compared is captured as such, so
+/// that it counts as changed once it can be compared. Pass the returned [`CapturedBaselines`] to
 /// [`CapturedBaselines::record_into`] after the step completes successfully.
-pub fn capture_run_baselines(
+pub fn capture_run_baselines<'a>(
     check: &Check,
-    project_root: &Path,
+    folder: impl Into<CheckFolder<'a>>,
     interpolation: &InterpolationContext,
     step_name: &str,
     workflow_name: Option<&str>,
@@ -118,18 +173,21 @@ pub fn capture_run_baselines(
     let mut entries = Vec::new();
     capture_baselines_recursive(
         check,
-        project_root,
+        folder.into(),
         interpolation,
         step_name,
         workflow_name,
         &mut entries,
     );
-    CapturedBaselines { entries }
+    CapturedBaselines {
+        entries,
+        is_saved: false,
+    }
 }
 
 fn capture_baselines_recursive(
     check: &Check,
-    project_root: &Path,
+    folder: CheckFolder<'_>,
     interpolation: &InterpolationContext,
     step_name: &str,
     workflow_name: Option<&str>,
@@ -146,7 +204,10 @@ fn capture_baselines_recursive(
             scope,
             ..
         } => {
-            if baseline_snapshot.is_some() || baseline_git.is_some() {
+            if baseline_snapshot.is_some()
+                || baseline_git.is_some()
+                || compares_own_inputs(target, *kind, folder.project_root)
+            {
                 return;
             }
 
@@ -156,10 +217,12 @@ fn capture_baselines_recursive(
                 target.to_string()
             };
 
-            let hash = match compute_target_hash(&resolved_target, *kind, project_root, size_limit)
-            {
-                HashResult::Ok(h) => h,
-                _ => return,
+            let hash = match compute_target_hash(&resolved_target, *kind, folder, size_limit) {
+                HashResult::Ok(hash) => hash,
+                HashResult::NotFound(_) | HashResult::Folder(_) => ABSENT_TARGET.to_string(),
+                HashResult::SizeLimitExceeded { .. }
+                | HashResult::Unreadable(_)
+                | HashResult::Error(_) => NOT_COMPARED.to_string(),
             };
 
             let config_hash = check.config_hash();
@@ -170,15 +233,16 @@ fn capture_baselines_recursive(
                 key,
                 baseline_name,
                 hash,
-                target: resolved_target,
+                target: target.clone(),
                 if_absent: *baseline == BaselineConfig::FirstRun,
+                previous: None,
             });
         }
         Check::All { checks, .. } | Check::Any { checks, .. } => {
             for c in checks {
                 capture_baselines_recursive(
                     c,
-                    project_root,
+                    folder,
                     interpolation,
                     step_name,
                     workflow_name,
@@ -190,13 +254,22 @@ fn capture_baselines_recursive(
     }
 }
 
+fn runs_command(check: &Check) -> bool {
+    match check {
+        Check::Presence { command, .. } => command.is_some(),
+        Check::Change { kind, .. } => *kind == super::ChangeKind::Command,
+        Check::Execution { .. } => true,
+        Check::All { .. } | Check::Any { .. } => false,
+    }
+}
+
 fn resolve_baseline_name_for(baseline: &BaselineConfig, baseline_snapshot: Option<&str>) -> String {
     if let Some(slug) = baseline_snapshot {
         slug.to_string()
     } else {
         match baseline {
-            BaselineConfig::EachRun => "_last_run".to_string(),
-            BaselineConfig::FirstRun => "_first_run".to_string(),
+            BaselineConfig::EachRun => LAST_RUN_BASELINE.to_string(),
+            BaselineConfig::FirstRun => FIRST_RUN_BASELINE.to_string(),
         }
     }
 }
@@ -214,6 +287,25 @@ fn make_snapshot_key_for(
             None => SnapshotKey::project(step_name, config_hash),
         },
     }
+}
+
+/// The result of a check, with the results of the checks inside it.
+#[derive(Debug, Clone)]
+pub struct EvaluatedCheck {
+    /// The result of the check itself.
+    pub result: CheckResult,
+    /// The results of an `all` or `any` group's checks, in configured order. Checks
+    /// after the one that settled the group are not evaluated and have no entry.
+    pub parts: Vec<EvaluatedCheck>,
+    /// Whether a watched target is there but could not be compared, so no recorded
+    /// result may take the place of this check. A group leaves this to its parts.
+    pub blocks_history: bool,
+}
+
+/// Is told when a check has run a command, because the command may have changed files.
+pub trait CommandObserver {
+    /// Called after each command a check ran.
+    fn command_ran(&self);
 }
 
 /// Unified check evaluator.
@@ -247,12 +339,15 @@ fn make_snapshot_key_for(
 /// ```
 pub struct CheckEvaluator<'a> {
     project_root: &'a Path,
-    interpolation: &'a InterpolationContext,
+    interpolation: Cow<'a, InterpolationContext>,
     snapshots: &'a mut SnapshotStore,
     /// Step name for snapshot key construction. Set via [`with_step`](Self::with_step).
     step_name: Option<String>,
     /// Workflow name for workflow-scoped snapshot keys. Set via [`with_workflow`](Self::with_workflow).
     workflow_name: Option<String>,
+    command_observer: Option<&'a dyn CommandObserver>,
+    input_scope: Option<&'a dyn InputScope>,
+    search_path: Option<String>,
 }
 
 impl<'a> CheckEvaluator<'a> {
@@ -264,11 +359,47 @@ impl<'a> CheckEvaluator<'a> {
     ) -> Self {
         Self {
             project_root,
-            interpolation,
+            interpolation: Cow::Borrowed(interpolation),
             snapshots,
             step_name: None,
             workflow_name: None,
+            command_observer: None,
+            input_scope: None,
+            search_path: None,
         }
+    }
+
+    /// Set the PATH for the commands of checks. Without it, they use Bivvy's own.
+    pub fn with_search_path(mut self, search_path: Option<String>) -> Self {
+        self.search_path = search_path;
+        self
+    }
+
+    fn folder(&self) -> CheckFolder<'_> {
+        CheckFolder {
+            project_root: self.project_root,
+            search_path: self.search_path.as_deref(),
+        }
+    }
+
+    /// Set who is told after a check ran a command.
+    pub fn with_command_observer(mut self, observer: &'a dyn CommandObserver) -> Self {
+        self.command_observer = Some(observer);
+        self
+    }
+
+    /// Set the values of the step's template inputs, for commands that use them.
+    pub fn with_step_inputs(mut self, inputs: &HashMap<String, String>) -> Self {
+        if !inputs.is_empty() {
+            self.interpolation = Cow::Owned(self.interpolation.with_step_inputs(inputs));
+        }
+        self
+    }
+
+    /// Set what compares the step's own inputs, for change checks on the project folder.
+    pub fn with_input_scope(mut self, scope: &'a dyn InputScope) -> Self {
+        self.input_scope = Some(scope);
+        self
     }
 
     /// Set the step context for change check baseline lookups.
@@ -300,16 +431,29 @@ impl<'a> CheckEvaluator<'a> {
     /// Commands in execution and custom presence checks are interpolated
     /// if they contain `${variable}` references.
     pub fn evaluate(&mut self, check: &Check) -> CheckResult {
-        match check {
+        self.evaluate_with_parts(check).result
+    }
+
+    /// Evaluate a check and keep the result of every check inside it.
+    ///
+    /// The result is the same as from [`evaluate`](Self::evaluate).
+    pub fn evaluate_with_parts(&mut self, check: &Check) -> EvaluatedCheck {
+        let mut blocks_history = false;
+        let result = match check {
             Check::Presence {
                 target,
                 kind,
                 command,
                 ..
             } => {
-                let resolved_command = command.as_deref().map(|c| self.interpolate(c));
-                let cmd_ref = resolved_command.as_deref().or(command.as_deref());
-                evaluate_presence(target.as_deref(), *kind, cmd_ref, self.project_root)
+                let (target, command) = (target.as_deref(), command.as_deref());
+                match command.filter(|_| infer_kind(target, *kind, command) == PresenceKind::Custom)
+                {
+                    Some(command) => {
+                        check_custom(&self.interpolate(command), command, self.folder())
+                    }
+                    None => evaluate_presence(target, *kind, command, self.folder()),
+                }
             }
             Check::Execution {
                 command,
@@ -317,11 +461,23 @@ impl<'a> CheckEvaluator<'a> {
                 ..
             } => {
                 let resolved = self.interpolate(command);
-                evaluate_execution(&resolved, *validation, self.project_root)
+                evaluate_execution(&resolved, command, *validation, self.folder())
             }
-            change @ Check::Change { .. } => self.evaluate_change(change),
-            Check::All { checks, .. } => self.evaluate_all(checks),
-            Check::Any { checks, .. } => self.evaluate_any(checks),
+            change @ Check::Change { .. } => {
+                let compared = self.evaluate_change(change);
+                blocks_history = compared.blocks_history;
+                compared.result
+            }
+            Check::All { checks, .. } => return self.evaluate_all(checks),
+            Check::Any { checks, .. } => return self.evaluate_any(checks),
+        };
+        if let Some(observer) = self.command_observer.filter(|_| runs_command(check)) {
+            observer.command_ran();
+        }
+        EvaluatedCheck {
+            result,
+            parts: Vec::new(),
+            blocks_history,
         }
     }
 
@@ -330,7 +486,7 @@ impl<'a> CheckEvaluator<'a> {
     /// Useful when a step has multiple `checks` (plural) — the spec says
     /// a top-level list is implicitly `all`.
     pub fn evaluate_all_checks(&mut self, checks: &[Check]) -> CheckResult {
-        self.evaluate_all(checks)
+        self.evaluate_all(checks).result
     }
 
     /// Capture automatic change-check baselines before a step starts.
@@ -343,8 +499,8 @@ impl<'a> CheckEvaluator<'a> {
         };
         capture_run_baselines(
             check,
-            self.project_root,
-            self.interpolation,
+            self.folder(),
+            &self.interpolation,
             step_name,
             self.workflow_name.as_deref(),
         )
@@ -375,105 +531,134 @@ impl<'a> CheckEvaluator<'a> {
 
     /// Interpolate a string if it contains variable references.
     fn interpolate(&self, input: &str) -> String {
-        interpolate_if_needed(input, self.interpolation)
+        interpolate_if_needed(input, &self.interpolation)
     }
 
     /// Evaluate a change check. Expects `check` to be `Check::Change`.
     ///
-    /// When the target cannot be hashed - it does not exist, hashing errored,
-    /// or it exceeds `size_limit` - the check has no evidence either way and
-    /// returns [`CheckOutcome::Indeterminate`] rather than a failure. A missing
-    /// target is not drift.
+    /// A target that is missing, or is a folder now, counts as changed when the baseline
+    /// is a file, and has no verdict without one. A target that is there but can't be
+    /// compared has no verdict and blocks history. It counts as changed once it can be
+    /// compared again. The project folder stands for the step's own inputs.
+    ///
+    /// After a run that did not succeed there is no baseline, but a target that differs
+    /// from what the run before it saw still counts as changed.
     ///
     /// The baseline is keyed by this leaf's own [`Check::config_hash`], so
     /// sibling change checks in the same step keep independent baselines and
     /// agree with the keys written by `bivvy snapshot capture`.
-    fn evaluate_change(&mut self, check: &Check) -> CheckResult {
+    fn evaluate_change(&mut self, check: &Check) -> Compared {
         let Check::Change {
             target,
             kind,
             on_change,
             require_step,
-            baseline,
-            baseline_snapshot,
-            baseline_git,
             size_limit,
-            scope,
             ..
         } = check
         else {
             unreachable!("evaluate_change called with non-Change check");
         };
+        if compares_own_inputs(target, *kind, self.project_root) {
+            return self.compare_own_inputs(check, on_change, require_step.as_deref());
+        }
 
-        // Interpolate the target if it's a command
         let resolved_target = if *kind == super::ChangeKind::Command {
             self.interpolate(target)
         } else {
             target.to_string()
         };
-
-        // Compute current hash
-        let current_hash =
-            match compute_target_hash(&resolved_target, *kind, self.project_root, size_limit) {
-                HashResult::Ok(hash) => hash,
-                HashResult::SizeLimitExceeded { actual, limit } => {
-                    let actual_mb = actual as f64 / (1024.0 * 1024.0);
-                    let limit_mb = limit as f64 / (1024.0 * 1024.0);
-                    return CheckResult::indeterminate_with_details(
-                        format!(
-                            "Change target '{}' exceeds size limit ({:.1} MB > {:.1} MB)",
-                            target, actual_mb, limit_mb
-                        ),
-                        format!(
-                            "{} could not be hashed, so no change verdict is available",
-                            target
-                        ),
-                        "Narrow the target or increase size_limit",
-                    );
+        match compute_target_hash(&resolved_target, *kind, self.folder(), size_limit) {
+            HashResult::Ok(hash) => Compared::usable(match self.has_changed(check, &hash) {
+                Some(changed) => {
+                    evaluate_change(target, changed, on_change, require_step.as_deref())
                 }
-                HashResult::NotFound(msg) => {
-                    return CheckResult::indeterminate_with_details(
-                        format!("{} not found", target),
-                        format!("{} does not exist, so there is nothing to compare", target),
-                        msg,
-                    );
+                None => without_baseline(target),
+            }),
+            missing @ (HashResult::NotFound(_) | HashResult::Folder(_)) => {
+                match self.has_changed(check, ABSENT_TARGET) {
+                    Some(changed) => Compared::usable(evaluate_change(
+                        target,
+                        changed,
+                        on_change,
+                        require_step.as_deref(),
+                    )),
+                    None => without_hash(target, missing),
                 }
-                HashResult::Error(msg) => {
-                    return CheckResult::indeterminate_with_details(
-                        format!("Error hashing {}", target),
-                        format!(
-                            "{} could not be hashed, so no change verdict is available",
-                            target
-                        ),
-                        msg,
-                    );
-                }
-            };
-
-        // Determine baseline name and get stored hash
-        let baseline_name = self.resolve_baseline_name(baseline, baseline_snapshot.as_deref());
-        let baseline_hash = if let Some(git_ref) = baseline_git {
-            self.get_git_baseline(target, *kind, git_ref)
-        } else {
-            self.get_snapshot_baseline(&baseline_name, scope, &check.config_hash())
-        };
-
-        evaluate_change_result(
-            target,
-            &current_hash,
-            baseline_hash.as_deref(),
-            on_change,
-            require_step.as_deref(),
-        )
+            }
+            failure => without_hash(target, failure),
+        }
     }
 
-    /// Determine the baseline name from config.
-    fn resolve_baseline_name(
+    fn has_changed(&mut self, check: &Check, current: &str) -> Option<bool> {
+        if let Some(baseline) = self.baseline_of(check) {
+            return Some(baseline != current);
+        }
+        self.unfinished_run_baseline(check)
+            .filter(|baseline| baseline != current)
+            .map(|_| true)
+    }
+
+    fn unfinished_run_baseline(&mut self, check: &Check) -> Option<String> {
+        match check {
+            Check::Change {
+                baseline: BaselineConfig::EachRun,
+                baseline_snapshot: None,
+                baseline_git: None,
+                scope,
+                ..
+            } => self.get_snapshot_baseline(UNFINISHED_RUN_BASELINE, scope, &check.config_hash()),
+            _ => None,
+        }
+    }
+
+    fn compare_own_inputs(
         &self,
-        baseline: &BaselineConfig,
-        baseline_snapshot: Option<&str>,
-    ) -> String {
-        resolve_baseline_name_for(baseline, baseline_snapshot)
+        check: &Check,
+        on_change: &OnChange,
+        require_step: Option<&str>,
+    ) -> Compared {
+        let unusable = unusable_settings(check, self.project_root);
+        if !unusable.is_empty() {
+            return Compared::blocking(CheckResult::indeterminate(
+                format!(
+                    "a change check on the project folder can't use {}",
+                    unusable.join(", ")
+                ),
+                "The check compares the step's own inputs with its last run in this folder",
+            ));
+        }
+        let comparison = self
+            .input_scope
+            .map_or(ScopeComparison::NoPassingRun, |scope| {
+                scope.compare_with_last_run()
+            });
+        Compared {
+            blocks_history: matches!(comparison, ScopeComparison::Unknown { .. }),
+            result: evaluate_scope_comparison(&comparison, on_change, require_step),
+        }
+    }
+
+    fn baseline_of(&mut self, check: &Check) -> Option<String> {
+        let Check::Change {
+            target,
+            kind,
+            baseline,
+            baseline_snapshot,
+            baseline_git,
+            scope,
+            ..
+        } = check
+        else {
+            return None;
+        };
+        match baseline_git {
+            Some(git_ref) => self.get_git_baseline(target, *kind, git_ref),
+            None => {
+                let name = resolve_baseline_name_for(baseline, baseline_snapshot.as_deref());
+                self.get_snapshot_baseline(&name, scope, &check.config_hash())
+            }
+        }
     }
 
     /// Get a baseline hash from the snapshot store.
@@ -493,7 +678,7 @@ impl<'a> CheckEvaluator<'a> {
         kind: super::ChangeKind,
         git_ref: &str,
     ) -> Option<String> {
-        match kind {
+        match effective_kind(target, kind, self.project_root) {
             super::ChangeKind::File => self.get_git_file_baseline(target, git_ref),
             super::ChangeKind::Glob => self.get_git_glob_baseline(target, git_ref),
             super::ChangeKind::Command => None,
@@ -726,42 +911,51 @@ impl<'a> CheckEvaluator<'a> {
     ///
     /// All checks must pass. Short-circuits on first failure.
     /// If any check is indeterminate and none failed, the result is indeterminate.
-    fn evaluate_all(&mut self, checks: &[Check]) -> CheckResult {
+    fn evaluate_all(&mut self, checks: &[Check]) -> EvaluatedCheck {
         if checks.is_empty() {
-            return CheckResult::passed("No checks to evaluate (all vacuously true)");
+            return EvaluatedCheck {
+                result: CheckResult::passed("No checks to evaluate (all vacuously true)"),
+                parts: Vec::new(),
+                blocks_history: false,
+            };
         }
 
-        let mut descriptions = Vec::new();
-        let mut has_indeterminate = false;
-        let mut indeterminate_reason = String::new();
+        let mut parts = Vec::new();
+        let mut indeterminate_reason = None;
 
         for check in checks {
-            let result = self.evaluate(check);
-            descriptions.push(result.description.clone());
+            let part = self.evaluate_with_parts(check);
+            let result = part.result.clone();
+            parts.push(part);
 
-            match &result.outcome {
+            match result.outcome {
                 CheckOutcome::Failed => {
-                    return CheckResult {
-                        outcome: CheckOutcome::Failed,
-                        description: format!("All: {} failed", result.description),
-                        details: result.details,
+                    return EvaluatedCheck {
+                        result: CheckResult {
+                            outcome: CheckOutcome::Failed,
+                            description: format!("All: {} failed", result.description),
+                            details: result.details,
+                        },
+                        parts,
+                        blocks_history: false,
                     };
                 }
-                CheckOutcome::Indeterminate(reason) => {
-                    has_indeterminate = true;
-                    indeterminate_reason = reason.clone();
-                }
+                CheckOutcome::Indeterminate(reason) => indeterminate_reason = Some(reason),
                 CheckOutcome::Passed => {}
             }
         }
 
-        if has_indeterminate {
-            CheckResult::indeterminate(
-                format!("All: indeterminate ({})", descriptions.join(", ")),
-                indeterminate_reason,
-            )
-        } else {
-            CheckResult::passed(format!("All passed: {}", descriptions.join(", ")))
+        let descriptions = join_descriptions(&parts);
+        let result = match indeterminate_reason {
+            Some(reason) => {
+                CheckResult::indeterminate(format!("All: indeterminate ({descriptions})"), reason)
+            }
+            None => CheckResult::passed(format!("All passed: {descriptions}")),
+        };
+        EvaluatedCheck {
+            result,
+            parts,
+            blocks_history: false,
         }
     }
 
@@ -773,46 +967,128 @@ impl<'a> CheckEvaluator<'a> {
     /// is only `Failed` when every branch actually failed. If nothing passed but
     /// at least one branch was indeterminate, the combinator is indeterminate,
     /// because a branch that gave no answer could have been the one that passed.
-    fn evaluate_any(&mut self, checks: &[Check]) -> CheckResult {
+    fn evaluate_any(&mut self, checks: &[Check]) -> EvaluatedCheck {
         if checks.is_empty() {
-            return CheckResult::failed(
-                "No checks to evaluate (any vacuously false)",
-                "At least one check required",
-            );
+            return EvaluatedCheck {
+                result: CheckResult::failed(
+                    "No checks to evaluate (any vacuously false)",
+                    "At least one check required",
+                ),
+                parts: Vec::new(),
+                blocks_history: false,
+            };
         }
 
-        let mut descriptions = Vec::new();
+        let mut parts = Vec::new();
         let mut last_details = None;
-        let mut indeterminate_reason: Option<String> = None;
+        let mut indeterminate_reason = None;
 
         for check in checks {
-            let result = self.evaluate(check);
-            descriptions.push(result.description.clone());
+            let part = self.evaluate_with_parts(check);
+            let result = part.result.clone();
+            parts.push(part);
 
-            match &result.outcome {
+            match result.outcome {
                 CheckOutcome::Passed => {
-                    return CheckResult::passed(format!("Any: {} passed", result.description));
+                    return EvaluatedCheck {
+                        result: CheckResult::passed(format!("Any: {} passed", result.description)),
+                        parts,
+                        blocks_history: false,
+                    };
                 }
-                CheckOutcome::Indeterminate(reason) => {
-                    indeterminate_reason = Some(reason.clone());
-                }
+                CheckOutcome::Indeterminate(reason) => indeterminate_reason = Some(reason),
                 CheckOutcome::Failed => {}
             }
             last_details = result.details;
         }
 
-        match indeterminate_reason {
-            Some(reason) => CheckResult::indeterminate(
-                format!("Any: indeterminate ({})", descriptions.join(", ")),
-                reason,
-            ),
+        let descriptions = join_descriptions(&parts);
+        let result = match indeterminate_reason {
+            Some(reason) => {
+                CheckResult::indeterminate(format!("Any: indeterminate ({descriptions})"), reason)
+            }
             None => CheckResult {
                 outcome: CheckOutcome::Failed,
-                description: format!("Any: none passed ({})", descriptions.join(", ")),
+                description: format!("Any: none passed ({descriptions})"),
                 details: last_details,
             },
+        };
+        EvaluatedCheck {
+            result,
+            parts,
+            blocks_history: false,
         }
     }
+}
+
+struct Compared {
+    result: CheckResult,
+    blocks_history: bool,
+}
+
+impl Compared {
+    fn usable(result: CheckResult) -> Self {
+        Self {
+            result,
+            blocks_history: false,
+        }
+    }
+
+    fn blocking(result: CheckResult) -> Self {
+        Self {
+            result,
+            blocks_history: true,
+        }
+    }
+}
+
+fn without_hash(target: &str, failure: HashResult) -> Compared {
+    let no_verdict = format!("{target} could not be hashed, so no change verdict is available");
+    match failure {
+        HashResult::SizeLimitExceeded { actual, limit } => {
+            let megabytes = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            Compared::blocking(CheckResult::indeterminate_with_details(
+                format!(
+                    "Change target '{target}' exceeds size limit ({:.1} MB > {:.1} MB)",
+                    megabytes(actual),
+                    megabytes(limit)
+                ),
+                no_verdict,
+                "Narrow the target or increase size_limit",
+            ))
+        }
+        HashResult::Unreadable(message) => {
+            Compared::blocking(CheckResult::indeterminate_with_details(
+                format!("{target} could not be read"),
+                no_verdict,
+                message,
+            ))
+        }
+        HashResult::Error(message) => Compared::blocking(CheckResult::indeterminate_with_details(
+            format!("Error hashing {target}"),
+            no_verdict,
+            message,
+        )),
+        HashResult::Folder(message) => Compared::usable(CheckResult::indeterminate_with_details(
+            format!("{target} is a folder, which can't be compared"),
+            no_verdict,
+            message,
+        )),
+        HashResult::NotFound(message) => Compared::usable(CheckResult::indeterminate_with_details(
+            format!("{target} not found"),
+            format!("{target} does not exist, so there is nothing to compare"),
+            message,
+        )),
+        HashResult::Ok(_) => Compared::usable(CheckResult::indeterminate(target, no_verdict)),
+    }
+}
+
+fn join_descriptions(parts: &[EvaluatedCheck]) -> String {
+    parts
+        .iter()
+        .map(|part| part.result.description.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -830,7 +1106,46 @@ mod tests {
         SnapshotStore::new(dir)
     }
 
-    // --- Presence checks through evaluator ---
+    #[derive(Default)]
+    struct CountedCommands(std::cell::Cell<usize>);
+
+    impl CommandObserver for CountedCommands {
+        fn command_ran(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn observer_is_told_about_every_command_a_check_runs() {
+        for (check, expected) in [
+            ("{type: execution, command: git --version}", 1),
+            ("{type: presence, kind: custom, command: git --version}", 1),
+            ("{type: change, kind: command, target: git --version}", 1),
+            ("{type: presence, kind: file, target: src}", 0),
+            ("{type: presence, kind: binary, target: git}", 0),
+            ("{type: change, target: Cargo.toml}", 0),
+            (
+                "{type: any, checks: [{type: execution, command: git no-such-command}, {type: all, checks: [{type: execution, command: git --version}]}]}",
+                2,
+            ),
+            (
+                "{type: any, checks: [{type: execution, command: git --version}, {type: execution, command: git --version}]}",
+                1,
+            ),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let context = make_context();
+            let mut store = make_store(temp.path());
+            let commands = CountedCommands::default();
+
+            CheckEvaluator::new(temp.path(), &context, &mut store)
+                .with_step("lint")
+                .with_command_observer(&commands)
+                .evaluate(&serde_yaml::from_str(check).unwrap());
+
+            assert_eq!(commands.0.get(), expected, "{check}");
+        }
+    }
 
     #[test]
     fn evaluator_presence_file_exists() {
@@ -932,8 +1247,6 @@ mod tests {
         assert!(result.passed_check());
     }
 
-    // --- Execution checks through evaluator ---
-
     #[test]
     fn evaluator_execution_success() {
         let temp = TempDir::new().unwrap();
@@ -1006,8 +1319,6 @@ mod tests {
         assert!(result.passed_check());
     }
 
-    // --- Execution with interpolation ---
-
     #[test]
     fn evaluator_execution_with_interpolation() {
         let temp = TempDir::new().unwrap();
@@ -1052,8 +1363,6 @@ mod tests {
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
     }
-
-    // --- Change checks through evaluator ---
 
     #[test]
     fn evaluator_change_no_baseline_returns_indeterminate() {
@@ -1122,7 +1431,6 @@ mod tests {
         let mut eval =
             CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("bundle_install");
 
-        // File unchanged since baseline - proceed means "skip when nothing to do"
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
         assert!(result.description.contains("unchanged"));
@@ -1161,7 +1469,6 @@ mod tests {
         let mut eval =
             CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("bundle_install");
 
-        // File changed since baseline - proceed means "run when something changed"
         let result = eval.evaluate(&check);
         assert!(!result.passed_check());
         assert!(result.description.contains("changed"));
@@ -1379,7 +1686,6 @@ mod tests {
         let mut eval =
             CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("bundle_install");
 
-        // File differs from named snapshot - proceed means not satisfied (step must run)
         let result = eval.evaluate(&check);
         assert!(!result.passed_check());
     }
@@ -1392,7 +1698,6 @@ mod tests {
 
         let ctx = make_context();
         let mut store = make_store(snap_dir.path());
-        // No with_step call — no step context
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store);
 
         let check = Check::Change {
@@ -1408,12 +1713,9 @@ mod tests {
             scope: SnapshotScope::Project,
         };
 
-        // No step context means no snapshot key → no baseline → indeterminate
         let result = eval.evaluate(&check);
         assert!(matches!(result.outcome, CheckOutcome::Indeterminate(_)));
     }
-
-    // --- Combinator tests ---
 
     #[test]
     fn evaluator_all_passes_when_all_pass() {
@@ -1488,7 +1790,6 @@ mod tests {
         let mut store = make_store(snap_dir.path());
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store);
 
-        // First check fails, second would also fail but shouldn't be evaluated
         let check = Check::All {
             name: None,
             checks: vec![
@@ -1497,7 +1798,6 @@ mod tests {
                     command: "exit 1".to_string(),
                     validation: ValidationMode::Success,
                 },
-                // This would take time if evaluated
                 Check::Execution {
                     name: None,
                     command: "sleep 10".to_string(),
@@ -1592,7 +1892,6 @@ mod tests {
                     command: "exit 0".to_string(),
                     validation: ValidationMode::Success,
                 },
-                // Would take time if evaluated
                 Check::Execution {
                     name: None,
                     command: "sleep 10".to_string(),
@@ -1605,8 +1904,6 @@ mod tests {
         assert!(result.passed_check());
     }
 
-    // --- Nested combinators ---
-
     #[test]
     fn evaluator_nested_all_in_any() {
         let temp = TempDir::new().unwrap();
@@ -1618,7 +1915,6 @@ mod tests {
         let mut store = make_store(snap_dir.path());
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store);
 
-        // any(all(missing1, missing2), all(a.txt, b.txt)) → passes because second all passes
         let check = Check::Any {
             name: None,
             checks: vec![
@@ -1662,8 +1958,6 @@ mod tests {
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
     }
-
-    // --- Empty combinator edge cases ---
 
     #[test]
     fn evaluator_all_empty_passes() {
@@ -1825,7 +2119,39 @@ mod tests {
         );
     }
 
-    // --- evaluate_all_checks helper ---
+    #[test]
+    fn evaluate_with_parts_keeps_results_up_to_the_one_that_settled_the_group() {
+        let project = TempDir::new().unwrap();
+        let snapshot_folder = TempDir::new().unwrap();
+        fs::write(project.path().join("present.txt"), "").unwrap();
+        let context = make_context();
+        let mut store = make_store(snapshot_folder.path());
+        let mut evaluator = CheckEvaluator::new(project.path(), &context, &mut store);
+        let present = "{type: presence, kind: file, target: present.txt}";
+        let absent = "{type: presence, kind: file, target: absent.txt}";
+
+        for (kind, outcomes) in [
+            ("all", vec![CheckOutcome::Passed, CheckOutcome::Failed]),
+            ("any", vec![CheckOutcome::Passed]),
+        ] {
+            let check: Check = serde_yaml::from_str(&format!(
+                "{{type: {kind}, checks: [{present}, {absent}, {present}]}}"
+            ))
+            .unwrap();
+
+            let evaluated = evaluator.evaluate_with_parts(&check);
+
+            let part_outcomes: Vec<CheckOutcome> = evaluated
+                .parts
+                .iter()
+                .map(|part| part.result.outcome.clone())
+                .collect();
+            assert_eq!(part_outcomes, outcomes, "{kind}");
+            let result = evaluator.evaluate(&check);
+            assert_eq!(evaluated.result.outcome, result.outcome, "{kind}");
+            assert_eq!(evaluated.result.description, result.description, "{kind}");
+        }
+    }
 
     #[test]
     fn evaluate_all_checks_works_for_check_list() {
@@ -1854,8 +2180,6 @@ mod tests {
         let result = eval.evaluate_all_checks(&checks);
         assert!(result.passed_check());
     }
-
-    // --- Change check with glob through evaluator ---
 
     #[test]
     fn evaluator_change_glob_with_baseline() {
@@ -1889,12 +2213,9 @@ mod tests {
 
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("db_migrate");
 
-        // Current glob hash differs from stored - proceed means not satisfied
         let result = eval.evaluate(&check);
         assert!(!result.passed_check());
     }
-
-    // --- Change check with command through evaluator ---
 
     #[test]
     fn evaluator_change_command_with_baseline() {
@@ -1917,7 +2238,6 @@ mod tests {
             scope: SnapshotScope::Project,
         };
 
-        // Store under _last_run but baseline: first_run looks for _first_run - no match
         let key = SnapshotKey::project("check_version", check.config_hash());
         store.record_baseline(
             &key,
@@ -1929,7 +2249,6 @@ mod tests {
         let mut eval =
             CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("check_version");
 
-        // FirstRun looks for "_first_run" baseline, only "_last_run" exists - indeterminate
         let result = eval.evaluate(&check);
         assert!(matches!(result.outcome, CheckOutcome::Indeterminate(_)));
     }
@@ -1942,7 +2261,6 @@ mod tests {
         let ctx = make_context();
         let mut store = make_store(snap_dir.path());
 
-        // Compute the actual hash for "echo stable"
         let actual_hash = {
             use sha2::{Digest, Sha256};
             let output = std::process::Command::new("sh")
@@ -1972,13 +2290,10 @@ mod tests {
         let mut eval =
             CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("check_version");
 
-        // Output hasn't changed from first run → on_change: fail → passes
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
         assert!(result.description.contains("unchanged"));
     }
-
-    // --- Deserialized check through evaluator (integration-style) ---
 
     #[test]
     fn evaluator_with_deserialized_yaml_check() {
@@ -2033,8 +2348,6 @@ mod tests {
         assert!(result.passed_check());
     }
 
-    // --- Workflow scope tests ---
-
     #[test]
     fn evaluator_change_workflow_scope_uses_workflow_key() {
         let temp = TempDir::new().unwrap();
@@ -2079,7 +2392,6 @@ mod tests {
             .with_step("bundle_install")
             .with_workflow("ci");
 
-        // File unchanged since baseline - proceed means satisfied (skip)
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
         assert!(result.description.contains("unchanged"));
@@ -2107,7 +2419,6 @@ mod tests {
             scope: SnapshotScope::Workflow,
         };
 
-        // Store baseline under project-scoped key only (not workflow-scoped)
         let proj_key = SnapshotKey::project("bundle_install", check.config_hash());
         store.record_baseline(
             &proj_key,
@@ -2116,12 +2427,10 @@ mod tests {
             "Gemfile.lock".to_string(),
         );
 
-        // Evaluate with workflow scope — no workflow baseline exists
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store)
             .with_step("bundle_install")
             .with_workflow("ci");
 
-        // Workflow key has no baseline - indeterminate
         let result = eval.evaluate(&check);
         assert!(matches!(result.outcome, CheckOutcome::Indeterminate(_)));
     }
@@ -2158,14 +2467,11 @@ mod tests {
             _ => panic!("Expected hash"),
         };
 
-        // Store baseline under project key
         let key = SnapshotKey::project("step", check.config_hash());
         store.record_baseline(&key, "_last_run", current_hash, "file.txt".to_string());
 
-        // No with_workflow call - falls back to project scope
         let mut eval = CheckEvaluator::new(temp.path(), &ctx, &mut store).with_step("step");
 
-        // Falls back to project scope, finds baseline, file unchanged - satisfied (skip)
         let result = eval.evaluate(&check);
         assert!(result.passed_check());
     }
@@ -2541,7 +2847,9 @@ mod tests {
                 .with_workflow("ci");
             eval.capture_run_baselines(&combined)
         };
-        assert_eq!(captured.len(), 3);
+        assert_eq!(captured.len(), 4);
+        assert_eq!(captured.entries()[3].target(), "created_mid_run.lock");
+        assert_eq!(captured.entries()[3].hash(), ABSENT_TARGET);
         assert!(!captured.is_empty());
         assert_eq!(captured.entries()[0].baseline_name(), "_last_run");
         assert_eq!(captured.entries()[0].target(), "Cargo.lock");
@@ -2556,7 +2864,7 @@ mod tests {
             captured.entries()[1].key(),
             &SnapshotKey::workflow("test", "ci", glob_check.config_hash())
         );
-        assert_eq!(captured.entries()[2].target(), "cat cmd_state.txt");
+        assert_eq!(captured.entries()[2].target(), "cat ${state_file}");
 
         let start_file_hash = captured.entries()[0].hash().to_string();
 
@@ -2622,5 +2930,115 @@ mod tests {
 
         eval.record_captured_baselines(&captured);
         assert_eq!(eval.evaluate(&check).outcome, CheckOutcome::Passed);
+    }
+
+    fn evaluate_after(change: impl Fn(&Path), fields: &str) -> EvaluatedCheck {
+        let project = TempDir::new().unwrap();
+        let snapshots = TempDir::new().unwrap();
+        fs::write(project.path().join("deps.lock"), "one").unwrap();
+        let context = make_context();
+        let check: Check = serde_yaml::from_str(&format!("{{type: change, {fields}}}")).unwrap();
+        let mut store = make_store(snapshots.path());
+        let mut evaluator =
+            CheckEvaluator::new(project.path(), &context, &mut store).with_step("install");
+        evaluator.record_run_baselines(&check);
+        change(project.path());
+        evaluator.evaluate_with_parts(&check)
+    }
+
+    fn delete_lock(project: &Path) {
+        fs::remove_file(project.join("deps.lock")).unwrap();
+    }
+
+    #[test]
+    fn watched_file_that_was_deleted_counts_as_a_change() {
+        for fields in [
+            "target: deps.lock",
+            "target: \"*.lock\"",
+            "target: \"*.lock\", kind: glob",
+            "target: deps.lock, baseline: first_run",
+            "target: deps.lock, on_change: fail",
+        ] {
+            let unchanged = evaluate_after(|_| (), fields);
+            assert_eq!(unchanged.result.outcome, CheckOutcome::Passed, "{fields}");
+
+            let deleted = evaluate_after(delete_lock, fields);
+            assert_eq!(deleted.result.outcome, CheckOutcome::Failed, "{fields}");
+            assert!(!deleted.blocks_history, "{fields}");
+        }
+    }
+
+    #[test]
+    fn deleted_file_with_on_change_require_has_no_verdict() {
+        let fields = "target: deps.lock, on_change: require, require_step: setup";
+        let deleted = evaluate_after(delete_lock, fields);
+
+        assert!(matches!(
+            deleted.result.outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
+        assert_eq!(
+            deleted.result.description,
+            "\u{25C7} deps.lock changed - setup is the required step"
+        );
+    }
+
+    #[test]
+    fn watched_file_that_grew_over_its_limit_blocks_history() {
+        let grown = evaluate_after(
+            |project| fs::write(project.join("deps.lock"), "one and more").unwrap(),
+            "target: deps.lock, size_limit: 5",
+        );
+
+        assert!(matches!(
+            grown.result.outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
+        assert!(grown.blocks_history);
+    }
+
+    #[test]
+    fn watched_command_that_fails_blocks_history() {
+        let failed = evaluate_after(delete_lock, "target: cat deps.lock, kind: command");
+
+        assert!(matches!(
+            failed.result.outcome,
+            CheckOutcome::Indeterminate(_)
+        ));
+        assert!(failed.blocks_history);
+    }
+
+    #[test]
+    fn watched_file_replaced_by_a_folder_counts_as_a_change() {
+        let replaced = evaluate_after(
+            |project| {
+                delete_lock(project);
+                fs::create_dir(project.join("deps.lock")).unwrap();
+            },
+            "target: deps.lock",
+        );
+
+        assert_eq!(replaced.result.outcome, CheckOutcome::Failed);
+        assert!(!replaced.blocks_history);
+    }
+
+    #[test]
+    fn file_target_with_a_wildcard_works_with_a_git_baseline() {
+        let repo = TempDir::new().unwrap();
+        let snapshots = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::write(repo.path().join("deps.lock"), "one").unwrap();
+        git_commit_all(repo.path(), "Add lock");
+        let context = make_context();
+        let mut store = make_store(snapshots.path());
+        let mut evaluator = CheckEvaluator::new(repo.path(), &context, &mut store);
+        let check: Check =
+            serde_yaml::from_str("{type: change, target: \"*.lock\", baseline_git: HEAD}").unwrap();
+
+        assert_eq!(evaluator.evaluate(&check).outcome, CheckOutcome::Passed);
+        fs::write(repo.path().join("deps.lock"), "two").unwrap();
+        assert_eq!(evaluator.evaluate(&check).outcome, CheckOutcome::Failed);
+        delete_lock(repo.path());
+        assert_eq!(evaluator.evaluate(&check).outcome, CheckOutcome::Failed);
     }
 }

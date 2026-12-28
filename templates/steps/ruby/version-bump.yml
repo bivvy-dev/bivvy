@@ -25,9 +25,13 @@ step:
   description: "Update version using bump gem"
   requires:
     - ruby
-  command: "bump \"${bump}\" --no-commit --no-tag"
-
+  command: |
+    case "${bump}" in
+      patch|minor|major) bump "${bump}" --no-commit ;;
+      *) bump set "${bump}" --no-commit ;;
+    esac
   precondition:
-    type: execution
-    command: "gem list -i bump"
-    validation: success
+    type: presence
+    target: bump
+    kind: binary
+  force: true

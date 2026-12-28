@@ -11,14 +11,14 @@ use super::rules::{
     CircularRequirementDepRule, CustomEnvironmentShadowsBuiltinRule, DeadEnvironmentRule,
     DeprecatedFieldsRule, EnvironmentCircularDependencyRule, EnvironmentDefaultWorkflowMissingRule,
     InstallTemplateMissingRule, InterpolationSyntaxErrorRule, LocalConfigOverridesSecretRule,
-    RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RemoteSourceRule, RequiredFieldsRule,
-    RequiresPassedRule, RerunWindowFormatRule, RunSlotsRule, SecretWithoutHandlerRule,
-    SelfDependencyRule, ServiceRequirementWithoutHintRule, StateSettingsRule,
-    StepNameCollisionRule, TimeoutFormatRule, UndefinedDependencyRule, UndefinedWorkflowForceRule,
-    UnknownEnvironmentInOnlyRule, UnknownEnvironmentInStepRule, UnknownIncludedWorkflowRule,
-    UnknownRequirementRule, UnreachableEnvironmentOverrideRule, UnusedStepRule,
-    UnusedTemplateSourceRule, WorkflowCycleRule, WorkflowReferencesTemplateNotStepRule,
-    WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
+    PresenceKindRule, RedundantEnvNullRule, RedundantEnvironmentOverrideRule, RemoteSourceRule,
+    RequiredFieldsRule, RequiresPassedRule, RerunWindowFormatRule, RunSlotsRule,
+    SecretWithoutHandlerRule, SelfDependencyRule, ServiceRequirementWithoutHintRule,
+    StateSettingsRule, StepNameCollisionRule, TimeoutFormatRule, UndefinedDependencyRule,
+    UndefinedWorkflowForceRule, UnknownEnvironmentInOnlyRule, UnknownEnvironmentInStepRule,
+    UnknownIncludedWorkflowRule, UnknownRequirementRule, UnreachableEnvironmentOverrideRule,
+    UnusedStepRule, UnusedTemplateSourceRule, WorkflowCycleRule,
+    WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
 };
 use crate::config::RemoteSourceProblem;
 use crate::requirements::registry::RequirementRegistry;
@@ -77,6 +77,7 @@ impl RuleRegistry {
         registry.register(Box::new(RerunWindowFormatRule));
         registry.register(Box::new(RunSlotsRule));
         registry.register(Box::new(StateSettingsRule));
+        registry.register(Box::new(PresenceKindRule));
         registry.register(Box::new(RequiresPassedRule));
         registry.register(Box::new(TimeoutFormatRule));
         for problem in RemoteSourceProblem::ALL {

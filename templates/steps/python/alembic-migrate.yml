@@ -12,16 +12,10 @@ step:
   command: "alembic upgrade head"
   requires:
     - python
-  precondition:
-    type: presence
-    target: alembic.ini
-  checks:
-    - type: change
-      target: alembic.ini
-      on_change: proceed
-    - type: change
-      target: alembic/versions
-      on_change: proceed
+  check:
+    type: execution
+    command: 'alembic current --check-heads'
+    validation: success
 
 environment_impact:
   note: "Applies all pending database migrations up to head"

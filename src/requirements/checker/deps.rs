@@ -6,7 +6,9 @@
 
 use crate::requirements::probe::EnvironmentProbe;
 use crate::requirements::registry::{InstallContext, Platform, RequirementRegistry};
+use crate::requirements::version_manager;
 use std::collections::HashSet;
+use std::path::Path;
 
 /// Resolves install dependency chains for requirements.
 ///
@@ -15,6 +17,7 @@ use std::collections::HashSet;
 pub(super) struct DependencyResolver<'a> {
     pub(super) registry: &'a RequirementRegistry,
     pub(super) probe: &'a EnvironmentProbe,
+    pub(super) project_root: &'a Path,
 }
 
 impl<'a> DependencyResolver<'a> {
@@ -53,7 +56,6 @@ impl<'a> DependencyResolver<'a> {
         }
 
         let Some(req) = self.registry.get(requirement) else {
-            // Unknown requirement -- add it to chain, let caller handle
             if !chain.contains(&requirement.to_string()) {
                 chain.push(requirement.to_string());
             }
@@ -62,14 +64,12 @@ impl<'a> DependencyResolver<'a> {
 
         visited.insert(requirement.to_string());
 
-        // Resolve static dependencies
         for dep in &req.depends_on {
             self.resolve_recursive(dep, chain, visited, depth + 1)?;
         }
 
-        // Resolve dynamic dependencies
         if let Some(install_requires_fn) = req.install_requires {
-            let ctx = self.build_install_context();
+            let ctx = self.build_install_context(requirement);
             let dynamic_deps = install_requires_fn(&ctx);
             for dep in &dynamic_deps {
                 if !visited.contains(dep) {
@@ -78,7 +78,6 @@ impl<'a> DependencyResolver<'a> {
             }
         }
 
-        // Add this requirement after its dependencies
         if !chain.contains(&requirement.to_string()) {
             chain.push(requirement.to_string());
         }
@@ -87,15 +86,10 @@ impl<'a> DependencyResolver<'a> {
         Ok(())
     }
 
-    fn build_install_context(&self) -> InstallContext {
-        let detected_managers = self
-            .probe
-            .inactive_managers()
-            .iter()
-            .map(|m| m.name.clone())
-            .collect::<Vec<_>>();
+    fn build_install_context(&self, requirement: &str) -> InstallContext {
+        let manager = version_manager::choose(requirement, self.probe, self.project_root);
         InstallContext {
-            detected_managers,
+            detected_managers: manager.iter().map(|m| m.name().to_string()).collect(),
             platform: Platform::current(),
         }
     }
@@ -104,18 +98,22 @@ impl<'a> DependencyResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::requirements::probe::EnvironmentProbe;
+    use crate::requirements::probe::{EnvironmentProbe, ProbeEnvironment};
     use crate::requirements::registry::{Requirement, RequirementCheck, RequirementRegistry};
 
     fn make_probe() -> EnvironmentProbe {
-        EnvironmentProbe::run_with_env(|_| Err(std::env::VarError::NotPresent))
+        EnvironmentProbe::for_environment(ProbeEnvironment::default())
     }
 
     fn make_resolver<'a>(
         registry: &'a RequirementRegistry,
         probe: &'a EnvironmentProbe,
     ) -> DependencyResolver<'a> {
-        DependencyResolver { registry, probe }
+        DependencyResolver {
+            registry,
+            probe,
+            project_root: Path::new("/nonexistent"),
+        }
     }
 
     #[test]

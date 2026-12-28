@@ -6,10 +6,13 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::config::requires_passed::unique_step_names;
 use crate::config::run_slots::SlotWeight;
 use crate::config::schema::StepOverride;
-use crate::config::state::ResolvedRequiresPassed;
+use crate::requirements::prerequisite::{describe_unmet, PrerequisiteFailure, UnmetRequirement};
 use crate::steps::ResolvedStep;
+
+use super::required_steps::RequiredStepsBlock;
 
 /// Resolved per-step execution overrides from a workflow override entry.
 pub(super) struct StepExecOverrides {
@@ -66,9 +69,17 @@ pub enum BlockReason {
     /// A dependency was skipped and its `satisfied_when` conditions failed.
     DependencyUnsatisfied { dependency: String },
     /// One or more steps named in `requires_passed` have not passed on their current inputs.
-    RequiredStepsNotPassed {
-        missing_steps: Vec<String>,
-        detail: Option<String>,
+    RequiredStepsNotPassed(RequiredStepsBlock),
+    /// A tool or service the step needs is not available.
+    RequirementNotMet {
+        /// The name of the requirement.
+        requirement: String,
+        /// Why it is not available.
+        failure: PrerequisiteFailure,
+        /// How the user can provide it.
+        hint: Option<String>,
+        /// Everything else the step needs that is not available either.
+        also_unmet: Vec<UnmetRequirement>,
     },
 }
 
@@ -89,31 +100,21 @@ impl BlockReason {
             BlockReason::DependencyUnsatisfied { dependency } => {
                 format!("Blocked (dependency '{}' not satisfied)", dependency)
             }
-            BlockReason::RequiredStepsNotPassed {
-                missing_steps,
-                detail,
-            } => format_required_steps_block_message(missing_steps, detail.as_deref()),
+            BlockReason::RequiredStepsNotPassed(block) => block.message(),
+            BlockReason::RequirementNotMet {
+                requirement,
+                failure,
+                hint,
+                also_unmet,
+            } => {
+                let first = UnmetRequirement {
+                    requirement: requirement.clone(),
+                    failure: *failure,
+                    hint: hint.clone(),
+                };
+                describe_unmet(std::iter::once(&first).chain(also_unmet))
+            }
         }
-    }
-}
-
-/// Format the user-facing refusal message for missing `requires_passed` steps.
-pub fn format_required_steps_block_message(
-    missing_steps: &[String],
-    detail: Option<&str>,
-) -> String {
-    let quoted: Vec<String> = missing_steps.iter().map(|s| format!("'{s}'")).collect();
-    let base = match quoted.as_slice() {
-        [] => "required steps have not passed on current inputs".to_string(),
-        [single] => format!("required step {single} has not passed on current inputs"),
-        many => format!(
-            "required steps {} have not passed on current inputs",
-            many.join(", ")
-        ),
-    };
-    match detail {
-        Some(extra) if !extra.is_empty() => format!("Blocked ({base}: {extra})"),
-        _ => format!("Blocked ({base})"),
     }
 }
 
@@ -131,8 +132,9 @@ pub enum SkipReason {
     UserDeclined,
     /// The user declined a sensitive step.
     SensitiveDeclined,
-    /// A requirement gap could not be resolved.
-    RequirementNotMet,
+    /// `prompt_on_rerun` is set for a recently run step and nobody can be asked.
+    /// The step is not satisfied.
+    PromptPolicy,
 }
 
 impl SkipReason {
@@ -144,7 +146,9 @@ impl SkipReason {
             SkipReason::AutoSatisfied => "Already satisfied",
             SkipReason::UserDeclined => "Skipped",
             SkipReason::SensitiveDeclined => "Skipped (declined sensitive step)",
-            SkipReason::RequirementNotMet => "Skipped (requirement not met)",
+            SkipReason::PromptPolicy => {
+                "prompt_on_rerun is set and nobody can be asked, so the step was not run again"
+            }
         }
     }
 }
@@ -195,12 +199,28 @@ pub fn effective_prompt_on_rerun(
         .unwrap_or(step.behavior.prompt_on_rerun)
 }
 
+/// Resolve the rerun window the user set for a step, or `None` when it has the default one.
+///
+/// A workflow override wins over the step's own setting. An override that cannot be
+/// read is ignored.
+pub fn effective_set_rerun_window(
+    step: &ResolvedStep,
+    step_name: &str,
+    step_overrides: &std::collections::HashMap<String, StepOverride>,
+) -> Option<crate::runner::RerunWindow> {
+    step_overrides
+        .get(step_name)
+        .and_then(|step_override| step_override.rerun_window.as_deref())
+        .and_then(|window| window.parse().ok())
+        .or_else(|| step.behavior.rerun_window.clone())
+}
+
 /// Resolve the effective `after_always` value for a step.
 ///
 /// Precedence from highest to lowest:
 /// 1. Workflow per-step override (`workflows.<name>.overrides.<step>.after_always`)
 /// 2. Step-level setting (`steps.<name>.after_always`, including active environment override)
-/// 3. Workflow default (`workflows.<name>.settings.after_always`, outermost explicit value)
+/// 3. Workflow default (`workflows.<name>.settings.after_always` of the workflow that lists the step)
 /// 4. Global default (`settings.defaults.after_always`, default `false`)
 pub fn effective_after_always(
     step: &ResolvedStep,
@@ -217,78 +237,45 @@ pub fn effective_after_always(
         .unwrap_or(global_default)
 }
 
-/// Resolve the effective `requires_passed` gate for a step, honoring workflow overrides.
+/// Resolve the steps a step needs to have passed, honoring workflow overrides.
 pub fn effective_requires_passed(
     step: &ResolvedStep,
     step_name: &str,
     step_overrides: &std::collections::HashMap<String, StepOverride>,
-) -> ResolvedRequiresPassed {
+) -> Vec<String> {
     step_overrides
         .get(step_name)
         .and_then(|o| o.requires_passed.as_ref())
-        .map(|rp| rp.resolve())
+        .map(|names| unique_step_names(names))
         .unwrap_or_else(|| step.execution.requires_passed.clone())
 }
 
-/// Whether a step may return its recorded tree-keyed result instead of running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordedResultReuse {
-    /// The recorded result may be reused.
-    Allowed,
-    /// Reuse is turned off by `reuse_recorded_result: false` or the storage mode default.
-    DisabledByConfig,
-    /// Reuse is turned off for this run by `--fresh`.
-    DisabledByFresh,
-}
-
-impl RecordedResultReuse {
-    /// Explanation for running the step when reuse is turned off, or `None` when reuse is allowed.
-    pub fn disabled_reason(self) -> Option<&'static str> {
-        match self {
-            Self::Allowed => None,
-            Self::DisabledByConfig => Some("recorded result reuse disabled; running step"),
-            Self::DisabledByFresh => {
-                Some("--fresh given; ignoring recorded results and running step")
-            }
-        }
-    }
-}
-
-/// Resolve whether a step may return a recorded tree-keyed passing result without re-running.
+/// Resolve whether recorded results may decide that a step does not run.
 ///
-/// `fresh` (the `--fresh` flag) turns reuse off regardless of any setting. Otherwise,
+/// `fresh` (the `--fresh` flag) turns this off regardless of any setting. Otherwise,
 /// precedence from highest to lowest:
 /// 1. Workflow per-step override (`workflows.<name>.overrides.<step>.reuse_recorded_result`)
 /// 2. Step-level setting (`steps.<name>.reuse_recorded_result`, including active environment override)
-/// 3. Global default (`settings.defaults.reuse_recorded_result`)
-/// 4. Storage mode default (allowed when `settings.state.mode` is `tree`, disabled otherwise)
-pub fn effective_recorded_result_reuse(
+/// 3. Global default (`settings.defaults.reuse_recorded_result`, on when unset)
+pub fn recorded_results_allowed(
     step: &ResolvedStep,
-    step_name: &str,
     step_overrides: &std::collections::HashMap<String, StepOverride>,
     global_default: Option<bool>,
-    tree_mode: bool,
     fresh: bool,
-) -> RecordedResultReuse {
-    if fresh {
-        return RecordedResultReuse::DisabledByFresh;
-    }
-    let reuse_enabled = step_overrides
-        .get(step_name)
-        .and_then(|o| o.reuse_recorded_result)
+) -> bool {
+    let is_on = step_overrides
+        .get(&step.name)
+        .and_then(|step_override| step_override.reuse_recorded_result)
         .or(step.behavior.reuse_recorded_result)
         .or(global_default)
-        .unwrap_or(tree_mode);
-    if reuse_enabled {
-        RecordedResultReuse::Allowed
-    } else {
-        RecordedResultReuse::DisabledByConfig
-    }
+        .unwrap_or(true);
+    is_on && !fresh
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::required_steps::UnmetStep;
     use crate::steps::{
         ResolvedBehavior, ResolvedEnvironmentVars, ResolvedExecution, ResolvedHooks,
         ResolvedOutput, ResolvedScoping, ResolvedStep,
@@ -433,9 +420,24 @@ mod tests {
             SkipReason::SensitiveDeclined.message(),
             "Skipped (declined sensitive step)"
         );
+    }
+
+    #[test]
+    fn unmet_requirements_are_all_named() {
+        let reason = BlockReason::RequirementNotMet {
+            requirement: "ruby".to_string(),
+            failure: PrerequisiteFailure::Declined,
+            hint: Some("Use mise".to_string()),
+            also_unmet: vec![UnmetRequirement {
+                requirement: "redis".to_string(),
+                failure: PrerequisiteFailure::ServiceNotRunning,
+                hint: None,
+            }],
+        };
+
         assert_eq!(
-            SkipReason::RequirementNotMet.message(),
-            "Skipped (requirement not met)"
+            reason.message(),
+            "Blocked (ruby is missing: you declined the install; redis is not running). Next: Use mise, then run bivvy again. Also: start redis, then run bivvy again"
         );
     }
 
@@ -613,87 +615,74 @@ mod tests {
     }
 
     #[test]
-    fn required_steps_not_passed_block_reason_formats_single_multiple_and_detail() {
-        let single = BlockReason::RequiredStepsNotPassed {
-            missing_steps: vec!["lint".to_string()],
-            detail: None,
+    fn required_steps_not_passed_message_explains_every_step_and_ends_with_the_advice() {
+        let unmet = |step: &str, cause: &str| UnmetStep {
+            step: step.to_string(),
+            cause: cause.to_string(),
+        };
+        let mut block = RequiredStepsBlock {
+            unmet: vec![unmet("lint", "failed in this run")],
+            advice: None,
+        };
+        let message = |block: &RequiredStepsBlock| {
+            BlockReason::RequiredStepsNotPassed(block.clone()).message()
         };
         assert_eq!(
-            single.message(),
-            "Blocked (required step 'lint' has not passed on current inputs)"
+            message(&block),
+            "Blocked (required step 'lint' failed in this run)"
         );
 
-        let multiple = BlockReason::RequiredStepsNotPassed {
-            missing_steps: vec!["lint".to_string(), "review".to_string()],
-            detail: None,
-        };
+        block
+            .unmet
+            .push(unmet("review", "was cancelled in this run"));
+        block.advice = Some("run them with: bivvy run --only lint,review".to_string());
         assert_eq!(
-            multiple.message(),
-            "Blocked (required steps 'lint', 'review' have not passed on current inputs)"
-        );
-
-        let with_detail = BlockReason::RequiredStepsNotPassed {
-            missing_steps: vec!["lint".to_string()],
-            detail: Some("tree-keyed state is not enabled".to_string()),
-        };
-        assert_eq!(
-            with_detail.message(),
-            "Blocked (required step 'lint' has not passed on current inputs: tree-keyed state is not enabled)"
+            message(&block),
+            "Blocked (required step 'lint' failed in this run. Required step 'review' was cancelled in this run; run them with: bivvy run --only lint,review)"
         );
     }
 
     #[test]
     fn effective_requires_passed_and_reuse_recorded_result_precedence() {
-        use crate::config::{RequiresPassedConfig, RequiresPassedSpec};
-
         let mut step = make_step("test", vec![]);
-        step.execution.requires_passed = ResolvedRequiresPassed {
-            steps: vec!["lint".to_string()],
-            hard: true,
-        };
+        step.execution.requires_passed = vec!["lint".to_string()];
         let mut overrides = HashMap::new();
 
         let base_rp = effective_requires_passed(&step, "test", &overrides);
-        assert_eq!(base_rp.steps, vec!["lint"]);
-        assert!(base_rp.hard);
+        assert_eq!(base_rp, vec!["lint"]);
 
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, None, false, false),
-            RecordedResultReuse::DisabledByConfig
-        );
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, None, true, false),
-            RecordedResultReuse::Allowed
-        );
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, Some(false), true, false),
-            RecordedResultReuse::DisabledByConfig
-        );
+        assert!(recorded_results_allowed(&step, &overrides, None, false));
+        assert!(!recorded_results_allowed(
+            &step,
+            &overrides,
+            Some(false),
+            false
+        ));
 
         step.behavior.reuse_recorded_result = Some(true);
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, Some(false), true, false),
-            RecordedResultReuse::Allowed
-        );
+        assert!(recorded_results_allowed(
+            &step,
+            &overrides,
+            Some(false),
+            false
+        ));
 
         overrides.insert(
             "test".to_string(),
             StepOverride {
-                requires_passed: Some(RequiresPassedConfig::Detailed(RequiresPassedSpec {
-                    steps: vec!["review".to_string()],
-                    hard: false,
-                })),
+                requires_passed: Some(vec!["review".to_string()]),
                 reuse_recorded_result: Some(false),
                 ..Default::default()
             },
         );
         let ov_rp = effective_requires_passed(&step, "test", &overrides);
-        assert_eq!(ov_rp.steps, vec!["review"]);
-        assert!(!ov_rp.hard);
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, false),
-            RecordedResultReuse::DisabledByConfig
-        );
+        assert_eq!(ov_rp, vec!["review"]);
+        assert!(!recorded_results_allowed(
+            &step,
+            &overrides,
+            Some(true),
+            false
+        ));
     }
 
     #[test]
@@ -709,30 +698,80 @@ mod tests {
             },
         );
 
+        assert!(!recorded_results_allowed(
+            &step,
+            &overrides,
+            Some(true),
+            true
+        ));
+        assert!(!recorded_results_allowed(
+            &step,
+            &HashMap::new(),
+            None,
+            true
+        ));
+        assert!(recorded_results_allowed(
+            &step,
+            &overrides,
+            Some(true),
+            false
+        ));
+    }
+
+    fn window(text: &str) -> Option<crate::runner::RerunWindow> {
+        Some(text.parse().unwrap())
+    }
+
+    fn step_from(yaml: &str) -> ResolvedStep {
+        let config: crate::config::StepConfig = serde_yaml::from_str(yaml).unwrap();
+        ResolvedStep::from_config("lint", &config, Some("ci"))
+    }
+
+    fn override_window(text: &str) -> std::collections::HashMap<String, StepOverride> {
+        let step_override = StepOverride {
+            rerun_window: Some(text.to_string()),
+            ..Default::default()
+        };
+        std::collections::HashMap::from([("lint".to_string(), step_override)])
+    }
+
+    #[test]
+    fn default_rerun_window_is_not_a_set_one() {
+        let step = step_from("command: git status");
+
         assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, true),
-            RecordedResultReuse::DisabledByFresh
-        );
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &HashMap::new(), None, true, true),
-            RecordedResultReuse::DisabledByFresh
-        );
-        assert_eq!(
-            effective_recorded_result_reuse(&step, "test", &overrides, Some(true), true, false),
-            RecordedResultReuse::Allowed
+            effective_set_rerun_window(&step, "lint", &Default::default()),
+            None
         );
     }
 
     #[test]
-    fn recorded_result_reuse_disabled_reason_explains_why_step_runs() {
-        assert_eq!(RecordedResultReuse::Allowed.disabled_reason(), None);
+    fn window_set_to_the_default_length_is_a_set_one() {
+        let step = step_from("command: git status\nrerun_window: 4h");
+
         assert_eq!(
-            RecordedResultReuse::DisabledByConfig.disabled_reason(),
-            Some("recorded result reuse disabled; running step")
+            effective_set_rerun_window(&step, "lint", &Default::default()),
+            window("4h")
+        );
+    }
+
+    #[test]
+    fn set_rerun_window_comes_from_the_override_then_the_environment_then_the_step() {
+        let step = step_from(
+            "command: git status\nrerun_window: 1h\nenvironments: {ci: {rerun_window: 2h}}",
+        );
+
+        assert_eq!(
+            effective_set_rerun_window(&step, "lint", &Default::default()),
+            window("2h")
         );
         assert_eq!(
-            RecordedResultReuse::DisabledByFresh.disabled_reason(),
-            Some("--fresh given; ignoring recorded results and running step")
+            effective_set_rerun_window(&step, "lint", &override_window("never")),
+            window("never")
+        );
+        assert_eq!(
+            effective_set_rerun_window(&step, "lint", &override_window("soon")),
+            window("2h")
         );
     }
 }

@@ -6,6 +6,7 @@
 use crate::config::BivvyConfig;
 use crate::lint::{LintDiagnostic, LintRule, RuleId, Severity};
 use crate::registry::Registry;
+use crate::steps::template_inputs::missing_inputs;
 
 /// Validates template inputs match contracts.
 pub struct TemplateInputsRule {
@@ -42,31 +43,15 @@ impl LintRule for TemplateInputsRule {
         for (step_name, step_config) in &config.steps {
             if let Some(ref template_name) = step_config.template {
                 if let Some(template) = self.registry.get(template_name) {
-                    // Check for missing required inputs
-                    for (input_name, input_contract) in &template.inputs {
-                        let provided_by_config_prompt = step_config
-                            .output_settings
-                            .prompts
-                            .iter()
-                            .any(|p| &p.key == input_name);
-                        let provided_by_template_prompt = input_contract.prompt.is_some();
-                        if input_contract.required
-                            && input_contract.default.is_none()
-                            && !step_config.inputs.contains_key(input_name)
-                            && !provided_by_config_prompt
-                            && !provided_by_template_prompt
-                        {
-                            diagnostics.push(LintDiagnostic::new(
-                                self.id(),
-                                self.default_severity(),
-                                format!(
-                                    "Step '{}' is missing required input '{}' for template '{}'",
-                                    step_name, input_name, template_name
-                                ),
-                            ));
-                        }
+                    diagnostics.extend(
+                        missing_inputs(step_name, step_config, template)
+                            .into_iter()
+                            .map(|problem| {
+                                LintDiagnostic::new(self.id(), self.default_severity(), problem)
+                            }),
+                    );
 
-                        // Validate provided inputs
+                    for (input_name, input_contract) in &template.inputs {
                         if let Some(value) = step_config.inputs.get(input_name) {
                             if let Err(err) = input_contract.validate(input_name, Some(value)) {
                                 diagnostics.push(LintDiagnostic::new(
@@ -78,7 +63,6 @@ impl LintRule for TemplateInputsRule {
                         }
                     }
 
-                    // Check for unknown inputs
                     for input_name in step_config.inputs.keys() {
                         if !template.inputs.contains_key(input_name) {
                             diagnostics.push(LintDiagnostic::new(
@@ -252,7 +236,6 @@ step:
         let rule = TemplateInputsRule::new(registry);
 
         let mut inputs = HashMap::new();
-        // Provide a string instead of boolean
         inputs.insert(
             "bool_input".to_string(),
             serde_yaml::Value::String("not a boolean".to_string()),

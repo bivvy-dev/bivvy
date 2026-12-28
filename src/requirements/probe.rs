@@ -24,7 +24,30 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// The environment that a probe looks at, instead of that of the running process.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeEnvironment {
+    /// All environment variables. `PATH` and `HOME` decide where tools are looked for.
+    pub vars: HashMap<String, String>,
+    /// The folders in which Homebrew may be installed.
+    pub homebrew_prefixes: Vec<PathBuf>,
+}
+
+impl ProbeEnvironment {
+    fn path(&self) -> Vec<PathBuf> {
+        self.vars
+            .get("PATH")
+            .map(|path| std::env::split_paths(path).collect())
+            .unwrap_or_default()
+    }
+
+    fn home(&self) -> PathBuf {
+        PathBuf::from(self.vars.get("HOME").map_or("/", String::as_str))
+    }
+}
 
 /// A version manager detected as installed but not active in the current shell.
 #[derive(Debug, Clone)]
@@ -47,6 +70,10 @@ pub struct EnvironmentProbe {
     augmented_path: Vec<PathBuf>,
     /// Version managers detected as installed but not active.
     inactive_managers: Vec<InactiveManager>,
+    /// Names of all version managers found.
+    found_managers: Vec<String>,
+    /// The environment to use, unless it is that of the running process.
+    environment: Option<ProbeEnvironment>,
 }
 
 /// Definition of a version manager to probe for.
@@ -58,6 +85,13 @@ struct ManagerDef {
     path_subpaths: &'static [&'static str],
     activation: &'static str,
 }
+
+/// Folders in the home folder in which installers put programs.
+const HOME_PROGRAM_FOLDERS: [&str; 2] = [".local/bin", ".cargo/bin"];
+
+/// Folders of a Homebrew prefix with programs. Homebrew doesn't link `postgresql@16`
+/// into `bin`.
+const HOMEBREW_PROGRAM_FOLDERS: [&str; 3] = ["bin", "sbin", "opt/postgresql@16/bin"];
 
 /// Known version manager definitions.
 const MANAGER_DEFS: &[ManagerDef] = &[
@@ -168,7 +202,6 @@ pub fn probe_manager_location<F>(
 where
     F: Fn(&str) -> Result<String, std::env::VarError>,
 {
-    // 1. Check env var first (handles relocatable installs)
     if let Some(var) = env_var {
         if let Ok(val) = env_fn(var) {
             let path = PathBuf::from(val);
@@ -178,7 +211,6 @@ where
         }
     }
 
-    // 2. Fall back to default paths
     for default in default_paths {
         if default.join(binary_subpath).exists() {
             return Some(default.clone());
@@ -209,12 +241,50 @@ impl EnvironmentProbe {
         F: Fn(&str) -> Result<String, std::env::VarError>,
     {
         let home = crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let system_path = parse_system_path();
+        Self::look_around(
+            &home,
+            &parse_system_path(),
+            homebrew_default_prefixes(),
+            env_fn,
+        )
+    }
+
+    /// Probe exactly the given environment and nothing of the running process.
+    pub fn for_environment(environment: ProbeEnvironment) -> Self {
+        let probe = Self::look_around(
+            &environment.home(),
+            &environment.path(),
+            environment.homebrew_prefixes.clone(),
+            |name: &str| {
+                environment
+                    .vars
+                    .get(name)
+                    .cloned()
+                    .ok_or(std::env::VarError::NotPresent)
+            },
+        );
+        Self {
+            environment: Some(environment),
+            ..probe
+        }
+    }
+
+    fn look_around<F>(
+        home: &Path,
+        system_path: &[PathBuf],
+        homebrew_prefixes: Vec<PathBuf>,
+        env_fn: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Result<String, std::env::VarError>,
+    {
         let mut augmented_path = Vec::new();
         let mut inactive_managers = Vec::new();
+        let mut found_managers = Vec::new();
 
         for def in MANAGER_DEFS {
-            if let Some(result) = probe_manager(&home, def, &env_fn, &system_path) {
+            if let Some(result) = probe_manager(home, def, &env_fn, system_path) {
+                found_managers.push(def.name.to_string());
                 for path in &result.path_additions {
                     if !system_path.contains(path) && !augmented_path.contains(path) {
                         augmented_path.push(path.clone());
@@ -230,24 +300,42 @@ impl EnvironmentProbe {
             }
         }
 
-        // Also check Homebrew at known absolute paths (not relative to home)
-        for prefix in homebrew_default_prefixes() {
+        let own_prefix = env_fn("HOMEBREW_PREFIX").ok().map(PathBuf::from);
+        for prefix in own_prefix.into_iter().chain(homebrew_prefixes) {
             let brew = prefix.join("bin/brew");
             if brew.is_file() && is_executable(&brew) {
-                let bin = prefix.join("bin");
-                let sbin = prefix.join("sbin");
-                for dir in [&bin, &sbin] {
-                    if dir.is_dir() && !system_path.contains(dir) && !augmented_path.contains(dir) {
-                        augmented_path.push(dir.clone());
-                    }
+                for subfolder in HOMEBREW_PROGRAM_FOLDERS {
+                    add_folder(prefix.join(subfolder), system_path, &mut augmented_path);
                 }
             }
+        }
+
+        for folder in HOME_PROGRAM_FOLDERS {
+            add_folder(home.join(folder), system_path, &mut augmented_path);
         }
 
         Self {
             augmented_path,
             inactive_managers,
+            found_managers,
+            environment: None,
         }
+    }
+
+    /// Return the PATH of the environment, without what the probe discovered.
+    pub fn system_path(&self) -> Vec<PathBuf> {
+        match &self.environment {
+            Some(environment) => environment.path(),
+            None => parse_system_path(),
+        }
+    }
+
+    /// Return the variables that a command run for this environment needs, unless it
+    /// is the environment of the running process.
+    pub fn variables(&self) -> Option<&HashMap<String, String>> {
+        self.environment
+            .as_ref()
+            .map(|environment| &environment.vars)
     }
 
     /// Get the additional PATH entries discovered by the probe.
@@ -260,19 +348,48 @@ impl EnvironmentProbe {
         &self.inactive_managers
     }
 
+    /// Return whether a version manager is installed, on the PATH or elsewhere.
+    pub fn has_manager(&self, name: &str) -> bool {
+        self.found_managers.iter().any(|found| found == name)
+            || resolve_tool_path(name, &self.full_path()).is_some()
+    }
+
     /// Build a combined PATH: augmented entries prepended to system PATH.
     pub fn full_path(&self) -> Vec<PathBuf> {
-        let system = parse_system_path();
+        let system = self.system_path();
         let mut result = self.augmented_path.clone();
         result.extend(system);
         result
     }
 
-    /// Re-probe the environment after an install may have changed things.
+    /// Probe again after an install, and add what is new to what was found before.
     pub fn refresh(&mut self) {
-        let refreshed = Self::run();
-        self.augmented_path = refreshed.augmented_path;
-        self.inactive_managers = refreshed.inactive_managers;
+        let refreshed = match self.environment.take() {
+            Some(environment) => Self::for_environment(environment),
+            None => Self::run(),
+        };
+        self.environment = refreshed.environment;
+        for folder in refreshed.augmented_path {
+            if !self.augmented_path.contains(&folder) {
+                self.augmented_path.push(folder);
+            }
+        }
+        for manager in refreshed.inactive_managers {
+            if !self
+                .inactive_managers
+                .iter()
+                .any(|known| known.install_path == manager.install_path)
+            {
+                self.inactive_managers.push(manager);
+            }
+        }
+        self.found_managers.extend(refreshed.found_managers);
+    }
+}
+
+fn add_folder(folder: PathBuf, system_path: &[PathBuf], folders: &mut Vec<PathBuf>) {
+    if folder.is_dir() && !system_path.contains(&folder) && !folders.contains(&folder) {
+        folders.push(folder);
     }
 }
 
@@ -293,7 +410,6 @@ fn probe_manager<F>(
 where
     F: Fn(&str) -> Result<String, std::env::VarError>,
 {
-    // 1. Check env var first (handles relocatable installs)
     let install_path = if let Some(var) = def.env_var {
         if let Ok(val) = env_fn(var) {
             let path = PathBuf::from(val);
@@ -309,7 +425,6 @@ where
         None
     };
 
-    // 2. Fall back to default paths relative to home
     let install_path = install_path.or_else(|| {
         for default in def.default_paths {
             let path = home.join(default);
@@ -320,7 +435,6 @@ where
         None
     })?;
 
-    // 3. Compute path additions
     let path_additions: Vec<PathBuf> = def
         .path_subpaths
         .iter()
@@ -328,7 +442,6 @@ where
         .filter(|p| p.is_dir())
         .collect();
 
-    // 4. Check if already on system PATH
     let already_on_path = path_additions.iter().all(|p| system_path.contains(p));
 
     Some(ProbeResult {
@@ -419,7 +532,6 @@ mod tests {
         create_fake_binary(&dir_b.join("ruby"));
 
         let result = resolve_tool_path("ruby", &[dir_a.clone(), dir_b.clone()]);
-        // Should skip non-executable in dir_a and find the one in dir_b
         assert_eq!(result, Some(dir_b.join("ruby")));
     }
 
@@ -452,9 +564,7 @@ mod tests {
         let custom_nvm = temp.path().join("custom-nvm");
         let default_nvm = temp.path().join("default-nvm");
 
-        // Create nvm.sh at the custom location
         create_fake_binary(&custom_nvm.join("nvm.sh"));
-        // Also create at the default location (should NOT be used)
         create_fake_binary(&default_nvm.join("nvm.sh"));
 
         let custom_nvm_str = custom_nvm.to_string_lossy().to_string();
@@ -527,25 +637,20 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let fake_home = temp.path();
 
-        // Create a fake rbenv with bin/ and shims/ dirs
         let rbenv_root = fake_home.join(".rbenv");
         create_fake_binary(&rbenv_root.join("bin/rbenv"));
         fs::create_dir_all(rbenv_root.join("shims")).unwrap();
 
-        // Run probe with env_fn that returns NotPresent for everything
-        // and a home dir pointing to our temp dir.
-        // We can't easily mock home_dir, so test probe_manager directly.
         let system_path: Vec<PathBuf> = vec![];
         let def = ManagerDef {
             name: "rbenv",
-            env_var: None, // Skip env var to test default path
+            env_var: None,
             default_paths: &[],
             binary_subpath: "bin/rbenv",
             path_subpaths: &["bin", "shims"],
             activation: "eval \"$(rbenv init -)\"",
         };
 
-        // Directly test with the install path
         let path_additions: Vec<PathBuf> = def
             .path_subpaths
             .iter()
@@ -595,7 +700,6 @@ mod tests {
             },
         );
 
-        // Env var path doesn't have the binary, falls back to default
         assert_eq!(result, Some(default_path));
     }
 
@@ -604,12 +708,42 @@ mod tests {
         let probe = EnvironmentProbe {
             augmented_path: vec![PathBuf::from("/extra/bin")],
             inactive_managers: vec![],
+            found_managers: vec![],
+            environment: None,
         };
 
         let full = probe.full_path();
         assert_eq!(full[0], PathBuf::from("/extra/bin"));
-        // System PATH entries follow
         assert!(full.len() > 1 || std::env::var_os("PATH").is_none());
+    }
+
+    #[test]
+    fn probe_for_an_environment_ignores_the_running_process() {
+        let temp = TempDir::new().unwrap();
+        let bin = temp.path().join("bin");
+        let home = temp.path().join("home");
+        let prefix = temp.path().join("homebrew");
+        create_fake_binary(&home.join(".rbenv/bin/rbenv"));
+        create_fake_binary(&prefix.join("bin/brew"));
+        let mut probe = EnvironmentProbe::for_environment(ProbeEnvironment {
+            vars: HashMap::from([
+                ("PATH".to_string(), bin.display().to_string()),
+                ("HOME".to_string(), home.display().to_string()),
+            ]),
+            homebrew_prefixes: vec![prefix.clone()],
+        });
+
+        assert_eq!(
+            probe.full_path(),
+            [home.join(".rbenv/bin"), prefix.join("bin"), bin.clone()]
+        );
+        assert_eq!(probe.system_path(), [bin]);
+        assert_eq!(probe.inactive_managers()[0].name, "rbenv");
+
+        create_fake_binary(&home.join(".pyenv/bin/pyenv"));
+        probe.refresh();
+        assert!(probe.full_path().contains(&home.join(".pyenv/bin")));
+        assert_eq!(probe.full_path().len(), 4);
     }
 
     #[test]
@@ -617,6 +751,8 @@ mod tests {
         let probe = EnvironmentProbe {
             augmented_path: vec![],
             inactive_managers: vec![],
+            found_managers: vec![],
+            environment: None,
         };
 
         assert!(probe.augmented_path().is_empty());

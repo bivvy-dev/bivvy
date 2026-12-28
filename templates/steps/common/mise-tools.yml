@@ -10,16 +10,10 @@ step:
   title: "Install tool versions"
   description: "Install language runtimes and tools defined in mise config"
   command: "mise install"
-  checks:
-    - type: execution
-      command: "mise current"
-      validation: success
-    - type: change
-      target: .mise.toml
-      on_change: proceed
-    - type: change
-      target: mise.toml
-      on_change: proceed
+  check:
+    type: execution
+    command: 'mise install --dry-run-code'
+    validation: success
 
 environment_impact:
   modifies_path: true

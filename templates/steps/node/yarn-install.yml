@@ -14,16 +14,24 @@ step:
     - node
   env:
     NODE_ENV: development
+  input_files:
+    - "**/package.json"
+    - "yarn.lock"
+    - ".yarnrc"
+    - ".yarnrc.yml"
+    - ".npmrc"
+    - "!**/node_modules/**"
   checks:
-    - type: execution
-      command: "yarn check --verify-tree"
-      validation: success
+    - type: any
+      checks:
+        - type: presence
+          target: node_modules
+          kind: file
+        - type: presence
+          target: .pnp.cjs
+          kind: file
     - type: change
-      target: yarn.lock
-      on_change: proceed
-    - type: change
-      target: package.json
-      on_change: proceed
+      target: "."
 
 environment_impact:
   path_additions:

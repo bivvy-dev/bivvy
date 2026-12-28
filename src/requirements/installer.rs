@@ -6,10 +6,21 @@
 
 use crate::error::{BivvyError, Result};
 use crate::requirements::checker::GapChecker;
+use crate::requirements::install_command::{template_command, BUILTIN_TEMPLATES};
+use crate::requirements::prerequisite::{PrerequisiteFailure, UnmetRequirement};
+use crate::requirements::registry::Platform;
 use crate::requirements::status::{GapResult, RequirementStatus};
+use crate::requirements::tool_install::{activate_existing, find_installer, InstallDesk};
 use crate::ui::{OutputWriter, Prompt, PromptType, UserInterface};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const SERVICE_CHECKS: u32 = 7;
+const SERVICE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Returns the command of the install template with the given name, if there is one.
+pub type InstallCommandLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Mockable dependencies for the installer.
 ///
@@ -19,79 +30,216 @@ use std::sync::{Arc, Mutex};
 pub struct InstallerContext {
     /// Run a shell command, returning true on success.
     pub run_command: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Run a command from the project's config, with the project's variables, returning
+    /// true on success.
+    pub run_project_command: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Check whether the network is reachable.
     pub check_network: Box<dyn Fn() -> bool + Send + Sync>,
-    /// Prepend a directory to the process PATH.
+    /// Prepend a directory to the PATH of later calls to `run_command`.
     pub prepend_path: Box<dyn Fn(&Path) + Send + Sync>,
+    /// Return the command of a named install template for this platform.
+    pub resolve_install_command: InstallCommandLookup,
+    /// Replace secret values in text that is shown to the user.
+    pub mask_secrets: Box<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 /// Confirm a yes/no prompt, distinguishing UI failures from user "no".
 ///
 /// Returns:
 /// - `Ok(true)` when the user confirms.
-/// - `Ok(false)` when the user declines or the prompt resolves to a
-///   non-boolean (defensive: callers wired Confirm prompts).
+/// - `Ok(false)` when the user declines.
 /// - `Err(BivvyError::ShellError)` when the prompt itself fails (closed
-///   pipe, terminal error, mock returning `Err`). The caller propagates
-///   the error so the workflow aborts with a clear cause instead of
-///   silently treating the fault as a decline.
-fn confirm_prompt(ui: &mut dyn UserInterface, prompt: &Prompt) -> Result<bool> {
+///   pipe, terminal error, mock returning `Err`), so the caller doesn't
+///   mistake the fault for a decline.
+/// - `Err(BivvyError::InvalidAnswer)` when an environment variable answers
+///   with something else than yes or no.
+pub(super) fn confirm_prompt(ui: &mut dyn UserInterface, prompt: &Prompt) -> Result<bool> {
     match ui.prompt(prompt) {
-        Ok(result) => Ok(result.as_bool().unwrap_or(false)),
-        Err(e) => Err(BivvyError::ShellError {
-            message: format!("Prompt '{}' failed: {}", prompt.key, e),
-        }),
+        Ok(result) => result.yes_or_no(&prompt.key),
+        Err(e) => Err(question_failure(&prompt.key, e)),
     }
+}
+
+fn question_failure(key: &str, error: BivvyError) -> BivvyError {
+    match error {
+        BivvyError::InvalidAnswer { .. } => error,
+        _ => BivvyError::ShellError {
+            message: format!("Prompt '{key}' failed: {error}"),
+        },
+    }
+}
+
+/// What came of a step's requirement gaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapsOutcome {
+    /// The step can run.
+    Ready {
+        /// Whether something was installed, activated or started.
+        changed: bool,
+    },
+    /// The step can't run without these.
+    Unmet(Vec<UnmetRequirement>),
 }
 
 /// Handle all requirement gaps for a step.
 ///
-/// Returns `Ok(true)` if the step can proceed, `Ok(false)` if
-/// it should be skipped, or `Err` with `RequirementMissing`.
+/// # Errors
+///
+/// Returns an error if the user could not be asked.
 pub fn handle_gaps(
     gaps: &[GapResult],
     checker: &mut GapChecker<'_>,
     ui: &mut dyn UserInterface,
     interactive: bool,
     ctx: &InstallerContext,
-) -> Result<bool> {
+) -> Result<GapsOutcome> {
     if gaps.is_empty() {
-        return Ok(true);
+        return Ok(GapsOutcome::Ready { changed: false });
     }
 
-    let mut blocking = Vec::new();
+    let mut changed = false;
+    let mut unmet = Vec::new();
 
-    for gap in gaps {
+    for (position, gap) in gaps.iter().enumerate() {
         let outcome = if interactive {
             handle_gap_interactive(gap, checker, ui, ctx)?
         } else {
-            handle_gap_non_interactive(gap, ui)
+            handle_gap_non_interactive(gap, checker, ui, ctx)
         };
 
         match outcome {
-            Outcome::Resolved | Outcome::CanProceed => {}
-            Outcome::Skip { reason } => {
-                ui.warning(&reason);
-                return Ok(false);
-            }
-            Outcome::Blocked { requirement } => {
-                blocking.push(requirement);
+            Outcome::Resolved => changed = true,
+            Outcome::CanProceed => {}
+            Outcome::SystemVersionStays { warning } => ui.warning(&warning),
+            Outcome::Unmet(requirement) => {
+                unmet.push(requirement);
+                if interactive {
+                    let remaining = &gaps[position + 1..];
+                    unmet.extend(
+                        remaining
+                            .iter()
+                            .filter_map(|gap| unmet_whatever_the_answer(gap, checker, ctx)),
+                    );
+                    break;
+                }
             }
         }
     }
 
-    if blocking.is_empty() {
-        Ok(true)
+    Ok(if unmet.is_empty() {
+        GapsOutcome::Ready { changed }
     } else {
-        let names: Vec<&str> = blocking.iter().map(|s| s.as_str()).collect();
-        Err(BivvyError::RequirementMissing {
-            requirement: names.join(", "),
-            message: format!(
-                "Missing requirements: {}. Run 'bivvy lint' for details.",
-                names.join(", ")
-            ),
-        })
+        GapsOutcome::Unmet(unmet)
+    })
+}
+
+/// What came of handling gaps when nothing can be shown to the user.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SilentOutcome {
+    /// Whether the step can run.
+    pub outcome: GapsOutcome,
+    /// What the user should know, for a caller that can show or log it.
+    pub warnings: Vec<String>,
+}
+
+/// Handle all requirement gaps for a step without asking or showing anything.
+///
+/// Tools of inactive version managers are activated, because that installs nothing.
+pub fn handle_gaps_silently(
+    gaps: &[GapResult],
+    checker: &mut GapChecker<'_>,
+    ctx: &InstallerContext,
+) -> SilentOutcome {
+    let mut changed = false;
+    let mut warnings = Vec::new();
+    let mut unmet = Vec::new();
+    for gap in gaps {
+        match activate_or_describe(gap, checker, ctx) {
+            Outcome::Resolved => changed = true,
+            Outcome::CanProceed => {}
+            Outcome::SystemVersionStays { warning } => warnings.push(warning),
+            Outcome::Unmet(requirement) => unmet.push(requirement),
+        }
     }
+    let outcome = if unmet.is_empty() {
+        GapsOutcome::Ready { changed }
+    } else {
+        GapsOutcome::Unmet(unmet)
+    };
+    SilentOutcome { outcome, warnings }
+}
+
+/// Return what is wrong with a gap when nobody can be asked about it, or `None` when
+/// the step can run anyway.
+pub fn unmet_without_asking(
+    gap: &GapResult,
+    checker: &GapChecker<'_>,
+    ctx: &InstallerContext,
+) -> Option<UnmetRequirement> {
+    let (failure, hint) = match &gap.status {
+        RequirementStatus::Satisfied | RequirementStatus::SystemOnly { .. } => return None,
+        RequirementStatus::Inactive {
+            manager,
+            activation_hint,
+            ..
+        } => (
+            PrerequisiteFailure::NotActivated,
+            Some(format!("Activate {manager}: {activation_hint}")),
+        ),
+        RequirementStatus::ServiceDown { start_hint, .. } => (
+            PrerequisiteFailure::ServiceNotRunning,
+            Some(start_hint.clone()),
+        ),
+        RequirementStatus::Missing {
+            install_template,
+            install_hint,
+        } => match find_installer(
+            &gap.requirement,
+            install_template.as_deref(),
+            install_hint.as_deref(),
+            checker,
+            ctx,
+        ) {
+            Ok(_) => (
+                PrerequisiteFailure::MissingNonInteractive,
+                install_hint.clone(),
+            ),
+            Err(no_installer) => (PrerequisiteFailure::NoInstaller, no_installer.hint),
+        },
+        RequirementStatus::NoAccess { hint } => {
+            (PrerequisiteFailure::NotActivated, Some(hint.clone()))
+        }
+        RequirementStatus::Unknown => (
+            PrerequisiteFailure::NoInstaller,
+            Some(format!(
+                "Define {} under 'requirements' in the config, or correct its name in 'requires'",
+                gap.requirement
+            )),
+        ),
+    };
+    Some(UnmetRequirement {
+        requirement: gap.requirement.clone(),
+        failure,
+        hint,
+    })
+}
+
+fn unmet_whatever_the_answer(
+    gap: &GapResult,
+    checker: &GapChecker<'_>,
+    ctx: &InstallerContext,
+) -> Option<UnmetRequirement> {
+    let has_no_question = match &gap.status {
+        RequirementStatus::Unknown
+        | RequirementStatus::NoAccess { .. }
+        | RequirementStatus::Missing { .. } => true,
+        RequirementStatus::ServiceDown { start_command, .. } => start_command.is_none(),
+        _ => false,
+    };
+    has_no_question
+        .then(|| unmet_without_asking(gap, checker, ctx))
+        .flatten()
+        .filter(|unmet| unmet.failure != PrerequisiteFailure::MissingNonInteractive)
 }
 
 /// Accumulated PATH additions, shared between `prepend_path` and `run_command`
@@ -108,32 +256,14 @@ type PathAdditions = Arc<Mutex<Vec<std::path::PathBuf>>>;
 /// Each call returns an independent context with its own additions list;
 /// no state leaks across calls.
 pub fn default_context() -> InstallerContext {
-    let additions: PathAdditions = Arc::new(Mutex::new(Vec::new()));
-
-    let run_additions = additions.clone();
-    let prepend_additions = additions;
+    let additions = PathAdditions::default();
+    let project_additions = Arc::clone(&additions);
+    let prepend_additions = Arc::clone(&additions);
 
     InstallerContext {
-        run_command: Box::new(move |cmd: &str| {
-            let mut command = std::process::Command::new("sh");
-            command.arg("-c").arg(cmd);
-
-            // Build PATH with accumulated additions prepended.
-            // Recover from a poisoned mutex so a previous panic does not
-            // permanently break the installer for the rest of the run.
-            let extras = run_additions.lock().unwrap_or_else(|e| e.into_inner());
-            if !extras.is_empty() {
-                let current = std::env::var("PATH").unwrap_or_default();
-                let prefix = extras
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join(":");
-                let new_path = format!("{}:{}", prefix, current);
-                command.env("PATH", new_path);
-            }
-
-            command.status().is_ok_and(|s| s.success())
+        run_command: Box::new(move |command| run_with_additions(command, &additions)),
+        run_project_command: Box::new(move |command| {
+            run_with_additions(command, &project_additions)
         }),
         check_network: Box::new(|| {
             use std::net::TcpStream;
@@ -151,15 +281,46 @@ pub fn default_context() -> InstallerContext {
                 extras.push(path);
             }
         }),
+        resolve_install_command: Box::new(|template| {
+            BUILTIN_TEMPLATES
+                .as_ref()
+                .and_then(|templates| template_command(templates, template, Platform::current()))
+        }),
+        mask_secrets: Box::new(str::to_string),
     }
+}
+
+fn run_with_additions(command: &str, additions: &PathAdditions) -> bool {
+    let additions = additions.lock().unwrap_or_else(|e| e.into_inner());
+    let own_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = additions
+        .iter()
+        .cloned()
+        .chain(std::env::split_paths(&own_path));
+    let Ok(path) = std::env::join_paths(path) else {
+        return false;
+    };
+    std::process::Command::new("sh")
+        .args(["-c", command])
+        .env("PATH", path)
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Resolved,
     CanProceed,
-    Skip { reason: String },
-    Blocked { requirement: String },
+    SystemVersionStays { warning: String },
+    Unmet(UnmetRequirement),
+}
+
+fn unmet(requirement: &str, failure: PrerequisiteFailure, hint: Option<&str>) -> Outcome {
+    Outcome::Unmet(UnmetRequirement {
+        requirement: requirement.to_string(),
+        failure,
+        hint: hint.map(str::to_string),
+    })
 }
 
 fn handle_gap_interactive(
@@ -169,12 +330,10 @@ fn handle_gap_interactive(
     ctx: &InstallerContext,
 ) -> Result<Outcome> {
     Ok(match &gap.status {
-        RequirementStatus::Satisfied => Outcome::Resolved,
-        RequirementStatus::Inactive {
-            binary_path,
-            activation_hint,
-            ..
-        } => handle_inactive(&gap.requirement, binary_path, activation_hint, checker, ctx),
+        RequirementStatus::Satisfied => Outcome::CanProceed,
+        RequirementStatus::Inactive { binary_path, .. } => {
+            handle_inactive(gap, binary_path, checker, ctx)
+        }
         RequirementStatus::ServiceDown {
             start_command,
             start_hint,
@@ -190,80 +349,133 @@ fn handle_gap_interactive(
         RequirementStatus::Missing {
             install_template,
             install_hint,
-        } => handle_missing(
-            &gap.requirement,
-            install_template.as_deref(),
-            install_hint.as_deref(),
-            checker,
-            ui,
-            ctx,
-        )?,
+        } => InstallDesk { checker, ui, ctx }
+            .provide(
+                &gap.requirement,
+                install_template.as_deref(),
+                install_hint.as_deref(),
+            )?
+            .map_or(Outcome::Resolved, Outcome::Unmet),
         RequirementStatus::SystemOnly {
+            path,
             warning,
             install_template,
-            ..
-        } => handle_system_only(
-            &gap.requirement,
-            warning,
-            install_template.as_deref(),
-            checker,
-            ui,
-            ctx,
-        )?,
-        RequirementStatus::Unknown => Outcome::Blocked {
-            requirement: gap.requirement.clone(),
-        },
+        } => {
+            ui.warning(warning);
+            let is_replaced = InstallDesk { checker, ui, ctx }.replace_system_version(
+                &gap.requirement,
+                install_template.as_deref(),
+                path,
+            )?;
+            if is_replaced {
+                Outcome::Resolved
+            } else {
+                Outcome::CanProceed
+            }
+        }
+        RequirementStatus::Unknown | RequirementStatus::NoAccess { .. } => {
+            without_asking(gap, checker, ctx)
+        }
     })
 }
 
-fn handle_gap_non_interactive(gap: &GapResult, ui: &mut dyn OutputWriter) -> Outcome {
-    match &gap.status {
-        RequirementStatus::Satisfied => Outcome::Resolved,
-        RequirementStatus::SystemOnly { warning, .. } => {
-            ui.warning(warning);
-            Outcome::CanProceed
-        }
-        RequirementStatus::Inactive {
-            manager,
-            activation_hint,
-            ..
-        } => {
-            ui.warning(&format!(
-                "'{}' found via {} but not activated. {}",
-                gap.requirement, manager, activation_hint
-            ));
-            Outcome::Blocked {
-                requirement: gap.requirement.clone(),
-            }
-        }
-        RequirementStatus::ServiceDown { .. }
-        | RequirementStatus::Missing { .. }
-        | RequirementStatus::Unknown => Outcome::Blocked {
-            requirement: gap.requirement.clone(),
-        },
-    }
+fn without_asking(gap: &GapResult, checker: &GapChecker<'_>, ctx: &InstallerContext) -> Outcome {
+    unmet_without_asking(gap, checker, ctx).map_or(Outcome::CanProceed, Outcome::Unmet)
 }
 
-// 6A: Inactive — PATH activation
-fn handle_inactive(
-    requirement: &str,
-    binary_path: &Path,
-    activation_hint: &str,
+fn handle_gap_non_interactive(
+    gap: &GapResult,
+    checker: &mut GapChecker<'_>,
+    ui: &mut dyn OutputWriter,
+    ctx: &InstallerContext,
+) -> Outcome {
+    if let RequirementStatus::SystemOnly { warning, .. } = &gap.status {
+        ui.warning(warning);
+    }
+    activate_or_describe(gap, checker, ctx)
+}
+
+fn activate_or_describe(
+    gap: &GapResult,
     checker: &mut GapChecker<'_>,
     ctx: &InstallerContext,
 ) -> Outcome {
-    if let Some(parent) = binary_path.parent() {
-        (ctx.prepend_path)(parent);
-        checker.invalidate(requirement);
-        Outcome::Resolved
-    } else {
-        Outcome::Skip {
-            reason: format!("'{}' activation failed. {}", requirement, activation_hint),
+    match &gap.status {
+        RequirementStatus::Inactive { binary_path, .. } => {
+            handle_inactive(gap, binary_path, checker, ctx)
         }
+        RequirementStatus::Missing {
+            install_template, ..
+        } if activate_existing(&gap.requirement, install_template.as_deref(), checker, ctx) => {
+            Outcome::Resolved
+        }
+        _ => without_asking(gap, checker, ctx),
     }
 }
 
-// 6B: ServiceDown — offer to start
+fn handle_inactive(
+    gap: &GapResult,
+    binary_path: &Path,
+    checker: &mut GapChecker<'_>,
+    ctx: &InstallerContext,
+) -> Outcome {
+    let Some(folder) = binary_path.parent() else {
+        return without_asking(gap, checker, ctx);
+    };
+    activate(&gap.requirement, folder, checker, ctx);
+    match checker.check_one(&gap.requirement) {
+        RequirementStatus::SystemOnly { path, .. } => Outcome::SystemVersionStays {
+            warning: format!(
+                "{} from {} could not be activated. Using the system version at {}.",
+                gap.requirement,
+                folder.display(),
+                path.display()
+            ),
+        },
+        status if status.can_proceed() => Outcome::Resolved,
+        _ => without_asking(gap, checker, ctx),
+    }
+}
+
+pub(super) fn activate(
+    requirement: &str,
+    folder: &Path,
+    checker: &mut GapChecker<'_>,
+    ctx: &InstallerContext,
+) {
+    (ctx.prepend_path)(folder);
+    checker.activate(requirement, folder);
+}
+
+/// Check a requirement again, activate it if that is all it needs, and return whether
+/// steps can use it.
+pub(super) fn is_usable_now(
+    requirement: &str,
+    checker: &mut GapChecker<'_>,
+    ctx: &InstallerContext,
+) -> bool {
+    checker.invalidate(requirement);
+    let status = checker.check_one(requirement);
+    if let RequirementStatus::Inactive { binary_path, .. } = &status {
+        if let Some(folder) = binary_path.parent() {
+            activate(requirement, folder, checker, ctx);
+            return checker.check_one(requirement).can_proceed();
+        }
+    }
+    status.can_proceed()
+}
+
+/// Return whether a service that was just started can be reached, giving it time to start.
+fn is_reachable_soon(requirement: &str, checker: &mut GapChecker<'_>) -> bool {
+    (0..SERVICE_CHECKS).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(SERVICE_CHECK_INTERVAL);
+        }
+        checker.invalidate(requirement);
+        checker.check_one(requirement).can_proceed()
+    })
+}
+
 fn handle_service_down(
     requirement: &str,
     start_command: Option<&str>,
@@ -272,10 +484,15 @@ fn handle_service_down(
     ui: &mut dyn UserInterface,
     ctx: &InstallerContext,
 ) -> Result<Outcome> {
+    let not_running = || {
+        unmet(
+            requirement,
+            PrerequisiteFailure::ServiceNotRunning,
+            Some(start_hint),
+        )
+    };
     let Some(cmd) = start_command else {
-        return Ok(Outcome::Skip {
-            reason: format!("Service '{}' is not running. {}", requirement, start_hint),
-        });
+        return Ok(not_running());
     };
 
     let prompt = Prompt {
@@ -286,178 +503,54 @@ fn handle_service_down(
     };
 
     if !confirm_prompt(ui, &prompt)? {
-        return Ok(Outcome::Skip {
-            reason: format!("Service '{}' is not running. {}", requirement, start_hint),
-        });
+        return Ok(not_running());
     }
 
-    Ok(if (ctx.run_command)(cmd) {
-        checker.invalidate(requirement);
+    let is_running = (ctx.run_command)(cmd) && is_reachable_soon(requirement, checker);
+    Ok(if is_running {
         Outcome::Resolved
     } else {
-        Outcome::Skip {
-            reason: format!("Failed to start '{}'. {}", requirement, start_hint),
-        }
-    })
-}
-
-// 6C: Missing — install offer
-fn handle_missing(
-    requirement: &str,
-    install_template: Option<&str>,
-    install_hint: Option<&str>,
-    checker: &mut GapChecker<'_>,
-    ui: &mut dyn UserInterface,
-    ctx: &InstallerContext,
-) -> Result<Outcome> {
-    let hint = install_hint.unwrap_or("Install manually");
-
-    if install_template.is_none() {
-        return Ok(Outcome::Skip {
-            reason: format!("Missing requirement '{}'. {}", requirement, hint),
-        });
-    }
-
-    if !(ctx.check_network)() {
-        return Ok(Outcome::Skip {
-            reason: format!(
-                "Installation of '{}' requires network access, which isn't available.",
-                requirement
-            ),
-        });
-    }
-
-    match checker.resolve_install_deps(requirement) {
-        Ok(deps) => {
-            for dep in &deps {
-                if dep == requirement {
-                    continue;
-                }
-                let dep_status = checker.check_one(dep);
-                if dep_status.is_satisfied() || dep_status.can_proceed() {
-                    continue;
-                }
-                let dep_prompt = Prompt {
-                    key: format!("install_{}", dep),
-                    question: format!("Install dependency '{}'?", dep),
-                    prompt_type: PromptType::Confirm,
-                    default: Some("yes".to_string()),
-                };
-                if !confirm_prompt(ui, &dep_prompt)? {
-                    return Ok(Outcome::Skip {
-                        reason: format!(
-                            "Dependency '{}' for '{}' not installed.",
-                            dep, requirement
-                        ),
-                    });
-                }
-                checker.invalidate(dep);
-            }
-        }
-        Err(e) => {
-            ui.warning(&format!(
-                "Could not resolve dependencies for '{}': {}",
-                requirement, e
-            ));
-        }
-    }
-
-    let prompt = Prompt {
-        key: format!("install_{}", requirement),
-        question: format!("Install {}?", requirement),
-        prompt_type: PromptType::Confirm,
-        default: Some("yes".to_string()),
-    };
-
-    if !confirm_prompt(ui, &prompt)? {
-        return Ok(Outcome::Skip {
-            reason: format!("Missing requirement '{}'. {}", requirement, hint),
-        });
-    }
-
-    let install_success = if let Some(hint_cmd) = install_hint {
-        (ctx.run_command)(hint_cmd)
-    } else {
-        false
-    };
-
-    if !install_success {
-        return Ok(Outcome::Skip {
-            reason: format!(
-                "Installation of '{}' failed. Check output above.",
-                requirement
-            ),
-        });
-    }
-
-    // Install exited 0 — invalidate cache and verify the tool is now on PATH
-    checker.invalidate(requirement);
-    let status = checker.check_one(requirement);
-
-    Ok(if status.is_satisfied() {
-        Outcome::Resolved
-    } else {
-        Outcome::Skip {
-            reason: format!(
-                "Installed '{}' (exit 0) but not found on PATH. May need shell restart.",
-                requirement
-            ),
-        }
-    })
-}
-
-// 6D: SystemOnly — warn + optional managed install
-fn handle_system_only(
-    requirement: &str,
-    warning: &str,
-    install_template: Option<&str>,
-    checker: &mut GapChecker<'_>,
-    ui: &mut dyn UserInterface,
-    ctx: &InstallerContext,
-) -> Result<Outcome> {
-    ui.warning(warning);
-
-    if install_template.is_none() {
-        return Ok(Outcome::CanProceed);
-    }
-
-    let prompt = Prompt {
-        key: format!("managed_install_{}", requirement),
-        question: format!("Install a managed version of {}?", requirement),
-        prompt_type: PromptType::Confirm,
-        default: Some("no".to_string()),
-    };
-
-    if !confirm_prompt(ui, &prompt)? {
-        return Ok(Outcome::CanProceed);
-    }
-
-    let result = handle_missing(requirement, install_template, None, checker, ui, ctx)?;
-    Ok(match result {
-        Outcome::Resolved => Outcome::Resolved,
-        _ => Outcome::CanProceed,
+        not_running()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::requirements::probe::EnvironmentProbe;
-    use crate::requirements::registry::RequirementRegistry;
+    use crate::requirements::probe::{EnvironmentProbe, ProbeEnvironment};
+    use crate::requirements::registry::{Requirement, RequirementCheck, RequirementRegistry};
     use crate::requirements::status::RequirementStatus;
     use crate::ui::MockUI;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
+    /// Return the built-in requirements, with mise as available on every machine.
+    fn registry_with_mise() -> RequirementRegistry {
+        RequirementRegistry::new().with_custom(
+            &serde_yaml::from_str("mise: {check: {type: file_exists, path: .}}").unwrap(),
+        )
+    }
+
     fn make_probe() -> EnvironmentProbe {
-        EnvironmentProbe::run_with_env(|_| Err(std::env::VarError::NotPresent))
+        EnvironmentProbe::for_environment(ProbeEnvironment::default())
+    }
+
+    fn blocked_by(requirement: &str, failure: PrerequisiteFailure, hint: &str) -> GapsOutcome {
+        GapsOutcome::Unmet(vec![UnmetRequirement {
+            requirement: requirement.to_string(),
+            failure,
+            hint: Some(hint.to_string()),
+        }])
     }
 
     fn stub_ctx(command_succeeds: bool, network_ok: bool) -> InstallerContext {
         InstallerContext {
             run_command: Box::new(move |_| command_succeeds),
+            run_project_command: Box::new(move |_| command_succeeds),
             check_network: Box::new(move || network_ok),
             prepend_path: Box::new(|_| {}),
+            resolve_install_command: Box::new(|template| Some(format!("run {template}"))),
+            mask_secrets: Box::new(str::to_string),
         }
     }
 
@@ -469,104 +562,330 @@ mod tests {
         GapChecker::new(registry, probe, temp.path())
     }
 
-    // --- 6A: Inactive tests ---
-
     #[test]
     fn inactive_prepends_path_and_resolves() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        let ctx = InstallerContext {
-            run_command: Box::new(|_| true),
-            check_network: Box::new(|| true),
-            prepend_path: Box::new(|_| {}),
-        };
+        for interactive in [false, true] {
+            let temp = TempDir::new().unwrap();
+            std::fs::write(temp.path().join("tool"), "").unwrap();
+            let registry = RequirementRegistry::new().with_custom(
+                &serde_yaml::from_str("tool: {check: {type: file_exists, path: tool}}").unwrap(),
+            );
+            let probe = make_probe();
+            let mut checker = make_checker(&registry, &probe, &temp);
+            let mut ui = MockUI::new();
+            ui.set_interactive(true);
+            let prepended = Arc::new(Mutex::new(Vec::new()));
+            let noted = Arc::clone(&prepended);
+            let ctx = InstallerContext {
+                run_command: Box::new(|_| true),
+                check_network: Box::new(|| true),
+                prepend_path: Box::new(move |dir| noted.lock().unwrap().push(dir.to_path_buf())),
+                ..stub_ctx(true, true)
+            };
 
-        let gaps = vec![GapResult {
+            let gaps = vec![GapResult {
+                requirement: "tool".to_string(),
+                status: RequirementStatus::Inactive {
+                    manager: "rbenv".to_string(),
+                    binary_path: PathBuf::from("/home/user/.rbenv/versions/3.2/bin/tool"),
+                    activation_hint: "eval \"$(rbenv init -)\"".to_string(),
+                },
+            }];
+
+            let result = handle_gaps(&gaps, &mut checker, &mut ui, interactive, &ctx);
+            assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: true });
+            assert_eq!(
+                *prepended.lock().unwrap(),
+                [PathBuf::from("/home/user/.rbenv/versions/3.2/bin")]
+            );
+            assert!(checker.check_one("tool").is_satisfied());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_that_leaves_the_system_version_in_use_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let system = temp.path().join("usr/bin/ruby");
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, "").unwrap();
+        std::fs::set_permissions(&system, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = system.parent().unwrap().display().to_string();
+        let probe = EnvironmentProbe::for_environment(ProbeEnvironment {
+            vars: [("PATH".to_string(), path)].into(),
+            homebrew_prefixes: Vec::new(),
+        });
+        let registry = RequirementRegistry::new();
+        let mut checker = make_checker(&registry, &probe, &temp);
+        let gaps = [GapResult {
             requirement: "ruby".to_string(),
             status: RequirementStatus::Inactive {
                 manager: "rbenv".to_string(),
-                binary_path: PathBuf::from("/home/user/.rbenv/versions/3.2/bin/ruby"),
-                activation_hint: "eval \"$(rbenv init -)\"".to_string(),
+                binary_path: PathBuf::from("/nonexistent/rbenv/ruby"),
+                activation_hint: "rbenv init".to_string(),
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
-        assert!(!checker.cache_contains("ruby"));
+        let expected = format!(
+            "ruby from /nonexistent/rbenv could not be activated. Using the system version at {}.",
+            system.display()
+        );
+
+        let silent = handle_gaps_silently(&gaps, &mut checker, &stub_ctx(true, true));
+        assert_eq!(silent.outcome, GapsOutcome::Ready { changed: false });
+        assert_eq!(silent.warnings, [expected.as_str()]);
+
+        for interactive in [false, true] {
+            let mut ui = MockUI::new();
+            let ctx = stub_ctx(true, true);
+            let outcome = handle_gaps(&gaps, &mut checker, &mut ui, interactive, &ctx);
+
+            assert_eq!(outcome.unwrap(), GapsOutcome::Ready { changed: false });
+            assert_eq!(ui.warnings(), [expected.as_str()], "{interactive}");
+        }
     }
 
     #[test]
-    fn inactive_with_no_parent_skips() {
+    fn inactive_tool_without_a_folder_is_not_activated() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
-        let ctx = stub_ctx(true, true);
-
-        let outcome = handle_inactive("tool", Path::new(""), "activate it", &mut checker, &ctx);
-        assert!(matches!(outcome, Outcome::Skip { .. }));
-    }
-
-    // --- 6B: ServiceDown tests ---
-
-    #[test]
-    fn service_down_offers_to_start() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        ui.set_prompt_response("start_postgres", "yes");
-        let ctx = stub_ctx(true, true);
-
-        let gaps = vec![GapResult {
-            requirement: "postgres".to_string(),
-            status: RequirementStatus::ServiceDown {
-                binary_present: true,
-                install_template: None,
-                start_command: Some("brew services start postgresql@16".to_string()),
-                start_hint: "Start PostgreSQL manually".to_string(),
+        let gaps = [GapResult {
+            requirement: "tool".to_string(),
+            status: RequirementStatus::Inactive {
+                manager: "rbenv".to_string(),
+                binary_path: PathBuf::new(),
+                activation_hint: "rbenv init".to_string(),
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
-        assert!(ui.prompts_shown().contains(&"start_postgres".to_string()));
+        let outcome = handle_gaps(
+            &gaps,
+            &mut checker,
+            &mut MockUI::new(),
+            true,
+            &stub_ctx(true, true),
+        );
+
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "tool",
+                PrerequisiteFailure::NotActivated,
+                "Activate rbenv: rbenv init"
+            )
+        );
     }
 
     #[test]
-    fn service_down_start_success_invalidates_cache() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        ui.set_prompt_response("start_redis", "yes");
-        let ctx = stub_ctx(true, true);
+    fn invalid_answer_is_reported_as_it_is() {
+        let invalid = BivvyError::InvalidAnswer {
+            variable: "INSTALL_RUBY".to_string(),
+        };
 
-        let gaps = vec![GapResult {
+        assert!(matches!(
+            question_failure("install_ruby", invalid),
+            BivvyError::InvalidAnswer { variable } if variable == "INSTALL_RUBY"
+        ));
+    }
+    fn stopped_redis() -> GapResult {
+        GapResult {
             requirement: "redis".to_string(),
             status: RequirementStatus::ServiceDown {
                 binary_present: true,
                 install_template: None,
-                start_command: Some("brew services start redis".to_string()),
-                start_hint: "Start Redis manually".to_string(),
+                start_command: Some("redis-server".to_string()),
+                start_hint: "Start redis".to_string(),
             },
-        }];
+        }
+    }
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
-        assert!(!checker.cache_contains("redis"));
+    fn redis_that_runs_while_a_file_exists(temp: &TempDir) -> RequirementRegistry {
+        let config = format!(
+            "redis: {{check: {{type: service_reachable, command: \"test -f '{}'\"}}}}",
+            temp.path().join("running").display()
+        );
+        RequirementRegistry::new().with_custom(&serde_yaml::from_str(&config).unwrap())
+    }
+
+    fn ctx_starting(start: impl Fn() -> bool + Send + Sync + 'static) -> InstallerContext {
+        InstallerContext {
+            run_command: Box::new(move |_| start()),
+            ..stub_ctx(true, true)
+        }
     }
 
     #[test]
-    fn service_down_start_failure_skips() {
+    fn started_service_is_checked_again() {
+        let temp = TempDir::new().unwrap();
+        let registry = redis_that_runs_while_a_file_exists(&temp);
+        let probe = EnvironmentProbe::run_with_env(|_| Err(std::env::VarError::NotPresent));
+        let mut checker = make_checker(&registry, &probe, &temp);
+        checker.seed_cache("ruby", RequirementStatus::Satisfied);
+        checker.seed_cache("redis", stopped_redis().status);
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+        let running = temp.path().join("running");
+        let ctx = ctx_starting(move || {
+            let running = running.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                std::fs::write(running, "").unwrap();
+            });
+            true
+        });
+
+        let outcome = handle_gaps(&[stopped_redis()], &mut checker, &mut ui, true, &ctx);
+
+        assert_eq!(outcome.unwrap(), GapsOutcome::Ready { changed: true });
+        assert_eq!(ui.prompts_shown(), ["start_redis"]);
+        assert!(checker.check_one("redis").is_satisfied());
+        assert!(checker.cache_contains("ruby"));
+    }
+
+    #[test]
+    fn service_that_is_still_down_after_the_start_is_not_running() {
+        let temp = TempDir::new().unwrap();
+        let registry = redis_that_runs_while_a_file_exists(&temp);
+        let probe = make_probe();
+        let mut checker = make_checker(&registry, &probe, &temp);
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+
+        let outcome = handle_gaps(
+            &[stopped_redis()],
+            &mut checker,
+            &mut ui,
+            true,
+            &ctx_starting(|| true),
+        );
+
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "redis",
+                PrerequisiteFailure::ServiceNotRunning,
+                "Start redis"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    fn add_program(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn managed_tool(
+        name: &str,
+        depends_on: &[&str],
+        system_folder: &Path,
+    ) -> (String, Requirement) {
+        let requirement = Requirement {
+            name: name.to_string(),
+            checks: vec![RequirementCheck::ManagedCommand {
+                command: name.to_string(),
+                managed_path_patterns: vec!["rbenv/".to_string()],
+                system_path_patterns: vec![system_folder.display().to_string()],
+                version_file: None,
+            }],
+            install_template: Some("install".to_string()),
+            install_hint: Some("install it".to_string()),
+            depends_on: depends_on.iter().map(ToString::to_string).collect(),
+            install_requires: None,
+        };
+        (name.to_string(), requirement)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn installed_tool_is_usable_from_a_system_folder_or_an_inactive_manager() {
+        for folder in ["system", "rbenv/shims"] {
+            let temp = TempDir::new().unwrap();
+            add_program(&temp.path().join("rbenv/bin/rbenv"));
+            std::fs::create_dir_all(temp.path().join("rbenv/shims")).unwrap();
+            let system = temp.path().join("system");
+            let mut registry = RequirementRegistry::new();
+            let (name, tool) = managed_tool("bivvy-tool", &[], &system);
+            registry.insert(name, tool);
+            let root = temp.path().join("rbenv").display().to_string();
+            let probe = EnvironmentProbe::run_with_env(|name| match name {
+                "RBENV_ROOT" => Ok(root.clone()),
+                _ => Err(std::env::VarError::NotPresent),
+            });
+            let mut checker =
+                make_checker(&registry, &probe, &temp).with_search_path(system.to_str());
+            let gaps = [GapResult {
+                requirement: "bivvy-tool".to_string(),
+                status: checker.check_one("bivvy-tool"),
+            }];
+            let mut ui = MockUI::new();
+            ui.set_interactive(true);
+            let installed = temp.path().join(folder).join("bivvy-tool");
+            let ctx = ctx_starting(move || {
+                add_program(&installed);
+                true
+            });
+
+            let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+
+            assert_eq!(
+                outcome.unwrap(),
+                GapsOutcome::Ready { changed: true },
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn inactive_dependency_is_activated_without_a_question() {
+        let temp = TempDir::new().unwrap();
+        add_program(&temp.path().join("rbenv/bin/rbenv"));
+        add_program(&temp.path().join("rbenv/shims/bivvy-base"));
+        let system = temp.path().join("system");
+        let mut registry = RequirementRegistry::new();
+        for (name, tool) in [
+            managed_tool("bivvy-base", &[], &system),
+            managed_tool("bivvy-tool", &["bivvy-base"], &system),
+        ] {
+            registry.insert(name, tool);
+        }
+        let root = temp.path().join("rbenv").display().to_string();
+        let probe = EnvironmentProbe::run_with_env(|name| match name {
+            "RBENV_ROOT" => Ok(root.clone()),
+            _ => Err(std::env::VarError::NotPresent),
+        });
+        let mut checker = make_checker(&registry, &probe, &temp).with_search_path(system.to_str());
+        let gaps = [GapResult {
+            requirement: "bivvy-tool".to_string(),
+            status: checker.check_one("bivvy-tool"),
+        }];
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+        let installed = temp.path().join("system/bivvy-tool");
+        let ctx = ctx_starting(move || {
+            add_program(&installed);
+            true
+        });
+
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+
+        assert_eq!(outcome.unwrap(), GapsOutcome::Ready { changed: true });
+        assert_eq!(ui.prompts_shown(), ["install_bivvy-tool"]);
+        assert_eq!(
+            checker.activated_folders(),
+            [temp.path().join("rbenv/shims")]
+        );
+    }
+    #[test]
+    fn service_that_fails_to_start_is_not_running() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
@@ -586,13 +905,20 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("Failed to start"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "postgres",
+                PrerequisiteFailure::ServiceNotRunning,
+                "Start PostgreSQL manually"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
-    fn service_down_no_start_command_skips() {
+    fn service_without_a_start_command_is_not_running() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
@@ -611,13 +937,20 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("not running"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "postgres",
+                PrerequisiteFailure::ServiceNotRunning,
+                "Install and start PostgreSQL"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
-    fn service_down_decline_skips() {
+    fn service_the_user_does_not_start_is_not_running() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
@@ -637,15 +970,21 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "postgres",
+                PrerequisiteFailure::ServiceNotRunning,
+                "Start PostgreSQL manually"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
-
-    // --- 6C: Missing tests ---
 
     #[test]
     fn missing_prompts_install() {
-        let registry = RequirementRegistry::new();
+        let registry = registry_with_mise();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
@@ -668,8 +1007,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_skips_on_decline() {
-        let registry = RequirementRegistry::new();
+    fn missing_reports_a_declined_install() {
+        let registry = registry_with_mise();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
@@ -687,13 +1026,20 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("Missing requirement"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "ruby",
+                PrerequisiteFailure::Declined,
+                "Install Ruby via mise"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
-    fn missing_no_network_skips() {
+    fn missing_reports_no_network() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
@@ -710,14 +1056,21 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("network access"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "ruby",
+                PrerequisiteFailure::NoNetwork,
+                "Install Ruby via mise"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
-    fn missing_install_failure() {
-        let registry = RequirementRegistry::new();
+    fn missing_reports_a_failed_install() {
+        let registry = registry_with_mise();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
@@ -735,13 +1088,20 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("failed"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "ruby",
+                PrerequisiteFailure::InstallFailed,
+                "Install Ruby via mise"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
-    fn missing_no_template_shows_hint() {
+    fn missing_without_template_reports_no_installer() {
         let registry = RequirementRegistry::new();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
@@ -758,12 +1118,17 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap());
-        assert!(ui.has_warning("Download from company intranet"));
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "custom-tool",
+                PrerequisiteFailure::NoInstaller,
+                "Download from company intranet"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
-
-    // --- 6D: SystemOnly tests ---
 
     #[test]
     fn system_only_warns_and_proceeds() {
@@ -785,7 +1150,7 @@ mod tests {
         }];
 
         let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
         assert!(ui.has_warning("System Ruby"));
     }
 
@@ -810,87 +1175,11 @@ mod tests {
         }];
 
         let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
         assert!(ui
             .prompts_shown()
             .contains(&"managed_install_ruby".to_string()));
     }
-
-    // --- 6E: Cache invalidation tests ---
-
-    #[test]
-    fn cache_invalidated_after_service_start() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        checker.seed_cache(
-            "redis",
-            RequirementStatus::ServiceDown {
-                binary_present: true,
-                install_template: None,
-                start_command: Some("redis-server".to_string()),
-                start_hint: "Start redis".to_string(),
-            },
-        );
-
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        ui.set_prompt_response("start_redis", "yes");
-        let ctx = stub_ctx(true, true);
-
-        let gap = GapResult {
-            requirement: "redis".to_string(),
-            status: RequirementStatus::ServiceDown {
-                binary_present: true,
-                install_template: None,
-                start_command: Some("redis-server".to_string()),
-                start_hint: "Start redis".to_string(),
-            },
-        };
-
-        let _ = handle_gap_interactive(&gap, &mut checker, &mut ui, &ctx);
-        assert!(!checker.cache_contains("redis"));
-    }
-
-    #[test]
-    fn cache_not_invalidated_for_unrelated_requirement() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        checker.seed_cache("ruby", RequirementStatus::Satisfied);
-        checker.seed_cache(
-            "redis",
-            RequirementStatus::ServiceDown {
-                binary_present: true,
-                install_template: None,
-                start_command: Some("redis-server".to_string()),
-                start_hint: "Start redis".to_string(),
-            },
-        );
-
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        ui.set_prompt_response("start_redis", "yes");
-        let ctx = stub_ctx(true, true);
-
-        let gap = GapResult {
-            requirement: "redis".to_string(),
-            status: RequirementStatus::ServiceDown {
-                binary_present: true,
-                install_template: None,
-                start_command: Some("redis-server".to_string()),
-                start_hint: "Start redis".to_string(),
-            },
-        };
-
-        let _ = handle_gap_interactive(&gap, &mut checker, &mut ui, &ctx);
-        assert!(!checker.cache_contains("redis"));
-        assert!(checker.cache_contains("ruby"));
-    }
-
-    // --- 6F: Non-interactive tests ---
 
     #[test]
     fn non_interactive_system_only_warns_and_proceeds() {
@@ -911,7 +1200,7 @@ mod tests {
         }];
 
         let result = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
         assert!(ui.has_warning("System Ruby"));
     }
 
@@ -932,8 +1221,16 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(result.is_err());
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "ruby",
+                PrerequisiteFailure::MissingNonInteractive,
+                "Install Ruby"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
@@ -955,8 +1252,16 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(result.is_err());
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "postgres",
+                PrerequisiteFailure::ServiceNotRunning,
+                "Start PostgreSQL"
+            )
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
     #[test]
@@ -973,22 +1278,16 @@ mod tests {
             status: RequirementStatus::Unknown,
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(result.is_err());
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by("mystery-tool", PrerequisiteFailure::NoInstaller, "Define mystery-tool under 'requirements' in the config, or correct its name in 'requires'")
+        );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
-    // --- 6C-extra: Install success but not on PATH ---
-
     #[test]
-    fn missing_install_success_but_not_on_path() {
-        // Scenario: A requirement is Missing, the user confirms install,
-        // the install command exits 0 (success), but after invalidating
-        // cache and re-checking, the tool is STILL not found on PATH.
-        // Expected: Outcome::Skip with message containing "may need shell restart".
-        //
-        // We use a custom requirement registered via with_custom whose check
-        // command always fails ("false"), so after install + re-check the
-        // tool remains missing.
+    fn missing_reports_a_tool_that_is_still_missing() {
         use crate::config::{CustomRequirement, CustomRequirementCheck};
         use std::collections::HashMap;
 
@@ -999,6 +1298,7 @@ mod tests {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "false".to_string(),
                 },
+                install_command: None,
                 install_template: Some("phantom-install".to_string()),
                 install_hint: Some("install-phantom-tool".to_string()),
             },
@@ -1012,8 +1312,6 @@ mod tests {
         ui.set_interactive(true);
         ui.set_prompt_response("install_phantom-tool", "yes");
 
-        // run_command returns true (install "succeeds" exit 0),
-        // but network is available and the check still fails after install
         let ctx = stub_ctx(true, true);
 
         let gaps = vec![GapResult {
@@ -1024,23 +1322,23 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        // Should skip (not error) because install exited 0 but tool not found
-        assert!(!result.unwrap(), "should return false (skip)");
-        assert!(
-            ui.has_warning("not found on PATH")
-                || ui.has_warning("may need shell restart")
-                || ui.has_warning("May need shell restart"),
-            "should warn about PATH or shell restart, warnings: {:?}",
-            ui.warnings()
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "phantom-tool",
+                PrerequisiteFailure::StillMissing,
+                "install-phantom-tool"
+            )
         );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
 
-    // --- 6F-extra: Non-interactive Inactive blocks ---
-
     #[test]
-    fn non_interactive_inactive_blocks() {
-        let registry = RequirementRegistry::new();
+    fn non_interactive_inactive_blocks_when_activation_does_not_help() {
+        let registry = RequirementRegistry::new().with_custom(
+            &serde_yaml::from_str("tool: {check: {type: file_exists, path: absent}}").unwrap(),
+        );
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
@@ -1048,7 +1346,7 @@ mod tests {
         let ctx = stub_ctx(true, true);
 
         let gaps = vec![GapResult {
-            requirement: "ruby".to_string(),
+            requirement: "tool".to_string(),
             status: RequirementStatus::Inactive {
                 manager: "rbenv".to_string(),
                 binary_path: PathBuf::from("/home/user/.rbenv/versions/3.2/bin/ruby"),
@@ -1056,68 +1354,17 @@ mod tests {
             },
         }];
 
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(result.is_err(), "Inactive in non-interactive should block");
-    }
-
-    #[test]
-    fn non_interactive_inactive_shows_warning() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        let mut ui = MockUI::new();
-        let ctx = stub_ctx(true, true);
-
-        let gaps = vec![GapResult {
-            requirement: "ruby".to_string(),
-            status: RequirementStatus::Inactive {
-                manager: "rbenv".to_string(),
-                binary_path: PathBuf::from("/home/user/.rbenv/versions/3.2/bin/ruby"),
-                activation_hint: "eval \"$(rbenv init -)\"".to_string(),
-            },
-        }];
-
-        let _ = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
-        assert!(
-            ui.has_warning("not activated"),
-            "should warn about activation, warnings: {:?}",
-            ui.warnings()
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, false, &ctx);
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "tool",
+                PrerequisiteFailure::NotActivated,
+                "Activate rbenv: eval \"$(rbenv init -)\""
+            )
         );
+        assert!(ui.warnings().is_empty(), "{:?}", ui.warnings());
     }
-
-    // --- 6C-extra: User declines install ---
-
-    #[test]
-    fn missing_install_declined_skips() {
-        let registry = RequirementRegistry::new();
-        let probe = make_probe();
-        let temp = TempDir::new().unwrap();
-        let mut checker = make_checker(&registry, &probe, &temp);
-        let mut ui = MockUI::new();
-        ui.set_interactive(true);
-        // User declines the install prompt
-        ui.set_prompt_response("install_ruby", "no");
-        let ctx = stub_ctx(true, true);
-
-        let gaps = vec![GapResult {
-            requirement: "ruby".to_string(),
-            status: RequirementStatus::Missing {
-                install_template: Some("mise-ruby".to_string()),
-                install_hint: Some("Install Ruby via mise".to_string()),
-            },
-        }];
-
-        let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(!result.unwrap(), "should skip when user declines install");
-        assert!(
-            ui.has_warning("ruby") || ui.has_warning("Skipping"),
-            "should warn about skipped install, warnings: {:?}",
-            ui.warnings()
-        );
-    }
-
-    // --- 6D-extra: SystemOnly user accepts managed install ---
 
     #[test]
     fn system_only_accepts_managed_install() {
@@ -1127,9 +1374,7 @@ mod tests {
         let mut checker = make_checker(&registry, &probe, &temp);
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // User accepts managed install
         ui.set_prompt_response("managed_install_ruby", "yes");
-        // handle_missing will be called, which prompts for deps and install
         ui.set_prompt_response("install_mise", "yes");
         ui.set_prompt_response("install_ruby", "yes");
         let ctx = stub_ctx(true, true);
@@ -1144,14 +1389,11 @@ mod tests {
         }];
 
         let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        // Should proceed regardless (SystemOnly always can proceed)
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
         assert!(ui
             .prompts_shown()
             .contains(&"managed_install_ruby".to_string()));
     }
-
-    // --- Edge case tests ---
 
     #[test]
     fn empty_gaps_proceeds() {
@@ -1163,7 +1405,7 @@ mod tests {
         let ctx = stub_ctx(true, true);
 
         let result = handle_gaps(&[], &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
     }
 
     #[test]
@@ -1181,20 +1423,16 @@ mod tests {
         }];
 
         let result = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
-        assert!(result.unwrap());
+        assert_eq!(result.unwrap(), GapsOutcome::Ready { changed: false });
     }
-
-    // --- PATH passthrough tests ---
 
     #[test]
     fn default_context_prepend_path_does_not_mutate_global_env() {
-        // Save current PATH
         let original_path = std::env::var("PATH").unwrap_or_default();
 
         let ctx = default_context();
         (ctx.prepend_path)(Path::new("/fake/prepended/dir"));
 
-        // Global PATH should be unchanged
         let after_path = std::env::var("PATH").unwrap_or_default();
         assert_eq!(
             original_path, after_path,
@@ -1208,7 +1446,6 @@ mod tests {
         let bin_dir = temp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
 
-        // Create a fake script in the temp bin dir
         let script_path = bin_dir.join("bivvy_test_tool");
         std::fs::write(&script_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -1219,23 +1456,18 @@ mod tests {
 
         let ctx = default_context();
 
-        // Before prepending, the tool should not be found
         assert!(
             !(ctx.run_command)("bivvy_test_tool"),
             "tool should not be on PATH before prepend"
         );
 
-        // Prepend the directory
         (ctx.prepend_path)(&bin_dir);
 
-        // Now the tool should be found via the prepended PATH
         assert!(
             (ctx.run_command)("bivvy_test_tool"),
             "tool should be found after prepend_path"
         );
     }
-
-    // --- H3: Prompt failure propagates as Err ---
 
     #[test]
     fn service_down_prompt_failure_is_propagated() {
@@ -1272,7 +1504,7 @@ mod tests {
 
     #[test]
     fn missing_install_prompt_failure_is_propagated() {
-        let registry = RequirementRegistry::new();
+        let registry = registry_with_mise();
         let probe = make_probe();
         let temp = TempDir::new().unwrap();
         let mut checker = make_checker(&registry, &probe, &temp);
@@ -1302,17 +1534,13 @@ mod tests {
         use std::collections::HashMap;
 
         let mut custom = HashMap::new();
-        // A custom requirement whose install template depends on something
-        // (we use the built-in dep resolution path; here we exercise the
-        // dependency-prompt failure indirectly by failing the top-level
-        // install prompt's dependency resolution. The key test is that
-        // failing any prompt aborts via Err rather than skipping.)
         custom.insert(
             "needs-dep".to_string(),
             CustomRequirement {
                 check: CustomRequirementCheck::CommandSucceeds {
                     command: "false".to_string(),
                 },
+                install_command: None,
                 install_template: Some("needs-dep-install".to_string()),
                 install_hint: Some("install-needs-dep".to_string()),
             },
@@ -1374,17 +1602,11 @@ mod tests {
         let ctx = default_context();
         let dir = Path::new("/some/test/dir");
 
-        // Prepend the same directory twice
         (ctx.prepend_path)(dir);
         (ctx.prepend_path)(dir);
 
-        // Verify it doesn't appear twice by checking that run_command
-        // still works (this is a basic sanity check; the real dedup
-        // logic is inside the closure)
         assert!(!(ctx.run_command)("nonexistent_binary_xyz123"));
     }
-
-    // --- M1: each default_context call is independent (no leak) ---
 
     #[test]
     fn default_context_calls_are_independent() {
@@ -1394,7 +1616,6 @@ mod tests {
         std::fs::create_dir_all(&bin_a).unwrap();
         std::fs::create_dir_all(&bin_b).unwrap();
 
-        // Drop a tool only into bin_a so we can detect cross-context leakage.
         let script_path = bin_a.join("bivvy_m1_independence_tool");
         std::fs::write(&script_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -1410,14 +1631,127 @@ mod tests {
             "ctx_a should see its own prepended PATH"
         );
 
-        // A second context, created after ctx_a, must NOT see ctx_a's
-        // PATH additions. Before the M1 fix the closures were leaked
-        // and shared a single Arc<Mutex<Vec<PathBuf>>>, so this would
-        // have spuriously found the binary.
         let ctx_b = default_context();
         assert!(
             !(ctx_b.run_command)("bivvy_m1_independence_tool"),
             "ctx_b must not inherit ctx_a's prepended PATH"
+        );
+    }
+
+    #[test]
+    fn declined_dependency_is_named_with_the_tool_that_needs_it() {
+        let requirement = |name: &str, depends_on: Vec<String>| Requirement {
+            name: name.to_string(),
+            checks: vec![RequirementCheck::FileExists(format!("absent-{name}"))],
+            install_template: Some(format!("{name}-install")),
+            install_hint: Some(format!("Install {name} by hand")),
+            depends_on,
+            install_requires: None,
+        };
+        let mut registry = RequirementRegistry::new();
+        registry.insert("base".to_string(), requirement("base", vec![]));
+        registry.insert(
+            "tool".to_string(),
+            requirement("tool", vec!["base".to_string()]),
+        );
+        let probe = make_probe();
+        let temp = TempDir::new().unwrap();
+        let mut checker = make_checker(&registry, &probe, &temp);
+        let gaps = vec![GapResult {
+            requirement: "tool".to_string(),
+            status: checker.check_one("tool"),
+        }];
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+        ui.set_prompt_response("install_base", "no");
+
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &stub_ctx(true, true));
+
+        assert_eq!(
+            outcome.unwrap(),
+            blocked_by(
+                "base",
+                PrerequisiteFailure::Declined,
+                "Install base by hand (tool needs base)"
+            )
+        );
+        assert_eq!(ui.prompts_shown(), ["install_base"]);
+    }
+
+    #[test]
+    fn successful_install_changes_what_is_available() {
+        let mut registry = RequirementRegistry::new();
+        let temp = TempDir::new().unwrap();
+        let tool = temp.path().join("tool");
+        registry = registry.with_custom(
+            &serde_yaml::from_str(
+                "tool: {check: {type: file_exists, path: tool}, install_template: tool-install, install_hint: install tool}",
+            )
+            .unwrap(),
+        );
+        let probe = make_probe();
+        let mut checker = make_checker(&registry, &probe, &temp);
+        let gaps = vec![GapResult {
+            requirement: "tool".to_string(),
+            status: checker.check_one("tool"),
+        }];
+        let mut ui = MockUI::new();
+        ui.set_interactive(true);
+        let ctx = InstallerContext {
+            run_command: Box::new(move |_| std::fs::write(&tool, "").is_ok()),
+            check_network: Box::new(|| true),
+            prepend_path: Box::new(|_| {}),
+            ..stub_ctx(true, true)
+        };
+
+        let outcome = handle_gaps(&gaps, &mut checker, &mut ui, true, &ctx);
+
+        assert_eq!(outcome.unwrap(), GapsOutcome::Ready { changed: true });
+        assert!(checker.check_one("tool").is_satisfied());
+    }
+
+    #[test]
+    fn every_missing_requirement_is_reported_when_nobody_can_be_asked() {
+        let registry = RequirementRegistry::new();
+        let probe = make_probe();
+        let temp = TempDir::new().unwrap();
+        let mut checker = make_checker(&registry, &probe, &temp);
+        let missing = |name: &str, hint: &str| GapResult {
+            requirement: name.to_string(),
+            status: RequirementStatus::Missing {
+                install_template: None,
+                install_hint: Some(hint.to_string()),
+            },
+        };
+        let gaps = [missing("ruby", "Use mise"), missing("node", "Use volta")];
+
+        let outcome = handle_gaps(
+            &gaps,
+            &mut checker,
+            &mut MockUI::new(),
+            false,
+            &stub_ctx(true, true),
+        );
+
+        let GapsOutcome::Unmet(unmet) = outcome.unwrap() else {
+            panic!("expected unmet requirements");
+        };
+        let described: Vec<(&str, PrerequisiteFailure, Option<&str>)> = unmet
+            .iter()
+            .map(|unmet| {
+                (
+                    unmet.requirement.as_str(),
+                    unmet.failure,
+                    unmet.hint.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                ("ruby", PrerequisiteFailure::NoInstaller, Some("Use mise")),
+                ("node", PrerequisiteFailure::NoInstaller, Some("Use volta")),
+            ]
         );
     }
 }

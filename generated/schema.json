@@ -188,7 +188,7 @@
           "type": "object"
         },
         {
-          "description": "Detects whether a target has changed from a stored baseline.",
+          "description": "Detects whether a target has changed from a stored baseline.\n\nWith the target `.`, the check compares the files and settings the step's recorded\nresults depend on: the files its `input_files` select, or every project file that\nis not ignored. It passes when the step's last run in this folder passed with the\nsame ones, fails when that run passed with different ones, and has no verdict\notherwise.",
           "properties": {
             "baseline": {
               "$ref": "#/$defs/BaselineConfig",
@@ -324,15 +324,22 @@
           "$ref": "#/$defs/CustomRequirementCheck",
           "description": "How to check if this requirement is satisfied"
         },
+        "install_command": {
+          "description": "Command that installs the tool. Used instead of `install_template`",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "install_hint": {
-          "description": "Human-readable install instructions",
+          "description": "Install instructions to show. Never run",
           "type": [
             "string",
             "null"
           ]
         },
         "install_template": {
-          "description": "Template to use for installation",
+          "description": "Template whose command installs the tool",
           "type": [
             "string",
             "null"
@@ -432,18 +439,18 @@
           "description": "Default output mode: verbose, quiet, silent"
         },
         "prompt_on_rerun": {
-          "description": "Whether to prompt the user before re-running a step that was recently\ncompleted (within the rerun window). When false, recently-completed\nsteps are silently skipped. Default: false.",
+          "description": "Whether to ask before skipping a step that passed recently. When false, the\nstep is skipped without asking. Has no effect when `settings.state.mode` is\n`tree`. Default: false.",
           "type": "boolean"
         },
         "rerun_window": {
-          "description": "Default rerun window for all steps.\nSteps can override this with their own `rerun_window` field.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"`, `\"forever\"`.\nDefault: `\"4h\"`.",
+          "description": "Run every step again when its last pass is older than this.\nSteps can override this with their own `rerun_window` field.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"` (an earlier pass is\nnever enough), `\"forever\"`. When not set, a pass does not expire,\nand `prompt_on_rerun` treats the last 4 hours as recent.",
           "type": [
             "string",
             "null"
           ]
         },
         "reuse_recorded_result": {
-          "description": "Whether steps whose inputs already passed in tree-keyed state return their\nrecorded result without re-running. Defaults to `true` when\n`settings.state.mode` is `tree` and `false` in `folder` mode.",
+          "description": "Whether steps that already passed with the same inputs are skipped.\nDefault: `true`. Only `false` changes anything.",
           "type": [
             "boolean",
             "null"
@@ -706,41 +713,6 @@
       ],
       "type": "string"
     },
-    "RequiresPassedConfig": {
-      "anyOf": [
-        {
-          "description": "Shorthand list of step names (hard gate by default).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        {
-          "$ref": "#/$defs/RequiresPassedSpec",
-          "description": "Explicit configuration controlling both the required steps and whether\n`--force` can bypass the gate."
-        }
-      ],
-      "description": "Configuration requiring named steps to have passed on their current inputs\nbefore a step may run."
-    },
-    "RequiresPassedSpec": {
-      "additionalProperties": false,
-      "description": "Detailed configuration for a step's `requires_passed` gate.",
-      "properties": {
-        "hard": {
-          "description": "When `true` (default), `--force`, `--force-all`, `force: true`, and skip\nprompts cannot bypass this gate. When `false`, `--force` / `--force-all`\nmay bypass it.",
-          "type": "boolean"
-        },
-        "steps": {
-          "default": [],
-          "description": "Named steps that must have a recorded pass on their current inputs.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
     "ResourceLimitAction": {
       "description": "Action taken when a pre-run disk floor or system load check does not pass.",
       "oneOf": [
@@ -761,7 +733,7 @@
       "description": "Controls which dimensions are included in a step's result key.",
       "properties": {
         "commands": {
-          "description": "Commands whose trimmed standard output is folded into the settings hash\n(for example `rustc --version`). If a command exits non-zero, cached\nresults are not reused for that run.",
+          "description": "Commands whose trimmed standard output is folded into the settings hash\n(for example `rustc --version`). If a command exits non-zero, earlier\nresults are not reused for that run.",
           "items": {
             "type": "string"
           },
@@ -924,7 +896,7 @@
           ]
         },
         "default_rerun_window": {
-          "description": "Global default rerun window for all steps.\nSteps can override this with their own `rerun_window` field.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"`, `\"forever\"`.\nDefault: `\"4h\"`.",
+          "description": "Run every step again when its last pass is older than this. Same as\n`defaults.rerun_window`, which wins when both are set.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"` (an earlier pass is\nnever enough), `\"forever\"`. When not set, a pass does not expire.",
           "type": [
             "string",
             "null"
@@ -996,7 +968,7 @@
           "description": "Machine-wide run slot budget and pre-run resource guards."
         },
         "secret_env": {
-          "description": "Additional secret patterns to mask",
+          "description": "Exact names of additional environment variables whose values are masked",
           "items": {
             "type": "string"
           },
@@ -1004,7 +976,7 @@
         },
         "state": {
           "$ref": "#/$defs/StateSettings",
-          "description": "State storage mode and tree-keyed step result settings."
+          "description": "Where step results are kept, and what makes an earlier result stop counting."
         }
       },
       "type": "object"
@@ -1063,22 +1035,22 @@
       "oneOf": [
         {
           "const": "folder",
-          "description": "Store per-step state independently per project directory under\n`~/.bivvy/projects/{hash}/` (default).",
+          "description": "Keep step results for each project folder, under `~/.bivvy/projects/{hash}/`\n(default).",
           "type": "string"
         },
         {
           "const": "tree",
-          "description": "Key step results to a repo-shared baseline on the baseline branch plus\neach worktree's diff against it, stored under `~/.bivvy/repos/{hash}/`.",
+          "description": "Share step results between all worktrees of a git repository, under\n`~/.bivvy/repos/{hash}/`.",
           "type": "string"
         }
       ]
     },
     "StateSettings": {
       "additionalProperties": false,
-      "description": "Project-wide state storage and tree-keyed step result settings.",
+      "description": "Where step results are kept, and what makes an earlier result stop counting.",
       "properties": {
         "baseline_branch": {
-          "description": "Branch whose clean passing runs establish each step's shared baseline.\nDefault: `\"main\"`.",
+          "description": "Has no effect anymore and can be removed. Still accepted from older\nconfigurations.",
           "type": "string"
         },
         "key": {
@@ -1086,7 +1058,7 @@
           "description": "Components included in the step result key."
         },
         "max_entries": {
-          "description": "Maximum number of exact-tree results retained per step key scope.\nDefaults to `500` when omitted. Must be at least `1` when set.",
+          "description": "Maximum number of recorded results kept for each step.\nDefaults to `500` when omitted. Must be at least `1` when set.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -1096,7 +1068,7 @@
         },
         "mode": {
           "$ref": "#/$defs/StateMode",
-          "description": "How step state is scoped and reused: `folder` (default) or `tree`."
+          "description": "Who shares step results: one project `folder` (default) or, with `tree`, all\nworktrees of a git repository."
         }
       },
       "type": "object"
@@ -1206,11 +1178,11 @@
           "type": "object"
         },
         "force": {
-          "description": "Always re-run this step, bypassing its `check`, `checks`, and\n`satisfied_when` evaluation. Equivalent to listing the step in\n`--force` on every run. Preconditions still apply.",
+          "description": "Run this step every time, whatever its `check`, `checks`, `satisfied_when` and\nearlier results say. Still asks when the step sets `confirm` or `sensitive`.\nPreconditions and `requires_passed` still apply.",
           "type": "boolean"
         },
         "input_files": {
-          "description": "File globs whose changes relative to the shared baseline require re-running\nthis step when `settings.state.mode` is `tree`. Prefix a pattern with `!`\nto exclude matching paths.",
+          "description": "Files that affect this step. When one of them changes, an earlier pass stops\ncounting. Prefix a pattern with `!` to exclude matching paths. When empty, all\nproject files that are not ignored count.",
           "items": {
             "type": "string"
           },
@@ -1259,10 +1231,10 @@
               "type": "null"
             }
           ],
-          "description": "Precondition that must pass before the step runs.\nUnlike `check` (which skips when passing), a precondition\n*fails* the step when it does not pass. `--force` does not bypass preconditions.\nUses the same check types as `check`/`checks` (presence, execution, change, combinators)."
+          "description": "Precondition that must pass before the step runs.\nUnlike `check` (which skips when passing), a precondition\n*blocks* the step when it does not pass. `--force` does not bypass preconditions.\nUses the same check types as `check`/`checks` (presence, execution, change, combinators)."
         },
         "prompt_on_rerun": {
-          "description": "Ask before re-running completed steps.\n`None` means \"use the global default\" (`settings.defaults.prompt_on_rerun`).\n`Some(true)` = prompt before re-running, `Some(false)` = silently skip.\n\nAlso accepts the deprecated `prompt_if_complete` field name via serde alias.",
+          "description": "Ask before skipping this step when it passed recently.\n`None` means \"use the global default\" (`settings.defaults.prompt_on_rerun`).\n`Some(true)` = ask, `Some(false)` = skip without asking.\nHas no effect when `settings.state.mode` is `tree`.\n\nAlso accepts the deprecated `prompt_if_complete` field name via serde alias.",
           "type": [
             "boolean",
             "null"
@@ -1287,22 +1259,21 @@
           "type": "array"
         },
         "requires_passed": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequiresPassedConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Named steps that must have a recorded pass on their current inputs\nbefore this step may run (checked on every run including `--only`)."
+          "description": "Named steps that must have a recorded pass on their current inputs\nbefore this step may run (checked on every run including `--only`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "requires_sudo": {
           "description": "Step requires sudo/elevated permissions",
           "type": "boolean"
         },
         "rerun_window": {
-          "description": "How long a previous successful run counts as \"recent enough\" to\nconsider this step satisfied by execution history alone.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"`, `\"forever\"`.\nIf not set, uses the global `default_rerun_window` setting (default: `\"4h\"`).",
+          "description": "Run this step again when its last pass is older than this.\nAccepts duration strings: `\"4h\"`, `\"30m\"`, `\"7d\"`, `\"0\"`/`\"never\"` (an earlier pass is\nnever enough), `\"forever\"`. When not set, uses\n`settings.defaults.rerun_window`. Without either, a pass does not expire.",
           "type": [
             "string",
             "null"
@@ -1317,7 +1288,7 @@
               "type": "null"
             }
           ],
-          "description": "Environment variables and commands that join this step's result key only,\nwhen `settings.state.mode` is `tree`."
+          "description": "Environment variables and commands that also decide whether an earlier pass of\nthis step still counts."
         },
         "retry": {
           "description": "Number of retries on failure",
@@ -1326,7 +1297,7 @@
           "type": "integer"
         },
         "reuse_recorded_result": {
-          "description": "Return the recorded tree-keyed passing result without re-running when\nthis step's inputs already passed. `None` inherits `settings.defaults.reuse_recorded_result`\n(which defaults to `true` when `settings.state.mode` is `tree`).",
+          "description": "Whether this step is skipped when it already passed with the same inputs.\n`None` inherits `settings.defaults.reuse_recorded_result` (default `true`).",
           "type": [
             "boolean",
             "null"
@@ -1513,7 +1484,7 @@
           "type": "object"
         },
         "input_files": {
-          "description": "Override `input_files` globs for tree-keyed step result evaluation.",
+          "description": "Override the files that affect this step.",
           "items": {
             "type": "string"
           },
@@ -1545,15 +1516,14 @@
           "description": "Override precondition"
         },
         "requires_passed": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequiresPassedConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Override `requires_passed` gate for this step in this environment."
+          "description": "Override the `requires_passed` list for this step in this environment.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "requires_sudo": {
           "description": "Override requires_sudo",
@@ -1706,8 +1676,15 @@
             "null"
           ]
         },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Environment variables for this step in this workflow. They replace the\nstep's own values; a value set in the shell still wins.",
+          "type": "object"
+        },
         "input_files": {
-          "description": "Override `input_files` globs for tree-keyed step result evaluation.",
+          "description": "Override the files that affect this step.",
           "items": {
             "type": "string"
           },
@@ -1727,6 +1704,13 @@
           ],
           "description": "Override no-output watchdog limit."
         },
+        "non_interactive": {
+          "description": "Override whether this step runs without asking anything in this workflow.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "prompt_on_rerun": {
           "description": "Override prompt_on_rerun flag.",
           "type": [
@@ -1742,15 +1726,14 @@
           ]
         },
         "requires_passed": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequiresPassedConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Override `requires_passed` gate for this step in this workflow."
+          "description": "Override the `requires_passed` list for this step in this workflow.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "rerun_window": {
           "description": "Override rerun_window.",
@@ -2001,7 +1984,7 @@
       "description": "Configuration for a named workflow",
       "properties": {
         "auto_run_steps": {
-          "description": "Override auto_run for all steps in this workflow.\nIndividual step overrides take precedence.",
+          "description": "Override auto_run for the steps this workflow lists itself.\nIndividual step overrides take precedence.",
           "type": [
             "boolean",
             "null"
@@ -2018,11 +2001,11 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Workflow-level environment variables",
+          "description": "Environment variables for the steps this workflow lists itself",
           "type": "object"
         },
         "env_file": {
-          "description": "Workflow-level env file",
+          "description": "Env file for the steps this workflow lists itself",
           "type": [
             "string",
             "null"
@@ -2036,7 +2019,7 @@
           "type": "array"
         },
         "force_all": {
-          "description": "Force every step in this workflow, bypassing all checks and\nstep-level configuration. Equivalent to passing `--force-all`\nevery time this workflow runs.",
+          "description": "Run every step this workflow lists itself without asking, whatever its checks\nand earlier results say. Steps of included workflows are not forced.",
           "type": "boolean"
         },
         "overrides": {
@@ -2087,14 +2070,14 @@
       "description": "Workflow-level settings overrides",
       "properties": {
         "after_always": {
-          "description": "Default `after_always` setting for steps in this workflow.\n`None` inherits from an included workflow or `settings.defaults.after_always`.",
+          "description": "Default `after_always` setting for the steps this workflow lists itself.\n`None` uses `settings.defaults.after_always`.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "non_interactive": {
-          "description": "Force non-interactive mode for this workflow.\n`None` inherits from an included workflow (or defaults to `false`).\n`Some(false)` explicitly overrides an included workflow's `non_interactive: true`.",
+          "description": "Force non-interactive mode for this workflow.\nApplies only to the steps this workflow lists itself.",
           "type": [
             "boolean",
             "null"

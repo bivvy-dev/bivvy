@@ -20,7 +20,7 @@ discoverable. Edit it to enable machine-wide defaults, or delete it
 freely. Bivvy will recreate it (with only the commented examples) on
 the next run, and existing content is never overwritten.
 
-When `bivvy run <workflow>` executes, only the workflow file matching
+When `bivvy run -w <workflow>` executes, only the workflow file matching
 the requested name participates in the merge. Other workflow files in
 `.bivvy/workflows/` are not parsed, so a broken sibling cannot prevent
 an unrelated workflow from running. See

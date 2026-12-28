@@ -1,5 +1,5 @@
 name: pacman-install
-description: "Install system packages using pacman"
+description: "Install system packages using pacman. Runs whenever the list of installed packages changes, so it can ask for your password. After an install that changed the list, the next run installs once more"
 category: system
 version: "1.0.0"
 platforms: [linux]
@@ -10,7 +10,10 @@ step:
   title: "Install system packages"
   description: "Install packages using pacman package manager"
   command: "sudo pacman -S --noconfirm"
-
+  result_key:
+    files: false
+    commands:
+      - pacman -Q
 
 environment_impact:
   note: "System packages are installed globally"

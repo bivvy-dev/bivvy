@@ -26,8 +26,8 @@ step:
   requires:
     - node
   command: "npm version \"${bump}\" --no-git-tag-version"
-
   precondition:
-    type: execution
-    command: "npm --version"
-    validation: success
+    type: presence
+    target: npm
+    kind: binary
+  force: true

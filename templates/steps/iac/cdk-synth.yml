@@ -1,5 +1,5 @@
 name: cdk-synth
-description: "Bootstrap and synthesize AWS CDK stacks"
+description: "Bootstrap and synthesize AWS CDK stacks. Skipped while cdk.out/manifest.json exists and no project file changed. If you replace the command, set checks for its output too"
 category: iac
 version: "1.0.0"
 platforms: [macos, linux, windows]
@@ -10,12 +10,14 @@ step:
   title: "Synthesize CDK stacks"
   description: "Synthesize CloudFormation templates from CDK code"
   command: "cdk synth"
+  input_files:
+    - "!cdk.out/**"
   checks:
     - type: presence
-      target: cdk.out
+      target: cdk.out/manifest.json
+      kind: file
     - type: change
-      target: cdk.json
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "CloudFormation templates are generated in the cdk.out directory"

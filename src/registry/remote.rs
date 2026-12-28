@@ -17,6 +17,7 @@ use crate::cache::CacheStore;
 use crate::config::address_refusal::AddressRefusal;
 use crate::config::connect_guard::{check_written_url, PinnedGitAddress};
 use crate::config::remote::{resolve_auth_config, validate_auth_https_url};
+use crate::config::requires_passed::{describe_unlisted_requirement, YamlFile};
 use crate::config::schema::{TemplateSource as TemplateSourceConfig, TemplateSourceKind};
 
 enum SourceLoadError {
@@ -380,6 +381,13 @@ impl RemoteLoader {
 
         if let Ok(template) = serde_yaml::from_str::<Template>(content) {
             return Ok(vec![template]);
+        }
+
+        let problem = serde_yaml::from_str(content)
+            .ok()
+            .and_then(|value| describe_unlisted_requirement(&value, YamlFile::Template));
+        if let Some(problem) = problem {
+            anyhow::bail!(problem);
         }
 
         anyhow::bail!(

@@ -15,7 +15,23 @@ use super::connect_guard::UrlSource;
 use super::entry_origin::record_entry_origins;
 use super::merger::deep_merge_with_leaves;
 use super::remote::{validate_auth_config_url, RemoteFetcher};
+use super::requires_passed::{describe_unlisted_requirement, YamlFile};
 use super::schema::{BivvyConfig, ExtendsConfig};
+
+/// A setting in a base configuration that has to be written differently.
+#[derive(Debug, thiserror::Error)]
+#[error("in a base configuration from extends: {0}")]
+pub struct UnreadableBaseConfig(String);
+
+fn parse_base_config(content: &str) -> Result<BivvyConfig> {
+    let problem = serde_yaml::from_str(content)
+        .ok()
+        .and_then(|value| describe_unlisted_requirement(&value, YamlFile::Config));
+    match problem {
+        Some(problem) => Err(UnreadableBaseConfig(problem).into()),
+        None => Ok(serde_yaml::from_str(content)?),
+    }
+}
 
 /// Resolves configuration inheritance chains.
 ///
@@ -207,7 +223,7 @@ impl ExtendsResolver {
                 warnings.push(warning);
             }
 
-            let base_config: BivvyConfig = serde_yaml::from_str(&fetch_result.content)?;
+            let base_config = parse_base_config(&fetch_result.content)?;
 
             let resolved_base = self.resolve_with_visited(
                 &base_config,

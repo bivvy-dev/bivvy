@@ -12,16 +12,10 @@ step:
   command: "diesel setup && diesel migration run"
   requires:
     - diesel
-  precondition:
-    type: presence
-    target: diesel.toml
-  checks:
-    - type: change
-      target: diesel.toml
-      on_change: proceed
-    - type: change
-      target: migrations
-      on_change: proceed
+  check:
+    type: execution
+    command: 'test "$(diesel migration pending)" = false'
+    validation: success
 
 environment_impact:
   note: "Creates the database (if needed) and applies pending migrations"

@@ -13,25 +13,23 @@ use crate::config::schema::StepOverride;
 use crate::config::ResolvedWorkflow;
 use crate::error::{BivvyError, Result};
 use crate::logging::{BivvyEvent, EventBus};
+use crate::secrets::OutputMasker;
 use crate::snapshots::SnapshotStore;
 use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
-use crate::state::{ProjectId, StateStore, TreeResultStore};
+use crate::state::{ProjectId, StateStore};
 use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
 use crate::ui::theme::BivvyTheme;
 use crate::ui::{OutputMode, UserInterface};
 
-use super::decision::{
-    effective_after_always, effective_recorded_result_reuse, effective_requires_passed,
-    resolve_step_exec_overrides,
-};
+use super::decision::{effective_after_always, resolve_step_exec_overrides};
 use super::diagnostic;
 use super::display::{StepDisplay, WorkflowDisplay};
 use super::execution::{
-    analyze_step_failure, handle_recovery_menu, report_after_hook_errors, FailureAnalysis,
-    FailureContext, RecoveryEnv, RecoveryOutcome, RecoveryStep, StepExecutionResult, StepRunUi,
-    MAX_STEP_ATTEMPTS,
+    analyze_step_failure, handle_recovery_menu, report_after_hook_errors, step_masker,
+    FailureAnalysis, FailureContext, RecoveryEnv, RecoveryOutcome, RecoveryStep,
+    StepExecutionResult, StepRunUi, MAX_STEP_ATTEMPTS,
 };
-use super::json_report::{build_json_secret_masker, BlockReasonKind, StepRunReport};
+use super::json_report::{BlockReasonKind, StepRunReport};
 use super::orchestrate::{
     build_blocked_report, build_cancelled_report, build_completed_report, build_failed_report,
     build_skipped_report, record_remaining_pending,
@@ -39,15 +37,13 @@ use super::orchestrate::{
 use super::parallel::step_requires_exclusive_guard;
 use super::patterns::StepContext;
 use super::plan::ExecutionPlan;
+use super::required_steps::StartRefusal;
+use super::result_reuse::{ResultSession, RunScope};
 use super::run_slots::{RunSlotsPolicy, SlotWaitEvent, WaitStatusCallback};
 use super::scheduler::ParallelScheduler;
 use super::step_manager::{
-    PreparedStep, SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager,
-    StepRunChannels, WorkflowSnapshot,
-};
-use super::tree_cache::{
-    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
-    PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
+    HeaderPlacement, PreparedStep, ReadyStep, SkipCategory, StepAction, StepExecState,
+    StepExecutionOptions, StepManager, StepRunChannels, WorkflowSnapshot,
 };
 use super::workflow::{
     record_and_persist_step_result, run_event_workflow_name, run_lock_workflow_name, RunChannels,
@@ -73,7 +69,7 @@ pub(super) struct ParallelUiRun<'a> {
 
 struct ActiveStep {
     step_display: Box<dyn StepDisplay>,
-    needs_force: bool,
+    ready: ReadyStep,
     step_interactive: bool,
     step_after_always: bool,
     retry_count: u32,
@@ -147,6 +143,18 @@ impl Drop for UiWorkerPanicGuard<'_> {
     }
 }
 
+impl ActiveStep {
+    /// Return the header of the step, with the reason for running below it on its first
+    /// attempt.
+    fn header_lines(&self, step_mgr: &StepManager<'_>) -> String {
+        let header = step_mgr.step_header_text();
+        match &self.ready.reason_line {
+            Some(line) if self.retry_count == 0 => format!("{header}\n{line}"),
+            _ => header,
+        }
+    }
+}
+
 struct SharedEnv<'a> {
     workflow_name: Option<&'a str>,
     project_root: &'a Path,
@@ -163,12 +171,24 @@ struct SharedEnv<'a> {
     theme: &'a BivvyTheme,
     start: Instant,
     run_slots: Option<&'a RunSlotsPolicy>,
-    tree_session: Option<TreeRunSession<'a>>,
+    recorded_results: ResultSession<'a>,
+}
+
+impl SharedEnv<'_> {
+    fn masker(&self, step: &ResolvedStep, context: &InterpolationContext) -> OutputMasker {
+        step_masker(
+            step,
+            self.project_root,
+            context,
+            self.step_base_envs.get(&step.name).unwrap_or(self.base_env),
+            self.process_env,
+            self.secret_patterns,
+        )
+    }
 }
 
 struct ParallelRunState {
     slot_results: Vec<Option<StepResult>>,
-    slot_prepared_tree: Vec<Option<PreparedTreeStep>>,
     reports_by_name: HashMap<String, StepRunReport>,
     all_success: bool,
     has_blocked_steps: bool,
@@ -187,7 +207,6 @@ struct ParallelRunState {
 struct ActionStores<'a> {
     snapshot_store: &'a mut SnapshotStore,
     satisfaction_cache: &'a mut SatisfactionCache,
-    tree_result_store: &'a mut Option<TreeResultStore>,
     state: Option<&'a mut StateStore>,
     state_project_id: Option<&'a ProjectId>,
 }
@@ -196,7 +215,6 @@ impl ParallelRunState {
     fn new(total: usize, reports_by_name: HashMap<String, StepRunReport>) -> Self {
         Self {
             slot_results: (0..total).map(|_| None).collect(),
-            slot_prepared_tree: (0..total).map(|_| None).collect(),
             reports_by_name,
             all_success: true,
             has_blocked_steps: false,
@@ -213,6 +231,21 @@ impl ParallelRunState {
         }
     }
 
+    fn run_first(
+        &mut self,
+        scheduler: &mut ParallelScheduler,
+        env: &SharedEnv<'_>,
+        first: &[String],
+        idx: usize,
+    ) {
+        let progress = env.recorded_results.progress();
+        let pending = progress.pending_positions(first, env.steps_to_run);
+        for &position in &pending {
+            self.satisfied_steps.remove(&env.steps_to_run[position]);
+        }
+        scheduler.run_first(&pending, idx);
+    }
+
     fn apply_action(
         &mut self,
         idx: usize,
@@ -224,6 +257,7 @@ impl ParallelRunState {
         let step_name = &env.steps_to_run[idx];
         let step = &env.steps_map[step_name];
         let step_base_env = env.step_base_envs.get(step_name).unwrap_or(env.base_env);
+        action.note_in(&env.recorded_results, step_name, env.dry_run);
         match action {
             StepAction::Completed(result) => {
                 self.satisfied_steps.insert(step_name.to_string());
@@ -245,14 +279,6 @@ impl ParallelRunState {
                         captured.record_into(stores.snapshot_store);
                     }
                 }
-
-                record_step_tree_outcome(
-                    env.tree_session.as_ref(),
-                    stores.tree_result_store,
-                    self.slot_prepared_tree[idx].as_ref(),
-                    &result,
-                    env.dry_run,
-                );
 
                 record_and_persist_step_result(
                     stores.state.as_deref_mut(),
@@ -302,30 +328,6 @@ impl ParallelRunState {
                             ),
                         );
                     }
-                    SkipCategory::RequirementNotMet => {
-                        self.all_success = false;
-                        self.has_blocked_steps = true;
-                        self.blocked_steps.insert(step_name.to_string());
-                        let message = result
-                            .check_result
-                            .as_ref()
-                            .map(|c| c.description.clone())
-                            .unwrap_or_else(|| "Blocked (requirement not met)".to_string());
-                        self.reports_by_name.insert(
-                            step_name.clone(),
-                            build_blocked_report(
-                                step,
-                                env.project_root,
-                                env.effective_overrides,
-                                BlockReasonKind::RequirementNotMet,
-                                message,
-                                context,
-                                step_base_env,
-                                env.process_env,
-                                env.secret_patterns,
-                            ),
-                        );
-                    }
                     SkipCategory::UserDeclined | SkipCategory::DependencySkipped => {
                         self.user_skipped_steps.insert(step_name.to_string());
                         self.reports_by_name.insert(
@@ -343,15 +345,10 @@ impl ParallelRunState {
                             ),
                         );
                     }
-                    SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                    SkipCategory::RecoverySkipped
+                    | SkipCategory::PolicySkipped
+                    | SkipCategory::Other => {
                         if category == SkipCategory::RecoverySkipped {
-                            record_step_tree_outcome(
-                                env.tree_session.as_ref(),
-                                stores.tree_result_store,
-                                self.slot_prepared_tree[idx].as_ref(),
-                                &result,
-                                env.dry_run,
-                            );
                             record_and_persist_step_result(
                                 stores.state.as_deref_mut(),
                                 stores.state_project_id,
@@ -378,13 +375,6 @@ impl ParallelRunState {
                 self.slot_results[idx] = Some(result);
             }
             StepAction::Failed(result) => {
-                record_step_tree_outcome(
-                    env.tree_session.as_ref(),
-                    stores.tree_result_store,
-                    self.slot_prepared_tree[idx].as_ref(),
-                    &result,
-                    env.dry_run,
-                );
                 record_and_persist_step_result(
                     stores.state.as_deref_mut(),
                     stores.state_project_id,
@@ -417,20 +407,29 @@ impl ParallelRunState {
                 self.all_success = false;
                 self.has_blocked_steps = true;
                 self.blocked_steps.insert(step_name.to_string());
-                self.reports_by_name.insert(
-                    step_name.clone(),
-                    build_blocked_report(
-                        step,
-                        env.project_root,
-                        env.effective_overrides,
-                        reason_kind,
-                        message,
-                        context,
-                        step_base_env,
-                        env.process_env,
-                        env.secret_patterns,
-                    ),
+                let mut report = build_blocked_report(
+                    step,
+                    env.project_root,
+                    env.effective_overrides,
+                    reason_kind,
+                    message,
+                    context,
+                    step_base_env,
+                    env.process_env,
+                    env.secret_patterns,
                 );
+                let progress = env.recorded_results.progress();
+                if let Some(failed) = progress.take_failed_attempt(step_name) {
+                    report = report.after_failed_attempt(&failed);
+                    record_and_persist_step_result(
+                        stores.state.as_deref_mut(),
+                        stores.state_project_id,
+                        &failed,
+                        env.dry_run,
+                    );
+                    self.slot_results[idx] = Some(failed);
+                }
+                self.reports_by_name.insert(step_name.clone(), report);
             }
             StepAction::RunLocked { message } => {
                 self.all_success = false;
@@ -453,13 +452,6 @@ impl ParallelRunState {
                 );
             }
             StepAction::Aborted(result) => {
-                record_step_tree_outcome(
-                    env.tree_session.as_ref(),
-                    stores.tree_result_store,
-                    self.slot_prepared_tree[idx].as_ref(),
-                    &result,
-                    env.dry_run,
-                );
                 record_and_persist_step_result(
                     stores.state.as_deref_mut(),
                     stores.state_project_id,
@@ -521,6 +513,7 @@ impl ParallelRunState {
         step: &ResolvedStep,
         result: &StepResult,
         env: &SharedEnv<'_>,
+        context: &InterpolationContext,
     ) -> FailureAnalysis {
         let step_ctx = StepContext {
             name: step_name,
@@ -547,7 +540,13 @@ impl ParallelRunState {
             steps: &step_refs,
             outcomes: &outcomes,
         };
-        analyze_step_failure(result, env.diagnostic_funnel, &step_ctx, &ws)
+        analyze_step_failure(
+            result,
+            env.diagnostic_funnel,
+            &step_ctx,
+            &ws,
+            env.masker(step, context),
+        )
     }
 }
 
@@ -558,7 +557,6 @@ struct CompletionCtx<'a, 'env> {
     scheduler: &'a mut ParallelScheduler,
     snapshot_store: &'a mut SnapshotStore,
     satisfaction_cache: &'a mut SatisfactionCache,
-    tree_result_store: &'a mut Option<TreeResultStore>,
     state: Option<&'a mut StateStore>,
     state_project_id: Option<&'a ProjectId>,
     workflow_display: &'a mut dyn WorkflowDisplay,
@@ -566,14 +564,39 @@ struct CompletionCtx<'a, 'env> {
 }
 
 impl CompletionCtx<'_, '_> {
+    fn refuse_start(
+        &mut self,
+        idx: usize,
+        step_mgr: &StepManager<'_>,
+        refusal: StartRefusal,
+        step_display: &mut dyn StepDisplay,
+    ) {
+        match refusal {
+            StartRefusal::RunFirst(first) => {
+                self.run_state
+                    .run_first(self.scheduler, self.env, &first, idx);
+            }
+            StartRefusal::Blocked(block) => {
+                let header = HeaderPlacement::WithStatus;
+                let action =
+                    step_mgr.handle_refused_start(block, self.event_bus, step_display, header);
+                self.finish_with(idx, action);
+            }
+        }
+    }
+
     fn finish_step(
         &mut self,
         idx: usize,
         step_mgr: &StepManager<'_>,
         exec_res: StepExecutionResult,
     ) {
-        let total = self.env.steps_to_run.len();
         let action = step_mgr.finalize_execution(exec_res, self.event_bus);
+        self.finish_with(idx, action);
+    }
+
+    fn finish_with(&mut self, idx: usize, action: StepAction) {
+        let total = self.env.steps_to_run.len();
         self.run_state.apply_action(
             idx,
             action,
@@ -582,7 +605,6 @@ impl CompletionCtx<'_, '_> {
             &mut ActionStores {
                 snapshot_store: self.snapshot_store,
                 satisfaction_cache: self.satisfaction_cache,
-                tree_result_store: self.tree_result_store,
                 state: self.state.as_deref_mut(),
                 state_project_id: self.state_project_id,
             },
@@ -627,13 +649,13 @@ fn emit_step_output_events(step_name: &str, output: Option<&str>, event_bus: &mu
 
 fn render_step_outcome_block(
     step_display: &mut dyn StepDisplay,
-    step_header: &str,
+    header_lines: &str,
     status: StepStatus,
     duration: Option<Duration>,
     detail: Option<&str>,
 ) {
     step_display.finish_and_clear();
-    step_display.message(step_header);
+    step_display.message(header_lines);
     step_display.finish(status, duration, detail);
 }
 
@@ -652,7 +674,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
         mut active: ActiveStep,
         step_name: &str,
         step: &'env ResolvedStep,
-        env: &SharedEnv<'env>,
+        env: &'env SharedEnv<'env>,
         context: &InterpolationContext,
     ) {
         let display_command = if step.behavior.sensitive {
@@ -688,7 +710,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
 
         let exec_overrides = resolve_step_exec_overrides(env.effective_overrides.get(step_name));
         let exec_options = ExecutionOptions {
-            force: active.needs_force,
+            force: active.ready.needs_force,
             dry_run: env.dry_run,
             capture_output,
             secret_patterns: env.secret_patterns.to_vec(),
@@ -701,10 +723,17 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             run_slots: env.run_slots.cloned(),
             slot_weight_override: exec_overrides.slot_weight,
             wait_callback,
-            capture_tree_baseline_branch: env
-                .tree_session
-                .as_ref()
-                .map(|session| session.baseline_branch().to_string()),
+            recorder: (!env.dry_run)
+                .then(|| {
+                    env.recorded_results.recorder(
+                        step,
+                        context,
+                        active.ready.tools.clone(),
+                        active.ready.start_check.clone(),
+                    )
+                })
+                .flatten(),
+            check_search_path: env.recorded_results.check_search_path(step),
         };
         if active.was_exclusive {
             self.in_flight_exclusive = true;
@@ -713,7 +742,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
 
         let project_root = env.project_root;
         let step_base_env = env.step_base_envs.get(step_name).unwrap_or(env.base_env);
-        let process_env = env.process_env;
+        let process_env = env.recorded_results.process_env().into_owned();
         let context_snapshot = context.clone();
         let worker_tx = self.tx.clone();
 
@@ -730,7 +759,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                 project_root,
                 &context_snapshot,
                 step_base_env,
-                process_env,
+                &process_env,
                 &exec_options,
                 output_callback,
             );
@@ -767,9 +796,13 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
     ) {
         let step_name = &comp.env.steps_to_run[idx];
         let step = &comp.env.steps_map[step_name];
-        let step_header = step_mgr.step_header_text();
+        let step_header = active.header_lines(step_mgr);
         let step_indent = step_mgr.step_indent();
         let output_mode = active.step_display.output_mode();
+        comp.env
+            .recorded_results
+            .progress()
+            .keep_failed_attempt(&result, active.retry_count + 1);
 
         let termination_detail = result.termination_reason.map(|r| r.description());
         render_step_outcome_block(
@@ -780,14 +813,14 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             termination_detail.as_deref(),
         );
 
-        let analysis = comp
-            .run_state
-            .build_failure_analysis(step_name, step, &result, comp.env);
+        let analysis =
+            comp.run_state
+                .build_failure_analysis(step_name, step, &result, comp.env, comp.context);
         let output_was_streamed =
             !active.step_display.is_interactive() && output_mode == OutputMode::Verbose;
         if !output_was_streamed {
             active.step_display.show_error_block(
-                &step.execution.command,
+                &analysis.masker.mask(&step.execution.command),
                 &analysis.combined_output,
                 analysis.hint.as_deref(),
                 step_indent,
@@ -874,11 +907,16 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
         let step_name = &comp.env.steps_to_run[done.idx];
         let step = &comp.env.steps_map[step_name];
         let step_mgr = StepManager::new(step, step_name, done.idx, total, comp.env.theme);
-        let step_header = step_mgr.step_header_text();
+        let step_header = active.header_lines(&step_mgr);
         let step_indent = step_mgr.step_indent();
 
         let mut result = match done.outcome {
             Ok(result) => result,
+            Err(BivvyError::RequiredStepsUnmet(refusal)) => {
+                active.step_display.finish_and_clear();
+                comp.refuse_start(done.idx, &step_mgr, refusal, active.step_display.as_mut());
+                return;
+            }
             Err(e @ BivvyError::RunLocked { .. }) => {
                 active.step_display.finish_and_clear();
                 let action = step_mgr.handle_run_locked(e.to_string(), ui, comp.event_bus);
@@ -890,7 +928,6 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                     &mut ActionStores {
                         snapshot_store: comp.snapshot_store,
                         satisfaction_cache: comp.satisfaction_cache,
-                        tree_result_store: comp.tree_result_store,
                         state: comp.state.as_deref_mut(),
                         state_project_id: comp.state_project_id,
                     },
@@ -914,7 +951,6 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                     &mut ActionStores {
                         snapshot_store: comp.snapshot_store,
                         satisfaction_cache: comp.satisfaction_cache,
-                        tree_result_store: comp.tree_result_store,
                         state: comp.state.as_deref_mut(),
                         state_project_id: comp.state_project_id,
                     },
@@ -928,18 +964,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                 return;
             }
             Err(e) => {
-                let step_base_env = comp
-                    .env
-                    .step_base_envs
-                    .get(step_name)
-                    .unwrap_or(comp.env.base_env);
-                let merged_env = crate::steps::executor::build_step_env_lenient(
-                    step,
-                    comp.env.project_root,
-                    step_base_env,
-                    comp.env.process_env,
-                );
-                let masker = build_json_secret_masker(&merged_env, comp.env.secret_patterns);
+                let masker = comp.env.masker(step, comp.context);
                 let safe_error = crate::steps::executor::sanitize_step_error(
                     &e,
                     step.behavior.sensitive,
@@ -949,6 +974,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                 StepResult::failure(step_name, done.elapsed, safe_error, None)
             }
         };
+        result.run_reason = active.ready.run_reason.clone();
         if !comp.env.dry_run {
             result.attempts = active.retry_count + 1;
         }
@@ -1067,6 +1093,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             .get(step_name)
             .unwrap_or(comp.env.base_env);
 
+        let process_env = comp.env.recorded_results.process_env().into_owned();
         let mut skipped_by_user = false;
         let mut aborted = false;
         let mut final_result: Option<StepResult> = None;
@@ -1077,6 +1104,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             fix: rec.analysis.fix,
             hint: rec.analysis.hint,
             resolutions: &rec.analysis.resolutions,
+            masker: &rec.analysis.masker,
             diagnostic_funnel: comp.env.diagnostic_funnel,
         };
         let mut outcome = RecoveryOutcome {
@@ -1098,7 +1126,7 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
             RecoveryEnv {
                 project_root: comp.env.project_root,
                 base_env: step_base_env,
-                process_env: comp.env.process_env,
+                process_env: &process_env,
             },
             StepRunUi {
                 ui,
@@ -1106,6 +1134,8 @@ impl<'scope, 'env> WorkerRuntime<'scope, 'env> {
                 event_bus: comp.event_bus,
             },
         );
+
+        comp.env.recorded_results.files_may_have_changed();
 
         match menu_res {
             Err(e) => {
@@ -1191,12 +1221,20 @@ impl<'a> WorkflowRunner<'a> {
             ParallelScheduler::with_overrides(&plan.steps_to_run, &self.steps, effective_overrides);
         let mut run_state = ParallelRunState::new(total, reports_by_name);
 
-        let tree_session = TreeRunSession::try_new(
-            &self.config.settings.state,
-            project_root,
-            workflow_name,
-            options.active_environment.as_deref(),
-        );
+        let recorded_results = ResultSession::new(
+            self.step_results.clone(),
+            RunScope::for_run(
+                self.config,
+                &self.steps,
+                ctx,
+                workflow_name,
+                effective_overrides,
+                step_base_envs,
+            ),
+        )?
+        .with_baselines(self.snapshot_store.run_baselines())
+        .with_snapshots(&self.snapshot_store)
+        .with_plan(&resolved_workflow.step_names(), &plan.steps_to_run);
         let env = SharedEnv {
             workflow_name,
             project_root,
@@ -1213,14 +1251,12 @@ impl<'a> WorkflowRunner<'a> {
             theme,
             start,
             run_slots,
-            tree_session,
+            recorded_results,
         };
         let snapshot_store = &mut self.snapshot_store;
-        let tree_result_store = &mut self.tree_result_store;
         let state_project_id = self.state_project_id.as_ref();
+        let installer = &self.installer;
         let global_after_always = self.config.settings.defaults.after_always;
-        let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
-        let state_settings = &self.config.settings.state;
 
         workflow_display.start_progress(total);
 
@@ -1281,48 +1317,6 @@ impl<'a> WorkflowRunner<'a> {
                     let step_interactive = ui.is_interactive() && !step_non_interactive;
                     let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
 
-                    let step_requires_passed =
-                        effective_requires_passed(step, step_name, effective_overrides);
-                    let required_steps_gate = evaluate_required_steps_gate(
-                        &step_requires_passed,
-                        &RequiredStepsEvalContext {
-                            state_settings,
-                            tree_session: env.tree_session.as_ref(),
-                            all_steps: env.steps_map,
-                            step_overrides: effective_overrides,
-                            interpolation: &context,
-                            step_base_envs,
-                            base_env,
-                            process_env,
-                        },
-                        tree_result_store,
-                    );
-                    let step_reuse_recorded = effective_recorded_result_reuse(
-                        step,
-                        step_name,
-                        effective_overrides,
-                        global_reuse_recorded,
-                        state_settings.is_tree_mode(),
-                        options.fresh,
-                    );
-                    let prepared_tree = env.tree_session.as_ref().and_then(|session| {
-                        session.prepare_step(
-                            step,
-                            effective_overrides,
-                            &context,
-                            step_base_env,
-                            process_env,
-                        )
-                    });
-                    let tree_outcome = evaluate_step_tree_outcome(
-                        env.tree_session.as_ref(),
-                        tree_result_store,
-                        prepared_tree.as_ref(),
-                        options.dry_run,
-                        step_reuse_recorded,
-                    );
-                    run_state.slot_prepared_tree[idx] = prepared_tree;
-
                     let exec_opts = StepExecutionOptions {
                         dry_run: options.dry_run,
                         interactive: step_interactive,
@@ -1331,19 +1325,15 @@ impl<'a> WorkflowRunner<'a> {
                         workflow_name,
                         log_path: options.log_path.as_deref(),
                         base_env: step_base_env,
-                        process_env,
                         force_steps: effective_force,
                         force_all: options.force_all,
                         provided_requirements: &options.provided_requirements,
                         after_always: step_after_always,
                         secret_patterns: env.secret_patterns,
                         run_slots: env.run_slots,
-                        tree_outcome: tree_outcome.as_ref(),
-                        required_steps_gate: required_steps_gate.as_ref(),
-                        capture_tree_baseline_branch: env
-                            .tree_session
-                            .as_ref()
-                            .map(|session| session.baseline_branch()),
+                        results: &env.recorded_results,
+                        installer,
+                        show_run_reasons: options.show_run_reasons,
                     };
 
                     let existing_results: Vec<StepResult> = Vec::new();
@@ -1385,6 +1375,10 @@ impl<'a> WorkflowRunner<'a> {
                             run_state.stop_launching = true;
                             break;
                         }
+                        Ok(PreparedStep::RunFirst(first)) => {
+                            run_state.run_first(&mut scheduler, &env, &first, idx);
+                            continue;
+                        }
                         Ok(PreparedStep::DeferredForPrompt) => {
                             deferred_prompt.push(idx);
                             continue;
@@ -1398,7 +1392,6 @@ impl<'a> WorkflowRunner<'a> {
                                 &mut ActionStores {
                                     snapshot_store,
                                     satisfaction_cache,
-                                    tree_result_store,
                                     state: state.as_deref_mut(),
                                     state_project_id,
                                 },
@@ -1410,10 +1403,10 @@ impl<'a> WorkflowRunner<'a> {
                                 start.elapsed(),
                             );
                         }
-                        Ok(PreparedStep::ReadyToRun { needs_force }) => {
+                        Ok(PreparedStep::ReadyToRun(ready)) => {
                             let active = ActiveStep {
                                 step_display,
-                                needs_force,
+                                ready: *ready,
                                 step_interactive,
                                 step_after_always,
                                 retry_count: 0,
@@ -1433,7 +1426,6 @@ impl<'a> WorkflowRunner<'a> {
                         scheduler: &mut scheduler,
                         snapshot_store,
                         satisfaction_cache,
-                        tree_result_store,
                         state: state.as_deref_mut(),
                         state_project_id,
                         workflow_display,
@@ -1493,7 +1485,6 @@ impl<'a> WorkflowRunner<'a> {
                         scheduler: &mut scheduler,
                         snapshot_store,
                         satisfaction_cache,
-                        tree_result_store,
                         state: state.as_deref_mut(),
                         state_project_id,
                         workflow_display,

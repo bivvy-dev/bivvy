@@ -1,10 +1,17 @@
 name: turbo-build
-description: "Set up Turborepo workspace"
+description: "Build Turborepo workspace packages. Needs the input output: a folder or file the build creates, relative to the project. If the build creates several, name one that shows it finished, and keep the others in .gitignore. If you replace the command, set checks for its output too"
 category: monorepo
 version: "1.0.0"
 platforms: [macos, linux, windows]
 
 detectors: [turborepo-project.file]
+
+inputs:
+  output:
+    description: "Folder or file the build creates, relative to the project"
+    type: path
+    required: true
+    example: apps/web/dist
 
 step:
   title: "Set up Turborepo workspace"
@@ -12,15 +19,17 @@ step:
   command: "npx turbo build"
   requires:
     - node
+  input_files:
+    - "!${output}"
+    - "!${output}/**"
+    - "!**/.turbo/**"
+    - "!**/node_modules/.cache/**"
   checks:
     - type: presence
-      target: node_modules/.cache/turbo
+      target: "${output}"
+      kind: file
     - type: change
-      target: turbo.json
-      on_change: proceed
-    - type: change
-      target: "packages/*/package.json"
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Builds all workspace packages using Turborepo pipeline"

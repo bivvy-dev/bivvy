@@ -51,6 +51,7 @@ pub struct MockUI {
     prompt_responses: HashMap<String, String>,
     prompt_queues: HashMap<String, VecDeque<String>>,
     prompts_shown: Vec<String>,
+    questions_shown: Vec<String>,
     /// Fallback response for any prompt key not in `prompt_responses` or `prompt_queues`.
     default_prompt_response: Option<String>,
     /// Set of prompt keys that should fail with an error instead of returning a value.
@@ -164,6 +165,11 @@ impl MockUI {
         &self.prompts_shown
     }
 
+    /// Get the text of all questions that were shown.
+    pub fn questions_shown(&self) -> &[String] {
+        &self.questions_shown
+    }
+
     /// Check if a specific message was shown.
     pub fn has_message(&self, msg: &str) -> bool {
         self.messages.iter().any(|m| m.contains(msg))
@@ -206,6 +212,7 @@ impl MockUI {
         self.spinners.clear();
         self.error_blocks.clear();
         self.prompts_shown.clear();
+        self.questions_shown.clear();
     }
 }
 
@@ -250,6 +257,7 @@ impl OutputWriter for MockUI {
 impl Prompter for MockUI {
     fn prompt(&mut self, prompt: &Prompt) -> Result<PromptResult> {
         self.prompts_shown.push(prompt.key.clone());
+        self.questions_shown.push(prompt.question.clone());
 
         if self.failing_prompt_keys.contains(&prompt.key) {
             return Err(crate::error::BivvyError::ShellError {
@@ -259,8 +267,6 @@ impl Prompter for MockUI {
 
         let is_confirm = matches!(prompt.prompt_type, PromptType::Confirm);
         let is_multiselect = matches!(prompt.prompt_type, PromptType::MultiSelect { .. });
-
-        // Check queued responses first (for keys called multiple times)
         if let Some(queue) = self.prompt_queues.get_mut(&prompt.key) {
             if let Some(response) = queue.pop_front() {
                 if is_confirm {
@@ -275,8 +281,6 @@ impl Prompter for MockUI {
                 return Ok(PromptResult::String(response));
             }
         }
-
-        // Return pre-configured response if available
         if let Some(response) = self.prompt_responses.get(&prompt.key) {
             if is_confirm {
                 let val = matches!(response.as_str(), "true" | "yes" | "y" | "1");
@@ -289,8 +293,6 @@ impl Prompter for MockUI {
             }
             return Ok(PromptResult::String(response.clone()));
         }
-
-        // Fall back to default_prompt_response if set (before prompt.default)
         if let Some(ref response) = self.default_prompt_response {
             if is_confirm {
                 let val = matches!(response.as_str(), "true" | "yes" | "y" | "1");
@@ -303,8 +305,6 @@ impl Prompter for MockUI {
             }
             return Ok(PromptResult::String(response.clone()));
         }
-
-        // Fall back to default if available
         if let Some(default) = &prompt.default {
             if is_confirm {
                 let val = matches!(default.as_str(), "true" | "yes" | "y" | "1");
@@ -317,8 +317,6 @@ impl Prompter for MockUI {
             }
             return Ok(PromptResult::String(default.clone()));
         }
-
-        // Return type-appropriate empty for last resort (for testing)
         if is_confirm {
             return Ok(PromptResult::Bool(false));
         }
@@ -745,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_ui_captures_error_blocks() {
+    fn mock_ui_captures_error_blocks_and_their_parts() {
         let mut ui = MockUI::new();
 
         ui.show_error_block(
@@ -761,7 +759,6 @@ mod tests {
         assert_eq!(output, "Cannot find module 'webpack'");
         assert_eq!(hint.as_deref(), Some("Run `npm install` first"));
         assert_eq!(*indent, 6);
-        // Delegates to errors, messages, hints
         assert!(ui.has_error("npm run build"));
         assert!(ui.has_message("Cannot find module"));
         assert!(ui.has_hint("npm install"));
@@ -808,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_ui_queued_responses_returned_in_order() {
+    fn mock_ui_queued_responses_come_in_order_and_then_nothing() {
         let mut ui = MockUI::new();
         ui.queue_prompt_responses("recovery_bundler", vec!["shell", "retry"]);
 
@@ -821,12 +818,11 @@ mod tests {
 
         assert_eq!(ui.prompt(&prompt).unwrap().as_string(), "shell");
         assert_eq!(ui.prompt(&prompt).unwrap().as_string(), "retry");
-        // Queue exhausted, falls back to empty string (no set_prompt_response or default)
         assert_eq!(ui.prompt(&prompt).unwrap().as_string(), "");
     }
 
     #[test]
-    fn mock_ui_queued_responses_fallback_to_set_response() {
+    fn mock_ui_uses_the_set_response_after_the_queued_ones() {
         let mut ui = MockUI::new();
         ui.set_prompt_response("key", "fallback");
         ui.queue_prompt_responses("key", vec!["first"]);
@@ -839,7 +835,6 @@ mod tests {
         };
 
         assert_eq!(ui.prompt(&prompt).unwrap().as_string(), "first");
-        // Queue exhausted, falls back to set_prompt_response
         assert_eq!(ui.prompt(&prompt).unwrap().as_string(), "fallback");
     }
 

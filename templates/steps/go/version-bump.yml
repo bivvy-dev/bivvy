@@ -1,5 +1,5 @@
 name: version-bump
-description: "Bump version by creating a Git tag following Go module conventions"
+description: "Print the next version tag for a Go module. Create the tag yourself with git tag"
 category: go
 version: "1.0.0"
 platforms: [macos, linux, windows]
@@ -22,26 +22,34 @@ inputs:
 
 step:
   title: "Bump version"
-  description: "Create a new semver Git tag for the Go module"
+  description: "Work out the next semver Git tag for the Go module and print it"
   requires:
     - go
   command: |
-    latest=$(git tag -l 'v*' --sort=-v:refname | head -1)
-    if [ -z "$latest" ]; then
-      latest="v0.0.0"
+    bump="${bump}"
+    fail() { echo "$1. Nothing was changed." >&2; exit 1; }
+    tags=$(git tag -l 'v*' --sort=-v:refname) || fail "Can't list the Git tags"
+    if [ -n "$tags" ]; then
+      current=$(printf '%s\n' "$tags" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | awk 'NR == 1')
+    else
+      current=0.0.0
     fi
-    major=$(echo "$latest" | sed 's/^v//' | cut -d. -f1)
-    minor=$(echo "$latest" | sed 's/^v//' | cut -d. -f2)
-    patch=$(echo "$latest" | sed 's/^v//' | cut -d. -f3)
-    case "${bump}" in
-      patch) patch=$((patch + 1)) ;;
-      minor) minor=$((minor + 1)); patch=0 ;;
-      major) major=$((major + 1)); minor=0; patch=0 ;;
-      *) echo "v${bump}"; exit 0 ;;
+    case "$bump" in
+      patch|minor|major)
+        lines=$(printf '%s\n' "$current" | wc -l | tr -d ' ')
+        if [ "$lines" -ne 1 ] || ! printf '%s\n' "$current" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+          fail "Can't read a version such as 1.2.3 from the Git tags (found '$current'). Set bump to the full new version instead"
+        fi
+        new_version=$(printf '%s\n' "$current" | awk -F. -v part="$bump" '{
+          if (part == "major") print ($1 + 1) ".0.0"
+          else if (part == "minor") print $1 "." ($2 + 1) ".0"
+          else print $1 "." ($2 + 0) "." ($3 + 1)
+        }')
+        ;;
+      *) new_version="$bump" ;;
     esac
-    echo "v${major}.${minor}.${patch}"
-
-  precondition:
-    type: execution
-    command: "git --version"
-    validation: success
+    if ! printf '%s\n' "$new_version" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.+-]+)?$'; then
+      fail "'$new_version' is not a version such as 1.2.3"
+    fi
+    echo "v$new_version"
+  force: true

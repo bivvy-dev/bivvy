@@ -68,6 +68,11 @@ pub struct StepState {
     /// Duration of the last run in milliseconds.
     pub duration_ms: Option<u64>,
 
+    /// When this step last ran and succeeded, unless a later run did not succeed.
+    /// Unlike `last_run`, a step whose check passed does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success: Option<DateTime<Utc>>,
+
     /// Error or failure reason from the last run (if failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -77,6 +82,15 @@ pub struct StepState {
     /// populate SnapshotStore baselines, then cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watches_hash: Option<String>,
+}
+
+impl StepState {
+    /// Return when the step last ran and succeeded, unless a later run did not succeed.
+    pub fn last_successful_run(&self) -> Option<DateTime<Utc>> {
+        let ran_and_succeeded = self.status == StepStatus::Success && self.duration_ms.is_some();
+        self.last_success
+            .or(self.last_run.filter(|_| ran_and_succeeded))
+    }
 }
 
 /// A baseline migration entry extracted from v1 state.
@@ -301,8 +315,6 @@ impl StateStore {
         self.steps.insert(name.to_string(), state);
     }
 
-    // --- Step State Tracking ---
-
     /// Record a step execution result.
     pub fn record_step_result(
         &mut self,
@@ -322,8 +334,17 @@ impl StateStore {
         error: Option<String>,
     ) {
         let now = Utc::now();
+        let last_success = match status {
+            StepStatus::Success => Some(now),
+            StepStatus::Failed | StepStatus::Cancelled => None,
+            _ => self
+                .steps
+                .get(step)
+                .and_then(StepState::last_successful_run),
+        };
         let state = StepState {
             last_run: Some(now),
+            last_success,
             status,
             duration_ms: Some(duration.as_millis() as u64),
             error: if status == StepStatus::Failed {
@@ -359,8 +380,13 @@ impl StateStore {
             return;
         }
 
+        let last_success = self
+            .steps
+            .get(step)
+            .and_then(StepState::last_successful_run);
         let state = StepState {
             last_run: Some(now),
+            last_success,
             status: StepStatus::Success,
             duration_ms: None,
             error: None,
@@ -418,8 +444,6 @@ impl StateStore {
         self.steps.clear();
     }
 
-    // --- Query Methods ---
-
     /// Get a summary for the status command.
     pub fn status_summary(&self) -> StatusSummary {
         StatusSummary {
@@ -437,6 +461,7 @@ impl Default for StepState {
     fn default() -> Self {
         Self {
             last_run: None,
+            last_success: None,
             status: StepStatus::NeverRun,
             duration_ms: None,
             error: None,
@@ -472,6 +497,7 @@ mod tests {
             StepState {
                 status: StepStatus::Success,
                 last_run: Some(Utc::now()),
+                last_success: None,
                 duration_ms: Some(1000),
                 error: None,
                 watches_hash: None,
@@ -521,18 +547,12 @@ mod tests {
                 ..Default::default()
             },
         );
-
-        // Save state
         state.save(&project).unwrap();
-
-        // Verify no temp file remains (it should have been renamed)
         let temp_path = StateStore::state_file(&project).with_extension("yml.tmp");
         assert!(
             !temp_path.exists(),
             "Temp file should not exist after successful save"
         );
-
-        // Verify actual state file exists and is valid
         let (loaded, _) = StateStore::load(&project).unwrap();
         assert_eq!(
             loaded.get_step("test_step").unwrap().status,
@@ -789,8 +809,6 @@ mod migration_tests {
     fn migrate_v1_extracts_watches_hash_as_baseline() {
         let temp = TempDir::new().unwrap();
         let project = ProjectId::from_path(temp.path()).unwrap();
-
-        // Write a v1 state file with watches_hash
         let state_dir = StateStore::state_dir(&project);
         std::fs::create_dir_all(&state_dir).unwrap();
         let state_file = state_dir.join("state.yml");
@@ -822,8 +840,6 @@ runs: []
         assert_eq!(baselines.len(), 1);
         assert_eq!(baselines[0].step_name, "build");
         assert_eq!(baselines[0].hash, "abc123def456");
-
-        // watches_hash should be cleared after migration
         assert!(loaded.get_step("build").unwrap().watches_hash.is_none());
     }
 
@@ -831,8 +847,6 @@ runs: []
     fn migrate_v2_drops_runs_field() {
         let temp = TempDir::new().unwrap();
         let project = ProjectId::from_path(temp.path()).unwrap();
-
-        // Write a v2 state file that has runs, last_run, last_workflow
         let state_dir = StateStore::state_dir(&project);
         std::fs::create_dir_all(&state_dir).unwrap();
         let state_file = state_dir.join("state.yml");
@@ -865,7 +879,6 @@ runs:
         let (loaded, baselines) = StateStore::load(&project).unwrap();
         assert_eq!(loaded.version, 3);
         assert!(baselines.is_empty());
-        // Step state should survive the migration
         assert_eq!(
             loaded.get_step("build").unwrap().status,
             StepStatus::Success,
@@ -963,6 +976,7 @@ runs:
             "deps",
             StepState {
                 last_run: Some(past),
+                last_success: None,
                 status: StepStatus::Success,
                 duration_ms: Some(250),
                 error: None,
@@ -1097,5 +1111,48 @@ runs: []
         assert_eq!(reloaded.latest_activity(), Some(newer_ts));
         assert!(reloaded.get_step("older-step").is_some());
         assert!(reloaded.get_step("newer-step").is_some());
+    }
+
+    #[test]
+    fn only_a_successful_run_starts_the_rerun_window() {
+        let temp = TempDir::new().unwrap();
+        let project_id = ProjectId::from_path(temp.path()).unwrap();
+        let mut state = StateStore::new(&project_id);
+        let duration = std::time::Duration::from_millis(5);
+        let last_success = |state: &StateStore| {
+            state
+                .get_step("lint")
+                .and_then(StepState::last_successful_run)
+        };
+
+        state.record_step_satisfied("lint", false);
+        assert_eq!(last_success(&state), None);
+
+        state.record_step_result("lint", StepStatus::Success, duration);
+        let ran_at = last_success(&state);
+        assert!(ran_at.is_some());
+
+        state.record_step_satisfied("lint", false);
+        state.record_step_satisfied("lint", true);
+        assert_eq!(last_success(&state), ran_at);
+
+        for status in [StepStatus::Failed, StepStatus::Cancelled] {
+            state.record_step_result("lint", StepStatus::Success, duration);
+            state.record_step_result("lint", status, duration);
+            assert_eq!(last_success(&state), None, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn success_saved_by_an_earlier_version_still_counts() {
+        let saved = |duration: &str| -> StepState {
+            serde_yaml::from_str(&format!(
+                "last_run: 2026-01-02T03:04:05Z\nstatus: Success\nduration_ms: {duration}\n"
+            ))
+            .unwrap()
+        };
+
+        assert!(saved("5").last_successful_run().is_some());
+        assert_eq!(saved("null").last_successful_run(), None);
     }
 }

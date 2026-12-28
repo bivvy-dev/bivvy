@@ -22,7 +22,7 @@ bivvy add yarn-install --after bundle-install
 ```
 
 ```bash
-bivvy add pre-commit --no-workflow
+bivvy add pre-commit-install --no-workflow
 ```
 
 ## Arguments
@@ -51,7 +51,7 @@ bivvy add pre-commit --no-workflow
 
 `bivvy add` only edits `.bivvy/config.yml`, so it checks the new step name against that file alone. To find the template, it loads the full merged config, including remote `extends:` and `template_sources:` URLs. Bivvy asks you to approve each new remote URL before it downloads it. When no one can answer the question, an unapproved URL stops the command with exit code `2`. Pass `--trust` to approve it. See [Approve remote URLs](../configuration/index.md#approve-remote-urls).
 
-The generated step block matches the format from `bivvy init` — a template reference with commented-out details:
+The new step names the template and shows its command as a comment:
 
 ```yaml
 steps:
@@ -60,10 +60,19 @@ steps:
   bundle-install:
     template: bundle-install
     # command: bundle install
-    # check:
-    #   type: execution
-    #   command: "bundle check"
-    #   validation: success
+```
+
+A command with several lines is shown as its first line, followed by how many more lines there are.
+
+Some templates, such as `turbo-build`, need a value that Bivvy can't know. The
+comment then shows the line to add. Until you add it, a run that includes the step stops
+with exit code `2`:
+
+```yaml
+  turbo-build:
+    template: turbo-build
+    # command: npx turbo build
+    # Needed, with your own value: inputs: { output: apps/web/dist }
 ```
 
 ## Examples
@@ -103,36 +112,37 @@ Adds the `rails-db` step to the `ci` workflow instead of `default`.
 ### Add without a workflow
 
 ```bash
-bivvy add pre-commit --no-workflow
+bivvy add pre-commit-install --no-workflow
 ```
 
 Adds the step to the config but doesn't add it to any workflow. Useful for steps you'll reference in custom workflows later.
 
 ### Discover templates first
 
+See all templates:
+
 ```bash
-# See what's available
 bivvy templates
+```
 
-# Filter to a category
+See one category:
+
+```bash
 bivvy templates --category ruby
-
-# Add one
-bivvy add rails-db
 ```
 
 ## Error Cases
 
 | Error | Cause |
 |-------|-------|
-| "No configuration found" | No `.bivvy/config.yml` exists — run `bivvy init` first |
+| "No configuration found" | No `.bivvy/config.yml` exists - run `bivvy init` first |
 | "Unknown template" | The template name doesn't match any built-in, local, or remote template |
-| "Step already exists" | A step with that name already exists — use `--as` to pick a different name |
+| "Step already exists" | A step with that name already exists - use `--as` to pick a different name |
 | "Untrusted remote ... URL" | A new remote URL was not approved - pass `--trust` to approve it |
 
 ## See Also
 
-- [`bivvy templates`](./templates.md) — Browse available templates
-- [`bivvy init`](./init.md) — Initialize configuration from scratch
-- [`bivvy list`](./list.md) — List configured steps and workflows
-- [Templates Overview](../templates/index.md) — How the template system works
+- [`bivvy templates`](./templates.md) - Browse available templates
+- [`bivvy init`](./init.md) - Initialize configuration from scratch
+- [`bivvy list`](./list.md) - List configured steps and workflows
+- [Templates Overview](../templates/index.md) - How the template system works

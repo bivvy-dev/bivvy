@@ -12,24 +12,23 @@ step:
   command: "./gradlew dependencies"
   requires:
     - java
+  input_files:
+    - "**/build.gradle"
+    - "**/build.gradle.kts"
+    - "**/settings.gradle"
+    - "**/settings.gradle.kts"
+    - "**/gradle.properties"
+    - "**/gradle.lockfile"
+    - "gradle/**"
+    - "buildSrc/**"
+    - "!**/build/**"
+    - "!**/.gradle/**"
   checks:
     - type: presence
       target: .gradle
+      kind: file
     - type: change
-      target: build.gradle.kts
-      on_change: proceed
-    - type: change
-      target: build.gradle
-      on_change: proceed
-    - type: change
-      target: settings.gradle.kts
-      on_change: proceed
-    - type: change
-      target: settings.gradle
-      on_change: proceed
-    - type: change
-      target: gradle.properties
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Dependencies are cached in ~/.gradle/caches and .gradle/"

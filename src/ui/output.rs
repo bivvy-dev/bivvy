@@ -91,10 +91,6 @@ impl Output {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Named OutputSink implementations
-// ---------------------------------------------------------------------------
-
 use crate::shell::command::{OutputLine, OutputSink};
 
 /// Streams command output lines to stdout with a fixed indent.
@@ -178,13 +174,21 @@ impl OutputSink for FixOutputSink {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Presenter label helpers
-// ---------------------------------------------------------------------------
-
 /// Format a label for a step whose `satisfied_when` conditions all passed.
 pub fn satisfaction_label(description: &str) -> String {
     format!("Satisfied ({})", description)
+}
+
+/// Format a label for a step that is skipped because it passed before, from a
+/// description such as "passed 5 minutes ago with the same inputs".
+pub fn already_passed_label(description: &str) -> String {
+    let details = description.strip_prefix("passed ").unwrap_or(description);
+    format!("Already passed ({details})")
+}
+
+/// Format a label for a step whose `satisfied_when` conditions passed, for the summary.
+pub fn already_satisfied_label(description: &str) -> String {
+    format!("Already satisfied ({description})")
 }
 
 /// Format a label for a step whose check passed (work already done).
@@ -264,16 +268,11 @@ mod tests {
         assert_eq!(ui_mode, OutputMode::Silent);
     }
 
-    // --- OutputSink tests ---
-
     #[test]
     fn verbose_stream_sink_skips_empty_lines() {
         let sink = VerboseStreamSink::new(6);
-        // Empty and whitespace-only lines should be skipped (no panic, no output).
-        // Can't easily capture stdout in a unit test, so verify the call doesn't panic.
         sink.write_line(OutputLine::Stdout("".to_string()));
         sink.write_line(OutputLine::Stdout("   ".to_string()));
-        // Verify the struct constructs with the right indent
         assert_eq!(sink.indent, "      ");
     }
 
@@ -304,13 +303,23 @@ mod tests {
         sink.write_line(OutputLine::Stdout("".to_string()));
     }
 
-    // --- Label helper tests ---
-
     #[test]
     fn satisfaction_label_formats() {
         assert_eq!(
             satisfaction_label("node_modules exists"),
             "Satisfied (node_modules exists)"
+        );
+    }
+
+    #[test]
+    fn already_passed_and_already_satisfied_labels_format() {
+        assert_eq!(
+            already_passed_label("passed 5 minutes ago with the same inputs"),
+            "Already passed (5 minutes ago with the same inputs)"
+        );
+        assert_eq!(
+            already_satisfied_label("dist exists"),
+            "Already satisfied (dist exists)"
         );
     }
 

@@ -179,6 +179,36 @@ fn list_prompt_no_exits_2() {
 }
 
 #[test]
+fn environment_variable_cannot_trust_a_url() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(GET).path("/base.yml");
+        then.status(200).body(SHARED_BASE);
+    });
+    let (project, url) = extends_project(&server);
+    let home = TempDir::new().unwrap();
+    let variable = format!("TRUST_URL_{}", url.to_uppercase());
+
+    let mut session = spawn_in_terminal_with_env(
+        project.path(),
+        home.path(),
+        &["list"],
+        &[(variable.as_str(), "yes")],
+    );
+    let (text, status) = finish(&mut session);
+
+    assert!(
+        text.contains(&format!(
+            "Untrusted remote config URL rejected by user: {url}"
+        )),
+        "got:\n{text}"
+    );
+    assert_eq!(status, WaitStatus::Exited(session.get_process().pid(), 2));
+    mock.assert_calls(0);
+    assert!(!trusted_urls(home.path()).contains(&url));
+}
+
+#[test]
 fn config_merged_json_never_prompts_in_terminal() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {

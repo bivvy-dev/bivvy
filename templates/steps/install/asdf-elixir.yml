@@ -7,7 +7,7 @@ platforms: [macos, linux]
 step:
   title: "Install Elixir"
   description: "Install the project's Elixir version using asdf"
-  command: "asdf plugin add elixir 2>/dev/null; asdf install elixir"
+  command: "asdf plugin add erlang 2>/dev/null; asdf plugin add elixir 2>/dev/null; asdf install erlang && asdf install elixir"
   requires:
     - asdf
   check:

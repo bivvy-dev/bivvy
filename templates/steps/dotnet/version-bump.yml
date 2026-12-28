@@ -24,28 +24,49 @@ step:
   title: "Bump version"
   description: "Update Version property in .csproj file"
   command: |
-    csproj=$(find . -maxdepth 2 -name '*.csproj' | head -1)
-    if [ -z "$csproj" ]; then
-      echo "No .csproj file found" >&2; exit 1
+    bump="${bump}"
+    fail() { echo "$1. Nothing was changed." >&2; exit 1; }
+    projects=$(find . -maxdepth 2 -name '*.csproj')
+    file=$(printf '%s\n' "$projects" | while IFS= read -r project; do grep -l '<Version>' "$project"; done)
+    [ -n "$file" ] || file="$projects"
+    [ -f "$file" ] || fail "Expected one .csproj file with a <Version>, found: $file"
+    count=$(grep -c '<Version>' "$file")
+    if [ "$count" -gt 1 ]; then
+      fail "Expected one <Version> in $file, found $count"
     fi
-    current=$(grep -oP '<Version>\K[^<]+' "$csproj" 2>/dev/null || echo "0.0.0")
-    major=$(echo "$current" | cut -d. -f1)
-    minor=$(echo "$current" | cut -d. -f2)
-    patch=$(echo "$current" | cut -d. -f3)
-    case "${bump}" in
-      patch) patch=$((patch + 1)) ;;
-      minor) minor=$((minor + 1)); patch=0 ;;
-      major) major=$((major + 1)); minor=0; patch=0 ;;
-      *) major=$(echo "${bump}" | cut -d. -f1); minor=$(echo "${bump}" | cut -d. -f2); patch=$(echo "${bump}" | cut -d. -f3) ;;
+    current=$(sed -nE 's/.*<Version>([^<]*)<\/Version>.*/\1/p' "$file")
+    case "$bump" in
+      patch|minor|major)
+        lines=$(printf '%s\n' "$current" | wc -l | tr -d ' ')
+        if [ "$lines" -ne 1 ] || ! printf '%s\n' "$current" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+          fail "Can't read a version such as 1.2.3 from $file (found '$current'). Set bump to the full new version instead"
+        fi
+        new_version=$(printf '%s\n' "$current" | awk -F. -v part="$bump" '{
+          if (part == "major") print ($1 + 1) ".0.0"
+          else if (part == "minor") print $1 "." ($2 + 1) ".0"
+          else print $1 "." ($2 + 0) "." ($3 + 1)
+        }')
+        ;;
+      *) new_version="$bump" ;;
     esac
-    new_version="${major}.${minor}.${patch}"
-    if grep -q '<Version>' "$csproj"; then
-      sed -i.bak "s|<Version>${current}</Version>|<Version>${new_version}</Version>|" "$csproj" && rm -f "${csproj}.bak"
-    else
-      sed -i.bak "s|</PropertyGroup>|  <Version>${new_version}</Version>\n  </PropertyGroup>|" "$csproj" && rm -f "${csproj}.bak"
+    if ! printf '%s\n' "$new_version" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.+-]+)?$'; then
+      fail "'$new_version' is not a version such as 1.2.3"
     fi
-
+    edit_version() {
+      if [ "$count" -eq 1 ]; then
+        sed -E "s/<Version>[^<]*</<Version>$new_version</" "$file"
+      else
+        awk -v version="$new_version" '!added && /^[[:space:]]*<\/PropertyGroup>/ { print "    <Version>" version "</Version>"; added = 1 } { print }' "$file"
+      fi
+    }
+    updated="$file.bivvy-new"
+    if ! edit_version > "$updated" || ! grep -Fq "<Version>$new_version</Version>" "$updated"; then
+      rm -f "$updated"
+      fail "Can't write the new version to $file"
+    fi
+    cat "$updated" > "$file" && rm -f "$updated"
   precondition:
     type: execution
-    command: "dotnet --version"
+    command: 'find . -maxdepth 2 -name ''*.csproj'' | grep -q .'
     validation: success
+  force: true

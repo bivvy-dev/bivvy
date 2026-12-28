@@ -10,16 +10,17 @@ step:
   title: "Download Go dependencies"
   description: "Download module dependencies using go mod"
   command: "go mod download"
-  checks:
-    - type: execution
-      command: "go mod verify"
-      validation: success
-    - type: change
-      target: go.mod
-      on_change: proceed
-    - type: change
-      target: go.sum
-      on_change: proceed
+  input_files:
+    - "**/go.mod"
+    - "**/go.sum"
+    - "go.work"
+    - "go.work.sum"
+    - "!vendor/**"
+    - "!**/node_modules/**"
+  check:
+    type: execution
+    command: 'GOPROXY=off go mod download'
+    validation: success
 
 environment_impact:
   note: "Modules are cached in $GOPATH/pkg/mod"

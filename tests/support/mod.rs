@@ -59,6 +59,16 @@ pub fn bivvy_cmd(project: &Path, home: &Path) -> Command {
 
 #[cfg(unix)]
 pub fn spawn_bivvy_run(project: &Path, home: &Path, args: &[&str]) -> Child {
+    spawn_bivvy_run_with_env(project, home, args, &[])
+}
+
+#[cfg(unix)]
+pub fn spawn_bivvy_run_with_env(
+    project: &Path,
+    home: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Child {
     let bin = assert_cmd::cargo::cargo_bin("bivvy");
     let mut cmd = StdCommand::new(bin);
     cmd.args(args)
@@ -67,6 +77,7 @@ pub fn spawn_bivvy_run(project: &Path, home: &Path, args: &[&str]) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     isolate_bivvy_environment(&mut cmd, home);
+    cmd.envs(env.iter().copied());
     cmd.spawn().expect("failed to spawn bivvy")
 }
 

@@ -50,11 +50,10 @@ Sensitive steps receive special treatment:
 
 ## Auto-Run Behavior
 
-By default, steps that need to run execute automatically, and steps that
-are already satisfied (via `satisfied_when`, `check`/`checks`, or a recent
-successful run) are skipped silently. Set `prompt_on_rerun: true` to be
-asked before re-running a step that was satisfied only because it ran
-recently. You can control all of this per-step:
+By default, steps that need to run start without asking. Bivvy skips a step
+when its `satisfied_when` or `check` passes, or when it already passed with the
+same [inputs](state.md#recorded-results). Set `prompt_on_rerun: true` to be
+asked first when a step passed recently. You can control all of this per step:
 
 ```yaml
 steps:
@@ -62,8 +61,8 @@ steps:
     command: npm install
     auto_run: true           # run without asking (default)
     confirm: false           # always prompt before running (default: false)
-    prompt_on_rerun: false   # skip silently after a recent run
-    rerun_window: "24h"      # trust a successful run for 24 hours
+    prompt_on_rerun: false   # don't ask before skipping after a recent pass
+    rerun_window: "24h"      # run again 24 hours after the last pass
 ```
 
 Setting `confirm: true` forces the step to always prompt before running,
@@ -76,9 +75,8 @@ each step.
 
 ## Always Re-run a Step
 
-Mark a step `force: true` to always re-run it, bypassing its `check`,
-`checks`, and `satisfied_when` evaluation. Equivalent to listing the
-step in `--force` on every run:
+Set `force: true` to run a step every time, whatever its `check`, `checks`,
+`satisfied_when`, and recorded results say:
 
 ```yaml
 steps:
@@ -87,9 +85,11 @@ steps:
     force: true
 ```
 
-Preconditions still apply — they are never bypassed by force. See
-[Forcing Re-run](completed-checks.md#forcing-re-run) for the related
-CLI flags.
+- If the step also sets `confirm: true` or `sensitive: true`, Bivvy still asks before it runs.
+- Preconditions and [`requires_passed`](#requiring-passed-steps-across-runs-requires_passed) still apply.
+- Removing a step's checks does not make it run every time. Bivvy still skips it when it already passed with the same inputs.
+
+To force a step for one run only, see [Forcing Re-run](completed-checks.md#forcing-re-run).
 
 ## Continuing After Failure
 
@@ -120,6 +120,8 @@ steps:
     retry: 2
 ```
 
+Bivvy checks [`requires_passed`](#requiring-passed-steps-across-runs-requires_passed) again before each attempt. A failed attempt may have changed a file that a required step depends on. If the required step was skipped earlier in this run, Bivvy runs it once and then tries your step again. Otherwise your step is blocked.
+
 ## Run Lock
 
 Set `run_lock: true` on a step so only one locked step can run at a time in this worktree (this copy of your repository), across all runs. While it runs, Bivvy records which run, workflow, and step hold the lock.
@@ -141,6 +143,8 @@ Another run is active in this worktree (step 'test-suite' in workflow 'commit-ch
 The run that hit the lock starts no further steps. Steps it did not reach are reported as `pending`.
 
 To see whether a locked step is running, use [`bivvy status --active`](../commands/status.md#checking-for-an-active-run). To stop it and every program it started, use [`bivvy cancel`](../commands/cancel.md). Bivvy removes the lock when the step finishes, fails, or is cancelled. A lock left behind by a run that crashed is ignored.
+
+Use `run_lock` for a step that must not run twice at the same time in one folder. Without it, if two runs of the same step overlap, only the run that started last decides whether the step's work here counts as finished.
 
 ## Run-Slot Weight
 
@@ -169,7 +173,7 @@ See [Machine-Wide Run Slots and Resource Checks](settings.md#machine-wide-run-sl
 
 ## Input Files (`input_files`)
 
-When `settings.state.mode` is `tree`, set `input_files` (alias `input_globs`) to declare which files affect a step's result.
+Bivvy skips a step that already passed with the same [inputs](state.md#recorded-results). By default, all your project files count as inputs, so any change makes the step run again. Set `input_files` (alias `input_globs`) to count only the files that matter:
 
 ```yaml
 steps:
@@ -183,20 +187,60 @@ steps:
       - "!src/generated/**"
 ```
 
-- If none of the files that match `input_files` changed since the step's shared baseline, Bivvy counts the step as passed without running it.
+If none of these files changed since the step last passed, Bivvy skips it.
+
+If the step has a `check` that passes or fails, the check decides instead. To make a check notice changed input files, see [Watch all of a step's inputs](completed-checks.md#watch-all-of-a-steps-inputs).
+
+You can also set `input_files` per environment or in workflow `overrides`.
+
+### Write patterns
+
 - Write patterns relative to your project folder (the folder that holds `.bivvy/`).
 - A folder name, with or without a trailing `/`, matches every file inside it.
-- Prefix a pattern with `!` to exclude matching paths. Later patterns override earlier ones, so `!` excludes files matched by the patterns above it.
-- A list with only `!` patterns matches every file except the excluded ones.
-- Files ignored by `.gitignore` never count. A `.env` file is usually ignored, so list the variables it sets under the step's [`result_key.env`](#result-key-inputs-result_key) instead.
-- Omit `input_files` to treat any changed file relative to the baseline as requiring a run.
-- You can also override `input_files` per environment or in workflow `overrides`.
+- `*` matches names in one folder. `**` also looks in the folders inside it.
+- Start a pattern with `!` to leave files out. Later patterns override earlier ones, so `!` leaves out files matched by the patterns above it.
+- A list with only `!` patterns counts every project file except those.
 
-See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines work.
+A pattern may match nothing. When a matching file appears, changes, or is deleted, the step runs again. This lets you list files that only some projects have. If a file must exist, use a [`check`](completed-checks.md#presence) or a [precondition](#preconditions).
+
+An empty pattern, or `!` on its own, is an error. Bivvy stops with exit code `2` and names the pattern.
+
+### Count ignored files
+
+Files that `.gitignore` ignores don't count by default. They count when you point at them directly:
+
+| Pattern | Which ignored files count |
+|---|---|
+| `.env` | That file |
+| `dist` | Everything in the folder, if `.gitignore` ignores the folder or new files directly inside it |
+| `dist/**` | Everything in the folder, if `.gitignore` ignores the folder itself. Files ignored by a narrower rule, such as `dist/*.js`, don't count. |
+| `dist/*.js` | Every match, because the pattern has no `**` |
+| `src/**` | None, unless `.gitignore` ignores `src` itself |
+
+- A pattern such as `*` also counts ignored files at that level, such as `.env` or `.DS_Store`.
+- Some `.gitignore` files ignore everything and then allow certain files. In such a folder, naming the folder counts its ignored files too. This can cause extra runs, but never a missed change.
+
+### Count a file outside the project
+
+Name the file exactly:
+
+```yaml
+steps:
+  lint:
+    command: "yarn lint"
+    input_files:
+      - "src/**"
+      - "../shared/eslint.config.js"
+      - "~/.config/linter.json"
+```
+
+Wildcards don't work outside the project folder. Bivvy stops with exit code `2` and asks you to name each file.
+
+If a list names only outside files, no project files count.
 
 ## Result Key Inputs (`result_key`)
 
-When `settings.state.mode` is `tree`, set `result_key` to run a step again when something other than a file changes, such as a commit message. It affects only the step that sets it.
+Set `result_key` to run a step again when something other than a file changes, such as a commit message or the version of a tool. It affects only the step that sets it.
 
 ```yaml
 steps:
@@ -212,15 +256,30 @@ steps:
 |-------|---------|--------------|
 | `env` | `[]` | Environment variables whose values count as inputs. Bivvy never saves the values themselves. |
 | `commands` | `[]` | Commands whose output counts as an input. They run in the project folder, with the same environment variables as the step. |
-| `files` | `true` | Whether file changes count too. Set it to `false` to use only `env` and `commands`. Bivvy then ignores the step's `input_files`. |
+| `files` | `true` | Whether file changes count too. Set it to `false` to leave files out. Bivvy then ignores the step's `input_files`, and `bivvy lint` warns if you set both. |
 
 - If a value or a command's output changes, the step's earlier pass stops counting, both for reuse and for `requires_passed`. If it changes back, the earlier pass counts again.
 - If a command fails, Bivvy runs the step and does not save its result, so steps that list it in `requires_passed` stay blocked.
 - If a value or a command's output changes while the step is running, Bivvy does not save its pass.
-- With `files: false`, set at least one entry in `env` or `commands`.
+- With `files: false`, set at least one entry in `env` or `commands`. The step's command and settings still count.
 - You can also set `result_key` per environment or in workflow `overrides`. An override replaces the step's whole `result_key`.
 
-To give every step the same extra inputs, use [`settings.state.key`](settings.md#tree-keyed-state-and-shared-baselines) instead.
+To give every step the same extra inputs, use [`settings.state.key`](settings.md#state-and-recorded-results) instead.
+
+### Run again after a tool is upgraded
+
+Bivvy does not know the version of the tools in a step's `tools` list. If an upgrade should make the step run again, add the command that prints the version:
+
+```yaml
+steps:
+  lint:
+    command: "cargo clippy"
+    tools: [rust]
+    result_key:
+      commands: ["rustc --version"]
+```
+
+If a tool the step lists is not installed, earlier results don't count.
 
 ### Keep a review after a rebase
 
@@ -240,13 +299,9 @@ The command prints the difference between your staged files and the point where 
 
 ## Requiring Passed Steps Across Runs (`requires_passed`)
 
-Use `requires_passed` with `settings.state.mode: tree` to block a step until named steps have passed on their current inputs. Bivvy checks this rule on every run, including `bivvy run --only <step>`.
+Use `requires_passed` to block a step until other steps have passed on their current [inputs](state.md#recorded-results). It takes a list of step names:
 
 ```yaml
-settings:
-  state:
-    mode: tree
-
 steps:
   lint:
     command: "cargo clippy"
@@ -265,55 +320,87 @@ steps:
     requires_passed: [lint, review]
 ```
 
-If any required step has not passed on its current inputs, Bivvy refuses to run the gated step, names every missing step, and exits with code `6` (and `block_reason: "required_steps_not_passed"` under `--json`).
+This works in every project, with or without git, and with either [`settings.state.mode`](settings.md#state-and-recorded-results).
 
-By default, `requires_passed` is a hard gate: `--force`, `--force-all`, step `force: true`, and skip prompts cannot bypass it. To let `--force`, `--force-all`, step `force: true`, or a workflow `force` entry bypass a gate, use the object form with `hard: false`:
+Nothing bypasses this rule. It also applies with `--only`, `--step`, `--force`, `--force-all`, `force: true`, `--fresh`, and in every workflow. To change what a step needs, change its list. You can set a different list per environment or in workflow `overrides`. An empty list (`requires_passed: []`) removes the rule there.
 
-```yaml
-steps:
-  test:
-    command: "cargo test"
-    requires_passed:
-      steps: [lint, review]
-      hard: false
+### What counts as passed
+
+- The required step ran and passed on its current inputs, in this run or an earlier one. With `mode: tree`, a pass from another worktree counts too.
+- A passing `check` alone is not enough. If the required step is part of the run and has no pass yet, Bivvy runs it once, even if its `check` passes.
+- If the required step's `check` fails, for example because a file it created is gone, the pass does not count.
+- A step that Bivvy left alone because of [`prompt_on_rerun`](../guides/auto-run.md#prompt_on_rerun) and whose inputs changed has not passed.
+
+Bivvy checks this when the step's turn comes and again right before each attempt, including retries and after waiting for a run slot. If a required step's pass no longer counts, Bivvy runs that step once if it was skipped earlier in this run. Otherwise your step is blocked.
+
+### When a step is blocked
+
+Bivvy names each step that has not passed, says why, and shows the command to run:
+
+```text
+Blocked (required step 'lint' has no valid pass: no recorded result for the current inputs; run it with: bivvy run --only lint)
 ```
 
-- `requires_passed` only works when `settings.state.mode` is `tree` and the project is in a git repository. Otherwise Bivvy blocks the step on every run and exits with code `6`.
-- A required step's earlier pass stops counting when you change a file that matches that step's `input_files`. If the required step has no `input_files`, changing any file makes it run again.
-- A required step counts only after it has actually run and passed on the current files. If its `check` passed and Bivvy skipped it, it does not count. Run it once with `--force` to record a pass.
-- If a required step's `input_files` change while it is running, Bivvy does not save its pass.
-- In a full workflow run, Bivvy runs any in-workflow `requires_passed` prerequisites before the gated step.
-- You can override `requires_passed` per environment or in workflow `overrides`.
+Run the command it shows, then run your step again.
 
-See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how recorded results work.
+The message changes with the cause:
+
+| Message | What it means |
+|---|---|
+| `has no valid pass: no recorded result for the current inputs` | The step has not run with these inputs |
+| `has no valid pass: inputs changed since the last run in this folder` | The step has not run since its inputs changed |
+| `has no valid pass: inputs changed during the last run in this folder: src/lib.rs` | The step changed its own input files. Run it again. |
+| `has no valid pass: failed 5 minutes ago with the same inputs` | The step failed the last time it ran on these inputs |
+| `failed in this run and has to be fixed first` | Fix the failure, then run both steps |
+| `passed in this run, but its input files changed afterwards: src/lib.rs` | A later step or an edit changed the files. Bivvy does not run the step a second time in the same run. |
+| `ran, but its input files changed while it ran: src/lib.rs` | The step changed its own input files. Run it again. |
+| `asks for 'region', which has no default answer` | Run both steps together, so you can answer the question |
+
+The run exits with code `6`. If a step also failed, it exits with code `1` instead. With `--json`, the blocked step has `block_reason: "required_steps_not_passed"`. A `--dry-run` reports the block too.
+
+### Fix a config error
+
+Bivvy stops with exit code `2` before it runs anything when a list names a step that does not exist, a step requires itself, or steps require each other in a circle.
+
+Earlier versions also accepted an object with `steps` and `hard`. Bivvy now stops and shows the list to write:
+
+```text
+Step 'test': requires_passed takes a list of step names. Write it as requires_passed: [lint, review]
+```
+
+Replace this:
+
+```yaml
+requires_passed:
+  steps: [lint, review]
+  hard: false
+```
+
+With this:
+
+```yaml
+requires_passed: [lint, review]
+```
+
+The list always blocks. If you used `hard: false` to get past the rule in some cases, set a shorter list in that workflow's `overrides` or for that environment.
 
 ## Reusing Recorded Results (`reuse_recorded_result`)
 
-When `settings.state.mode` is `tree`, steps return their recorded pass without running again whenever their inputs already passed. Control this behavior per step, per environment, per workflow override, or globally under `settings.defaults.reuse_recorded_result`:
+Bivvy skips a step that already passed with the same [inputs](state.md#recorded-results). You don't need to turn this on. To turn it off for a step, set `reuse_recorded_result: false`:
 
 ```yaml
-settings:
-  state:
-    mode: tree
-  defaults:
-    reuse_recorded_result: false
-
 steps:
-  lint:
-    command: "cargo clippy"
-    input_files: ["src/**"]
-  test:
-    command: "cargo test"
-    input_files: ["src/**", "tests/**"]
-    requires_passed: [lint]
-    reuse_recorded_result: true
+  smoke-test:
+    command: "scripts/smoke-test.sh"
+    reuse_recorded_result: false
 ```
 
-- Set `reuse_recorded_result: true` to return the recorded pass without running when inputs are unchanged.
-- Set `reuse_recorded_result: false` to always run the step while still recording its pass or failure for downstream `requires_passed` gates.
-- Omit `reuse_recorded_result` to keep the default (`true` in `tree` mode, `false` in `folder` mode).
+The step then runs each time, unless its `check` or `satisfied_when` passes. Bivvy still records its result, so it counts for `requires_passed`.
 
-See [Shared Baselines and Worktree Diffs](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how recorded results work.
+- You can also set it per environment, in workflow `overrides`, or for all steps under `settings.defaults`.
+- `reuse_recorded_result: true` is the default and changes nothing, unless it overrides a broader `false`.
+- To ignore recorded results for one run, use [`bivvy run --fresh`](../commands/run.md).
+- To run a step every time, whatever its checks say, use [`force: true`](#always-re-run-a-step).
 
 ## Timeouts and No-Output Watchdog
 
@@ -356,6 +443,7 @@ steps:
     check:
       type: presence
       target: node_modules
+      kind: file
 
   bundle:
     command: bundle install
@@ -369,7 +457,7 @@ steps:
 
 - `presence`: Check if a file, directory, or binary exists
 - `execution`: Check if a command exits with code 0
-- `change`: Detect if a target has changed from baseline
+- `change`: Check if a file, or anything the step uses, has changed since the step last succeeded
 - `all`: All sub-checks must pass
 - `any`: At least one sub-check must pass
 
@@ -388,17 +476,20 @@ steps:
       - ref: install_deps.deps_present
       - type: presence
         target: "dist"
+        kind: file
+      - type: change
+        target: "."
 ```
 
-When `satisfied_when` is present, it takes priority over `check` -- if
-the conditions fail, the step runs even if `check` alone would have
-passed. See [Checks](completed-checks.md#satisfied_when) for the full
+When a step has `satisfied_when` conditions, they decide alone. If they
+don't all pass, the step runs, even if its `check` would have passed. See [Checks](completed-checks.md#satisfied_when) for the full
 syntax and evaluation rules.
 
 ## Preconditions
 
 A precondition is a gate that must pass before a step runs. If the
-precondition fails, the step fails immediately with a hard error.
+precondition does not pass, the step is blocked and does not run. The run exits
+with code `6`, or `1` if another step failed.
 
 ```yaml
 steps:
@@ -417,8 +508,11 @@ opposite semantics:
 | | `check` | `precondition` |
 |---|---|---|
 | **When check passes** | Step is skipped (already done) | Step proceeds normally |
-| **When check fails** | Step runs | Step fails (hard stop) |
+| **When check fails** | Step runs | Step is blocked |
 | **`--force` / `--force-all` behavior** | Bypasses the check | No effect (never bypassed) |
+
+To switch off the precondition of a template, see
+[Switch off a precondition](../templates/index.md#switch-off-a-precondition).
 
 ### Combining with Completed Checks
 
@@ -428,8 +522,8 @@ not on whether the step still has work to do, so it runs before Bivvy asks
 whether the work is already done. If the precondition fails, the step is
 blocked - even if its completed check passes, and even if the step was
 forced with `--force` or `--force-all`. Only once the precondition passes
-does Bivvy evaluate `satisfied_when`, then `check`/`checks`, then execution
-history to decide whether to run or skip.
+does Bivvy use `satisfied_when`, `check`/`checks`, and recorded results to
+decide whether to run or skip.
 
 ```yaml
 steps:
@@ -477,7 +571,7 @@ steps:
 ```
 
 Set `env_file_optional: true` to silently skip a missing env file
-instead of failing — useful when the file may exist on developer
+instead of failing - useful when the file may exist on developer
 machines but not in CI:
 
 ```yaml
@@ -508,16 +602,17 @@ steps:
 Bivvy layers env vars from broadest scope to narrowest, then lets the
 shell win on top. Lowest priority first:
 
-1. `settings.env_file` — global file declared in
+1. `settings.env_file` - global file declared in
    [project settings](settings.md#global-environment-variables)
-2. `settings.env` — global inline values
-3. `workflow.env_file` — file declared on the active workflow
-4. `workflow.env` — inline values declared on the active workflow
-5. `step.env_file` — file declared on the step
-6. `step.env` — inline values on the step (per-environment overrides
+2. `settings.env` - global inline values
+3. `workflow.env_file` - file declared on the workflow that lists the step
+4. `workflow.env` - inline values declared on the workflow that lists the step
+5. `step.env_file` - file declared on the step
+6. `step.env` - inline values on the step (per-environment overrides
    are merged into this layer; see
    [Per-Environment Overrides](#per-environment-overrides))
-7. **Parent process environment** — variables exported in your shell
+7. `workflow.overrides.<step>.env` - values a workflow sets for this step
+8. **Parent process environment** - variables exported in your shell
 
 The parent process env wins last, so
 `DATABASE_URL=postgres://override bivvy run` will override any
@@ -553,7 +648,7 @@ steps:
     after_always: true
 ```
 
-You can also set `after_always` as a global default under `settings.defaults.after_always`, as a workflow default under `workflows.<name>.settings.after_always`, or per step inside `workflows.<name>.overrides.<step>.after_always`.
+You can also set `after_always` as a global default under `settings.defaults.after_always`, as a default for the steps a workflow lists under `workflows.<name>.settings.after_always`, or per step inside `workflows.<name>.overrides.<step>.after_always`.
 
 Every `after` command receives the step outcome in environment variables, whether or not `after_always` is set:
 
@@ -584,8 +679,8 @@ steps:
       - postgres-server
 ```
 
-When a requirement is missing, Bivvy offers to install it before running
-the step. See [Requirements](requirements.md) for the full list of
+If the step has to run and a requirement is missing, Bivvy offers to install it.
+Without it, the step and the steps that depend on it are blocked. See [Requirements](requirements.md) for the full list of
 built-in requirement names and custom requirement definitions.
 
 ## Environment Filtering

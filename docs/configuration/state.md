@@ -1,6 +1,6 @@
 # State Management
 
-Bivvy tracks execution state to enable smart re-runs, skip completed steps, and detect when watched files have changed.
+Bivvy remembers how each step ended, so it can skip work that is already done and notice when files have changed.
 
 ## How State Works
 
@@ -8,8 +8,8 @@ When you run Bivvy, it:
 
 1. Identifies your project using a hash of the path and git remote
 2. Loads any existing state from `~/.bivvy/projects/{hash}/` (or `~/.bivvy/repos/{hash}/` in tree mode)
-3. Tracks which steps run, skip, or fail
-4. Saves per-step state after each workflow execution
+3. Skips each step whose work is already done
+4. Records whether each step that runs passes or fails
 5. Appends a structured event log of the run to `~/.bivvy/logs/`
 
 ## Project Identification
@@ -19,57 +19,92 @@ Projects are uniquely identified by combining:
 - The absolute path to the project root
 - The git remote URL (if available)
 
-This produces a stable hash used as the state directory name, ensuring state persists even if you rename the project folder (as long as the git remote stays the same).
+If you move or rename the project folder, or change its git remote, Bivvy treats it as a new project. Steps without a passing `check` then run again. The same happens if you delete the folder and create it again in the same place.
 
-## Shared Baselines and Worktree Diffs (`mode: tree`)
+With [`mode: tree`](#share-results-between-worktrees), only the location of the repository's main folder matters. You can move the other worktrees and keep their results.
 
-If you work across many git worktrees of the same repository, per-folder state treats every worktree as a brand new project. A worktree is an extra checkout of the same repository in another folder.
+## Recorded Results
 
-To share step results across every worktree of a repository, set `settings.state.mode` to `tree`:
+Each time a step runs, Bivvy records whether it passed or failed, together with the step's inputs. Inputs are everything Bivvy compares to decide whether an earlier result still counts:
+
+- The files that affect the step. These are all your project files, unless you list [`input_files`](steps.md#input-files-input_files).
+- The step's command and its `before` and `after` commands, with their variables filled in.
+- The environment variables your config sets for the step, including those from an `env_file`.
+- The names of the tools the step requires.
+- Your operating system and processor type.
+- Anything you add with [`result_key`](steps.md#result-key-inputs-result_key) or [`settings.state.key`](settings.md#state-and-recorded-results).
+
+This works the same way in every project, whether or not you list `input_files` or share results between worktrees.
+
+### When a step is skipped because it passed before
+
+If a step has no `check` or `satisfied_when`, or its `check` can't decide, Bivvy looks for a recorded result. It skips the step when all of these are true:
+
+- The newest result for the current inputs is a pass. A newer failure cancels an older pass.
+- The step's last run in this folder was not interrupted or cancelled, and its inputs did not change while it ran.
+- If the `check` names something that must exist, that thing is there, and the step's last run in this folder passed with the same inputs.
+- The step has run in this folder. With [`mode: tree`](#share-results-between-worktrees), a pass from another folder is enough, unless the `check` names something that must exist.
+
+A pass does not expire. If you change a file and then change it back, the earlier pass counts again.
+
+A passing `check` also skips a step, but it is not recorded as a pass. See [How Bivvy decides whether to skip a step](completed-checks.md#how-satisfaction-is-evaluated).
+
+### When a result is not recorded as a pass
+
+If a step changes its own input files, such as a formatter that rewrites your code, the first run does not count as a pass. The next run does, if it changes nothing.
+
+If a step writes a file that is different each time, such as a log or a time stamp, that step and others that count the file run every time. Add the file to `.gitignore`, or list only the files that matter in [`input_files`](steps.md#input-files-input_files). To find the file, run `bivvy run --verbose`. The `Reason:` line of the step that writes the file names it.
+
+If Bivvy can't read an input file, it can't compare the step with earlier runs. The step runs each time until the file can be read.
+
+If a step's command uses an answer to a question that you have not answered yet, Bivvy asks and runs the step. When nobody can be asked, Bivvy uses the question's default answer to compare.
+
+### What counts as your files
+
+- **In a git repository:** tracked files and new files that `.gitignore` does not ignore. Uncommitted changes count. Committing a file without changing it makes no difference.
+- **Without a git repository:** every file in the project folder. If git is installed, Bivvy still follows your `.gitignore` files. If git is not installed, ignored files count too.
+
+Bivvy's own run lock files and version control folders such as `.git` never count.
+
+### What Bivvy can't see
+
+Bivvy only compares the inputs above. It does not notice changes to a database, a remote server, or a variable that is set only in your shell. To count these, add them with [`result_key`](steps.md#result-key-inputs-result_key), or give the step a [`check`](completed-checks.md).
+
+If you edit a file while Bivvy is skipping several steps in a row, it may notice the edit only on the next run.
+
+## Share Results Between Worktrees
+
+A worktree is an extra checkout of the same repository in another folder. By default, each folder keeps its own results. To let every worktree of a repository use the same results, set `settings.state.mode` to `tree`:
 
 ```yaml
 settings:
   state:
     mode: tree
-    baseline_branch: main
-    key:
-      platform: true
-      settings: true
-      environment: false
-      workflow: false
-      env: []
-      commands: []
 
 steps:
-  rust-tests:
-    command: "cargo test"
+  lint:
+    command: "cargo clippy"
     input_files:
       - "src/**"
-      - "tests/**"
       - "Cargo.toml"
       - "Cargo.lock"
 ```
 
-When `settings.state.mode` is `tree`:
+When `lint` passes in one worktree, Bivvy skips it in every other worktree where its inputs are the same.
 
-1. **Shared baseline:** Each clean passing run on `baseline_branch` (default `main`) records your files at that point as the shared baseline for the step. A baseline is kept separately for each platform and for each version of the step's settings (its command, hooks, YAML environment variables, `env_file` path, `requires_sudo`, and `input_files`).
-2. **Per-worktree comparison:** In any worktree of the repository, Bivvy compares your current files against the shared baseline. If no changed file matches the step's `input_files` patterns, the step counts as passed without running.
-3. **Changed inputs:** If a changed file matches the step's `input_files` (or if no `input_files` are configured and any file differs), the step runs and records its outcome for exactly those files.
-4. **Reusing earlier passes:** If an earlier run passed on exactly the same files, or on the same contents in the step's `input_files`, Bivvy reuses the pass without re-running when `reuse_recorded_result` is enabled (the default in `tree` mode). If the step sets [`result_key`](steps.md#result-key-inputs-result_key), the variables and command output it names must match too.
-5. **Failures never pass:** Failed runs are recorded as failures, never treated as passes, and never update the shared baseline.
-6. **Cross-run gates:** Steps with `requires_passed` verify each named prerequisite against these recorded results on every run, including `--only`, and refuse to run until every required step has passed on its current inputs.
+- **Steps that create files:** a pass from another worktree does not create the files here. Give such a step a `check` for the files it creates. See [Skip a build that is up to date](completed-checks.md#skip-a-build-that-is-up-to-date).
+- **Commands with a full path:** if a command contains a value that differs in each worktree, such as the full path of the folder, each worktree needs its own pass.
+- **Change checks:** each worktree keeps its own record of the files a [change check](completed-checks.md#change) watches.
 
-### What counts as your files
+The first time you run in tree mode, Bivvy copies the step state and saved preferences of the worktree you run in. The original files are kept.
 
-Bivvy looks at every file in your working copy, including uncommitted and untracked files. Files ignored by `.gitignore` never count, so changing them never makes a step run again.
+## Results From Earlier Versions
 
-A run is "clean on the baseline branch" when you have no uncommitted or untracked changes and you are on `baseline_branch`. A detached checkout also counts when it is at the same commit as your local `baseline_branch`, or at `origin/<baseline_branch>` when there is no local branch with that name, as in most CI systems.
+Bivvy 1.12.0 and earlier did not record enough to compare a step's inputs. Bivvy does not use those results, so after you upgrade, a step without a passing `check` runs once to record a new one.
 
-### Where tree mode stores state
+Earlier versions also skipped a step for 4 hours after it passed, even if your files changed, unless you used `mode: tree`. Now a changed file makes the step run again, and a pass does not expire. See [Upgrade From 1.12.0](../guides/upgrade-from-1-12.md).
 
-State for tree-mode repositories is stored once per repository under `~/.bivvy/repos/{repo_hash}/` instead of creating a separate folder under `~/.bivvy/projects/` for each worktree. Repositories that do not opt in keep using per-folder state under `~/.bivvy/projects/`.
-
-The first time you run in tree mode, Bivvy copies `state.yml` and `preferences.yml` from the worktree you run in. The original files are kept.
+Older and newer versions don't see each other's results. If your team shares a machine or you switch between versions, each version records its own.
 
 ## Step State
 
@@ -83,31 +118,25 @@ Bivvy tracks the following for each step:
 
 ### Step Status Values
 
-- **Success** — Step completed without errors
-- **Failed** — Step exited with non-zero code or error
-- **Skipped** — Step was skipped (already complete or user choice)
-- **NeverRun** — Step has never been executed
+- **Success** - Step completed without errors
+- **Failed** - Step exited with non-zero code or error
+- **Skipped** - Step was skipped (already complete or user choice)
+- **NeverRun** - Step has never been executed
 
 ## Run History
 
-As of state schema v3, run history is no longer stored alongside
-per-step state. Each workflow execution is captured as a JSON Lines
-event log in `~/.bivvy/logs/`. Each line is a structured event
-record (`WorkflowStarted`, `StepCompleted`, `WorkflowCompleted`,
-etc.) tagged with the project, workflow, timestamp, and outcome.
-
-The `bivvy last` and `bivvy history` commands read these JSONL logs
-directly.
+Bivvy keeps a log of each run in `~/.bivvy/logs/`. The `bivvy last` and
+`bivvy history` commands read these logs.
 
 ### Run Status Values
 
-- **Success** — All steps completed successfully
-- **Failed** — One or more steps failed
-- **Aborted** — Execution was cancelled (Ctrl+C) or interrupted
+- **Success** - All steps completed successfully
+- **Failed** - One or more steps failed
+- **Aborted** - Execution was cancelled (Ctrl+C) or interrupted
 
 ## Change Detection
 
-When a step has `change` checks configured, Bivvy detects if target files have changed from a stored baseline:
+Use a `change` check to run a step again when a certain file changes:
 
 ```yaml
 steps:
@@ -122,7 +151,9 @@ steps:
         on_change: proceed
 ```
 
-Change detection computes a SHA-256 hash of the target and compares it to the stored baseline. If the hashes differ, the step is not satisfied and re-runs. Baselines are stored in `~/.bivvy/projects/{hash}/snapshots/`. With the default `baseline: each_run`, Bivvy captures the target hash before the step command starts and records that starting hash once the step succeeds, so edits made while a step is running do not count as passed. With `baseline: first_run`, the starting hash is recorded once and then frozen. Until a baseline exists - or if the target file is missing - the check reports no verdict and Bivvy falls back to the step's rerun window.
+Each check compares the file with what it contained when the step last succeeded. If the file changed, the step runs. If you edit a file while the step is running, the edit counts as a change on the next run.
+
+See [Change checks](completed-checks.md#change) for deleted files, folders, and files that can't be read.
 
 > Still using the legacy `watches:` field? See the [Migrate to the New Check Schema](../guides/migrate-to-checks.md) guide to convert it (along with `completed_check:` and `prompt_if_complete:`) to the modern check fields.
 
@@ -161,11 +192,12 @@ template_sources:
 | Change-detection snapshots | `~/.bivvy/projects/{hash}/snapshots/` |
 | Per-step state (tree mode) | `~/.bivvy/repos/{hash}/state.yml` |
 | Preferences (tree mode) | `~/.bivvy/repos/{hash}/preferences.yml` |
-| Recorded results (tree mode) | `~/.bivvy/repos/{hash}/results.json` |
+| Recorded results | `~/.bivvy/projects/{hash}/step-results.json` |
+| Recorded results (tree mode) | `~/.bivvy/repos/{hash}/step-results.json` |
 
 ## Log Retention and Pruning
 
-Bivvy automatically manages log file size — there is **no manual
+Bivvy automatically manages log file size - there is **no manual
 prune command**. Two settings under top-level `settings:` control
 how aggressively old logs are deleted:
 
@@ -212,7 +244,7 @@ filters and flags:
 ### Step History
 
 A `--step` flag is accepted by `bivvy history` for forward
-compatibility, but it is **not yet implemented** — the JSONL event
+compatibility, but it is **not yet implemented** - the JSONL event
 schema currently only stores per-step counts in the workflow summary,
 not per-step records. When you pass `--step`, the command prints a
 note and proceeds as if the flag were absent. Per-step history will
@@ -226,23 +258,19 @@ To delete this project's run logs:
 bivvy history --clear
 ```
 
-To discard all persisted satisfaction records so every step is
-re-evaluated from scratch on the next run:
+To run without using any recorded result:
 
 ```bash
 bivvy run --fresh
 ```
 
-Note that `--fresh` resets state but does not bypass `check:` blocks.
-If a check still passes, the step is still skipped. To also bypass
-checks and force every step in the workflow to run, combine `--fresh`
-with `--force-all`:
+`--fresh` still uses each step's `check` and `satisfied_when`. If they pass, the step is still skipped. Every other step runs and records its new result. `requires_passed` still applies.
+
+To run every step, whatever its checks say:
 
 ```bash
-bivvy run --fresh --force-all
+bivvy run --force-all
 ```
-
-With `settings.state.mode: tree`, `--fresh` also ignores recorded results, so every step without a passing `check` runs again and records its new result. `requires_passed` still applies.
 
 To force only specific steps to re-run regardless of their checks:
 

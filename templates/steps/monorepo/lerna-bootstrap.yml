@@ -12,16 +12,19 @@ step:
   command: "npx lerna bootstrap"
   requires:
     - node
+  input_files:
+    - "lerna.json"
+    - "**/package.json"
+    - "package-lock.json"
+    - "yarn.lock"
+    - "pnpm-lock.yaml"
+    - "!**/node_modules/**"
   checks:
-    - type: execution
-      command: "npx lerna list 2>&1 | grep -q ."
-      validation: success
+    - type: presence
+      target: node_modules
+      kind: file
     - type: change
-      target: lerna.json
-      on_change: proceed
-    - type: change
-      target: "packages/*/package.json"
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Links inter-package dependencies in the monorepo"

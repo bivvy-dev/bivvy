@@ -1,5 +1,5 @@
 name: yum-install
-description: "Install system packages using YUM"
+description: "Install system packages using YUM. Runs whenever the list of installed packages changes, so it can ask for your password. After an install that changed the list, the next run installs once more"
 category: system
 version: "1.0.0"
 platforms: [linux]
@@ -10,7 +10,10 @@ step:
   title: "Install system packages"
   description: "Install packages using YUM package manager"
   command: "sudo yum install -y"
-
+  result_key:
+    files: false
+    commands:
+      - rpm -qa
 
 environment_impact:
   note: "System packages are installed globally"

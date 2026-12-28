@@ -30,6 +30,31 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+    is_binary() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'executable|shared object|Mach-O|ELF' <<< "$kind"
+    }
+    has_debug_symbols() {
+      local kind
+      kind=$(file -b "$1") || exit 1
+      has -E 'with debug_info|not stripped' <<< "$kind"
+    }
+
     CONFIG="${build_config}"
     BUILD_DIR=".build/$CONFIG"
     ISSUES=0
@@ -40,51 +65,43 @@ step:
     fi
 
     echo "=== Swift Artifact Audit: $BUILD_DIR ==="
-
-    # 1. Check for debug symbols in release binaries
+    FILES=$(find "$BUILD_DIR" -maxdepth 1 -type f)
     if [ "$CONFIG" = "release" ]; then
-      for BIN in "$BUILD_DIR"/*; do
-        if [ -f "$BIN" ] && file "$BIN" | grep -q "Mach-O\|executable"; then
-          if file "$BIN" | grep -q "not stripped\|with debug_info"; then
+      while IFS= read -r BIN; do
+        if [ -n "$BIN" ] && is_binary "$BIN"; then
+          if has_debug_symbols "$BIN"; then
             echo "FAIL: Binary has debug symbols: $(basename "$BIN")"
             ISSUES=$((ISSUES + 1))
           else
             echo "PASS: No debug symbols: $(basename "$BIN")"
           fi
         fi
-      done
+      done <<< "$FILES"
     fi
-
-    # 2. Check for dSYM bundles (should be archived separately, not shipped)
-    DSYMS=$(find "$BUILD_DIR" -type d -name "*.dSYM" 2>/dev/null || true)
+    DSYMS=$(find "$BUILD_DIR" -type d -name "*.dSYM")
     if [ -n "$DSYMS" ]; then
       echo "WARN: dSYM bundles found — archive separately, do not ship with binary"
       echo "$DSYMS"
     fi
-
-    # 3. Check for embedded secrets in binaries
-    for BIN in "$BUILD_DIR"/*; do
-      if [ -f "$BIN" ] && file "$BIN" | grep -q "Mach-O\|executable"; then
-        SECRETS=$(strings "$BIN" 2>/dev/null | grep -iE '(api[_-]?key|private.?key|secret.?key|password|token)=' | head -5 || true)
-        if [ -n "$SECRETS" ]; then
+    while IFS= read -r BIN; do
+      if [ -n "$BIN" ] && is_binary "$BIN"; then
+        if has -aiE '(api[_-]?key|private.?key|secret.?key|password|token)=' "$BIN"; then
           echo "FAIL: Binary $(basename "$BIN") may contain embedded secrets"
           ISSUES=$((ISSUES + 1))
         else
           echo "PASS: No embedded secrets: $(basename "$BIN")"
         fi
       fi
-    done
-
-    # 4. Binary size check
-    for BIN in "$BUILD_DIR"/*; do
-      if [ -f "$BIN" ] && file "$BIN" | grep -q "Mach-O\|executable"; then
+    done <<< "$FILES"
+    while IFS= read -r BIN; do
+      if [ -n "$BIN" ] && is_binary "$BIN"; then
         SIZE=$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN" 2>/dev/null || echo 0)
         SIZE_MB=$((SIZE / 1048576))
         if [ "$SIZE_MB" -gt 100 ]; then
-          echo "WARN: Large binary $(basename "$BIN"): ${SIZE_MB}MB"
+          echo "WARN: Large binary $(basename "$BIN"): $${SIZE_MB}MB"
         fi
       fi
-    done
+    done <<< "$FILES"
 
     echo ""
     if [ "$ISSUES" -gt 0 ]; then
@@ -95,17 +112,7 @@ step:
     fi
   requires:
     - swift
-  precondition:
-    type: execution
-    command: "test -d .build/${build_config}"
-    validation: success
-  checks:
-    - type: change
-      target: Package.swift
-      on_change: proceed
-    - type: change
-      target: Package.resolved
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify build artifacts"

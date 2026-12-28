@@ -177,7 +177,7 @@ workflows:
 }
 
 #[test]
-fn hard_requires_passed_is_not_bypassable_with_force_or_skip_while_soft_allows_force() {
+fn requires_passed_is_not_bypassable_with_force_or_skip() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -186,13 +186,12 @@ fn hard_requires_passed_is_not_bypassable_with_force_or_skip_while_soft_allows_f
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&counts).unwrap();
 
-    let hard_log = counts.join("hard.log");
+    let test_log = counts.join("test.log");
     let forced_step_log = counts.join("forced_step.log");
-    let soft_log = counts.join("soft.log");
 
     let config = format!(
         r#"
-app_name: hard-soft-demo
+app_name: force-demo
 settings:
   state:
     mode: tree
@@ -200,27 +199,19 @@ steps:
   lint:
     command: "true"
     input_files: ["src/**"]
-  hard-test:
-    command: "printf 'run\n' >> '{hard}'"
-    requires_passed:
-      steps: [lint]
-      hard: true
-  forced-hard-test:
+  test:
+    command: "printf 'run\n' >> '{test}'"
+    requires_passed: [lint]
+  forced-test:
     command: "printf 'run\n' >> '{forced}'"
     force: true
     requires_passed: [lint]
-  soft-test:
-    command: "printf 'run\n' >> '{soft}'"
-    requires_passed:
-      steps: [lint]
-      hard: false
 workflows:
   default:
-    steps: [lint, hard-test, forced-hard-test, soft-test]
+    steps: [lint, test, forced-test]
 "#,
-        hard = hard_log.display(),
+        test = test_log.display(),
         forced = forced_step_log.display(),
-        soft = soft_log.display(),
     );
     init_gate_repo(&repo, &home, &config);
 
@@ -228,9 +219,9 @@ workflows:
         .args([
             "run",
             "--only",
-            "hard-test",
+            "test",
             "--force",
-            "hard-test",
+            "test",
             "--non-interactive",
             "--json",
         ])
@@ -238,17 +229,14 @@ workflows:
         .unwrap();
     assert_eq!(force_single.status.code(), Some(6));
     let json_force_single = parse_json_stdout(&force_single);
-    assert_eq!(
-        find_step(&json_force_single, "hard-test")["decision"],
-        "blocked"
-    );
-    assert_eq!(read_run_count(&hard_log), 0);
+    assert_eq!(find_step(&json_force_single, "test")["decision"], "blocked");
+    assert_eq!(read_run_count(&test_log), 0);
 
     let force_all = bivvy_cmd(&repo, &home)
         .args([
             "run",
             "--only",
-            "hard-test",
+            "test",
             "--force-all",
             "--non-interactive",
             "--json",
@@ -256,13 +244,13 @@ workflows:
         .output()
         .unwrap();
     assert_eq!(force_all.status.code(), Some(6));
-    assert_eq!(read_run_count(&hard_log), 0);
+    assert_eq!(read_run_count(&test_log), 0);
 
     let yaml_force = bivvy_cmd(&repo, &home)
         .args([
             "run",
             "--only",
-            "forced-hard-test",
+            "forced-test",
             "--non-interactive",
             "--json",
         ])
@@ -284,26 +272,8 @@ workflows:
         .output()
         .unwrap();
     assert_eq!(skip_only.status.code(), Some(6));
-    assert_eq!(read_run_count(&hard_log), 0);
+    assert_eq!(read_run_count(&test_log), 0);
     assert_eq!(read_run_count(&forced_step_log), 0);
-    assert_eq!(read_run_count(&soft_log), 0);
-
-    let soft_forced = bivvy_cmd(&repo, &home)
-        .args([
-            "run",
-            "--only",
-            "soft-test",
-            "--force",
-            "soft-test",
-            "--non-interactive",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(soft_forced.status.code(), Some(0));
-    let json_soft = parse_json_stdout(&soft_forced);
-    assert_eq!(find_step(&json_soft, "soft-test")["ran"], true);
-    assert_eq!(read_run_count(&soft_log), 1);
 }
 
 #[test]
@@ -593,7 +563,7 @@ workflows:
 }
 
 #[test]
-fn default_config_without_gate_is_unchanged_and_misconfigured_gates_fail_closed() {
+fn default_config_without_gate_is_unchanged_and_gates_work_in_folder_mode() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let repo_default = temp.path().join("repo-default");
@@ -653,10 +623,13 @@ workflows:
         .as_str()
         .unwrap();
     assert!(reason.contains("'lint'"), "reason: {reason}");
-    assert!(
-        reason.contains("settings.state.mode: tree"),
-        "reason: {reason}"
-    );
+    assert!(!reason.contains("mode: tree"), "reason: {reason}");
+
+    let folder_full_run = bivvy_cmd(&repo_folder_gate, &home)
+        .args(["run", "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(folder_full_run.status.code(), Some(0));
 
     let invalid_cfg = r#"
 app_name: invalid-gate-demo

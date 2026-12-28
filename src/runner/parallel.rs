@@ -1,13 +1,13 @@
 //! Parallel execution engine for `WorkflowRunner::run_with_progress`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
 
 use crate::checks::evaluator::CheckEvaluator;
-use crate::checks::CheckResult;
+use crate::checks::{Check, CheckResult};
 use crate::config::ResolvedWorkflow;
 use crate::error::{BivvyError, Result};
 use crate::requirements::checker::GapChecker;
@@ -16,15 +16,20 @@ use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, Ste
 
 use super::decision;
 use super::plan::ExecutionPlan;
+use super::prerequisites::{SilentProvider, ToolsWithoutAsking};
+use super::required_steps::{RequiredStepsCheck, RequiredStepsVerdict, StartRefusal};
+use super::result_reuse::{ResultSession, RunScope};
+use super::run_progress::StepVisit;
 use super::run_slots::RunSlotsPolicy;
+use super::satisfaction::collect_named_check_results;
 use super::scheduler::ParallelScheduler;
-use super::tree_cache::{
-    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
-    PreparedTreeStep, RequiredStepsEvalContext, TreeRunSession,
-};
+use super::skip_decision::{decide_skip, SkipInputs, StepHistory};
+use super::step_input_scope::StepInputScope;
+use super::tool_lookup::ToolsOnDemand;
 use super::workflow::{
-    persist_step_state, record_and_persist_satisfied, record_step_state, run_event_workflow_name,
-    run_lock_workflow_name, RunContext, RunProgress, WorkflowResult, WorkflowRunner,
+    note_attempt, persist_step_state, record_and_persist_satisfied, record_step_state,
+    run_event_workflow_name, run_lock_workflow_name, RunContext, RunProgress, RunTally,
+    WorkflowResult, WorkflowRunner,
 };
 
 /// Return whether executing `step` requires process-wide exclusive lock/signal state.
@@ -122,7 +127,7 @@ impl<'a> WorkflowRunner<'a> {
             interpolation: context,
             project_root,
             base_env,
-            process_env,
+            ..
         } = *ctx;
 
         let max_parallel = self.config.settings.execution.max_parallel.max(1);
@@ -133,28 +138,36 @@ impl<'a> WorkflowRunner<'a> {
         let mut scheduler =
             ParallelScheduler::with_overrides(&plan.steps_to_run, &self.steps, &step_overrides);
         let mut slot_results: Vec<Option<StepResult>> = (0..total).map(|_| None).collect();
-        let mut all_success = true;
-        let mut has_blocked_steps = false;
+        let mut tally = RunTally::default();
         let mut workflow_cancelled = false;
         let mut cancel_lock_ids = Vec::new();
-        let mut failed_steps: HashSet<String> = HashSet::new();
         let mut stop_launching = false;
         let mut fatal_error: Option<BivvyError> = None;
+        let mut refused: HashMap<usize, StartRefusal> = HashMap::new();
 
+        let recorded_results = ResultSession::new(
+            self.step_results.clone(),
+            RunScope::for_run(
+                self.config,
+                &self.steps,
+                ctx,
+                workflow_name,
+                &step_overrides,
+                step_base_envs,
+            ),
+        )?
+        .with_baselines(self.snapshot_store.run_baselines())
+        .with_snapshots(&self.snapshot_store)
+        .with_plan(&resolved_workflow.step_names(), &plan.steps_to_run);
+        let tools = SilentProvider {
+            session: &recorded_results,
+            options,
+            installer: &self.installer,
+        };
         let steps_map = &self.steps;
         let snapshot_store = &mut self.snapshot_store;
-        let tree_result_store = &mut self.tree_result_store;
         let state_project_id = self.state_project_id.as_ref();
-        let state_settings = &self.config.settings.state;
-        let global_reuse_recorded = self.config.settings.defaults.reuse_recorded_result;
-        let tree_session = TreeRunSession::try_new(
-            state_settings,
-            project_root,
-            workflow_name,
-            options.active_environment.as_deref(),
-        );
-        let mut slot_prepared_tree: Vec<Option<PreparedTreeStep>> =
-            (0..total).map(|_| None).collect();
+        let mut named_check_results: HashMap<String, CheckResult> = HashMap::new();
         let secret_patterns = &self.config.settings.env_vars.secret_env;
         let global_after_always = self.config.settings.defaults.after_always;
 
@@ -182,46 +195,42 @@ impl<'a> WorkflowRunner<'a> {
                         || step.behavior.force;
                     let step_base_env = step_base_envs.get(step_name).unwrap_or(base_env);
 
-                    let step_requires_passed =
-                        decision::effective_requires_passed(step, step_name, &step_overrides);
-                    if let Some(gate) = evaluate_required_steps_gate(
-                        &step_requires_passed,
-                        &RequiredStepsEvalContext {
-                            state_settings,
-                            tree_session: tree_session.as_ref(),
-                            all_steps: steps_map,
-                            step_overrides: &step_overrides,
+                    let progress = recorded_results.progress();
+                    let tools_of_required_steps =
+                        ToolsOnDemand::new(&recorded_results, gap_checker.as_deref_mut());
+                    let verdict = match refused.remove(&idx) {
+                        Some(refusal) => RequiredStepsVerdict::from(refusal),
+                        None => RequiredStepsCheck {
+                            session: &recorded_results,
                             interpolation: context,
-                            step_base_envs,
-                            base_env,
-                            process_env,
-                        },
-                        tree_result_store,
-                    ) {
-                        if !gate.is_satisfied() && (gate.hard || !step_forced) {
-                            let message = decision::format_required_steps_block_message(
-                                &gate.missing_steps,
-                                gate.detail.as_deref(),
-                            );
-                            let fail_result =
-                                StepResult::failure(step_name, Duration::ZERO, message, None);
-                            on_progress(RunProgress::StepFinished {
-                                name: step_name,
-                                result: &fail_result,
-                            });
-                            all_success = false;
-                            has_blocked_steps = true;
-                            failed_steps.insert(step_name.clone());
+                            snapshot_store,
+                            state: state.as_deref(),
+                            interactive: false,
+                            tools: &tools_of_required_steps,
+                        }
+                        .check(step),
+                    };
+                    match verdict {
+                        RequiredStepsVerdict::Met => {}
+                        RequiredStepsVerdict::RunFirst(first) => {
+                            let first = progress.pending_positions(&first, &plan.steps_to_run);
+                            scheduler.run_first(&first, idx);
+                            continue;
+                        }
+                        RequiredStepsVerdict::Blocked(block) => {
+                            let fail_result = StepResult::blocked(step_name, block.message());
+                            tally.record_blocked(&fail_result, progress, &mut on_progress);
                             slot_results[idx] = Some(fail_result);
                             scheduler.mark_done(idx);
                             continue;
                         }
                     }
 
-                    if decision::blocked_by_failure(step, &failed_steps) {
+                    if decision::blocked_by_failure(step, &tally.failed_steps) {
+                        progress.note(step_name, StepVisit::Blocked);
                         on_progress(RunProgress::StepSkipped { name: step_name });
-                        all_success = false;
-                        failed_steps.insert(step_name.clone());
+                        tally.has_problem = true;
+                        tally.failed_steps.insert(step_name.clone());
                         scheduler.mark_done(idx);
                         continue;
                     }
@@ -246,52 +255,47 @@ impl<'a> WorkflowRunner<'a> {
                         continue;
                     }
 
-                    if let Some(ref mut checker) = gap_checker {
-                        let provided = if options.provided_requirements.is_empty() {
-                            None
-                        } else {
-                            Some(&options.provided_requirements)
-                        };
-                        let gaps = checker.check_step(step, provided);
-                        let blocking: Vec<_> = gaps
-                            .iter()
-                            .filter(|g| !g.status.is_satisfied() && !g.status.can_proceed())
-                            .collect();
-                        if !blocking.is_empty() {
-                            let names: Vec<_> =
-                                blocking.iter().map(|g| g.requirement.as_str()).collect();
-                            fatal_error = Some(BivvyError::RequirementMissing {
-                                requirement: names.join(", "),
-                                message: format!(
-                                    "Step '{}' requires: {}. Run 'bivvy lint' for details.",
-                                    step_name,
-                                    names.join(", ")
-                                ),
-                            });
-                            stop_launching = true;
-                            break;
-                        }
-                    }
-
+                    let own_tools =
+                        ToolsOnDemand::new(&recorded_results, gap_checker.as_deref_mut());
+                    let input_scope = StepInputScope {
+                        session: &recorded_results,
+                        step,
+                        interpolation: context,
+                        interactive: false,
+                        tools: &own_tools,
+                    };
                     if let Some(precondition) = step.execution.effective_precondition() {
                         let mut evaluator =
                             CheckEvaluator::new(project_root, context, snapshot_store)
-                                .with_step(step_name);
+                                .with_step(step_name)
+                                .with_step_inputs(&step.inputs)
+                                .with_input_scope(&input_scope)
+                                .with_search_path(recorded_results.check_search_path(step))
+                                .with_command_observer(&recorded_results);
                         if let Some(wf) = workflow_name {
                             evaluator = evaluator.with_workflow(wf);
                         }
                         let precond_result = evaluator.evaluate(&precondition);
                         if !precond_result.passed_check() {
-                            let fail_result = StepResult::failure(
+                            match tools.provide_for_precondition(step, gap_checker.as_deref_mut()) {
+                                ToolsWithoutAsking::Unchanged => {}
+                                ToolsWithoutAsking::Activated => {
+                                    scheduler.push_ready(idx);
+                                    continue;
+                                }
+                                ToolsWithoutAsking::Blocked(reason) => {
+                                    let blocked = StepResult::blocked(step_name, reason.message());
+                                    tally.record_blocked(&blocked, progress, &mut on_progress);
+                                    slot_results[idx] = Some(blocked);
+                                    scheduler.mark_done(idx);
+                                    continue;
+                                }
+                            }
+                            let fail_result = StepResult::blocked(
                                 step_name,
-                                Duration::ZERO,
                                 format!("Precondition failed: {}", precond_result.description),
-                                None,
                             );
-                            on_progress(RunProgress::StepFinished {
-                                name: step_name,
-                                result: &fail_result,
-                            });
+                            tally.record_blocked(&fail_result, progress, &mut on_progress);
                             if let Some(ref mut state_store) = state {
                                 record_step_state(
                                     step,
@@ -304,89 +308,84 @@ impl<'a> WorkflowRunner<'a> {
                                     persist_step_state(state_store, state_project_id, step_name);
                                 }
                             }
-                            all_success = false;
-                            failed_steps.insert(step_name.clone());
                             slot_results[idx] = Some(fail_result);
                             scheduler.mark_done(idx);
                             continue;
                         }
                     }
 
-                    let step_reuse_recorded = decision::effective_recorded_result_reuse(
-                        step,
-                        step_name,
-                        &step_overrides,
-                        global_reuse_recorded,
-                        state_settings.is_tree_mode(),
-                        options.fresh,
-                    );
-                    let prepared_tree = tree_session.as_ref().and_then(|session| {
-                        session.prepare_step(
-                            step,
-                            &step_overrides,
-                            context,
-                            step_base_env,
-                            process_env,
-                        )
-                    });
+                    let mut evaluator = CheckEvaluator::new(project_root, context, snapshot_store)
+                        .with_step(step_name)
+                        .with_step_inputs(&step.inputs)
+                        .with_input_scope(&input_scope)
+                        .with_search_path(recorded_results.check_search_path(step))
+                        .with_command_observer(&recorded_results);
+                    if let Some(wf) = workflow_name {
+                        evaluator = evaluator.with_workflow(wf);
+                    }
+                    if let Some(check) = step
+                        .execution
+                        .effective_check()
+                        .filter(Check::has_named_checks)
+                    {
+                        named_check_results.extend(collect_named_check_results(
+                            step_name,
+                            &check,
+                            &mut evaluator,
+                        ));
+                    }
 
                     if !step_forced {
-                        if let Some(check) = step.execution.effective_check() {
-                            let mut evaluator =
-                                CheckEvaluator::new(project_root, context, snapshot_store)
-                                    .with_step(step_name);
-                            if let Some(wf) = workflow_name {
-                                evaluator = evaluator.with_workflow(wf);
-                            }
-                            let check_result = evaluator.evaluate(&check);
-                            if check_result.passed_check() {
-                                let skip_result = StepResult::skipped(step_name, check_result);
-                                on_progress(RunProgress::StepFinished {
-                                    name: step_name,
-                                    result: &skip_result,
-                                });
+                        let decision = decide_skip(
+                            &SkipInputs {
+                                step,
+                                step_overrides: &step_overrides,
+                                interpolation: context,
+                                named_check_results: &named_check_results,
+                                history: Some(StepHistory {
+                                    session: &recorded_results,
+                                    tools: &own_tools,
+                                }),
+                                state: state.as_deref(),
+                                interactive: false,
+                            },
+                            &mut evaluator,
+                        );
+                        if let Some(skip_result) = decision.skipped_result(step_name) {
+                            on_progress(RunProgress::StepFinished {
+                                name: step_name,
+                                result: &skip_result,
+                            });
+                            if decision.computed.satisfied {
                                 record_and_persist_satisfied(
                                     state.as_deref_mut(),
                                     state_project_id,
                                     step_name,
-                                    false,
+                                    decision.is_from_history(),
                                     options.dry_run,
                                 );
-                                slot_results[idx] = Some(skip_result);
-                                scheduler.mark_done(idx);
-                                continue;
                             }
-                        } else if let Some(outcome) = evaluate_step_tree_outcome(
-                            tree_session.as_ref(),
-                            tree_result_store,
-                            prepared_tree.as_ref(),
-                            options.dry_run,
-                            step_reuse_recorded,
-                        ) {
-                            if outcome.satisfied {
-                                let skip_result = StepResult::skipped(
-                                    step_name,
-                                    CheckResult::passed(outcome.description),
-                                );
-                                on_progress(RunProgress::StepFinished {
-                                    name: step_name,
-                                    result: &skip_result,
-                                });
-                                record_and_persist_satisfied(
-                                    state.as_deref_mut(),
-                                    state_project_id,
-                                    step_name,
-                                    false,
-                                    options.dry_run,
-                                );
-                                slot_results[idx] = Some(skip_result);
-                                scheduler.mark_done(idx);
-                                continue;
-                            }
+                            progress.note(step_name, decision.visit());
+                            slot_results[idx] = Some(skip_result);
+                            scheduler.mark_done(idx);
+                            continue;
                         }
                     }
 
-                    slot_prepared_tree[idx] = prepared_tree;
+                    match tools.provide_for_run(step, gap_checker.as_deref_mut()) {
+                        ToolsWithoutAsking::Unchanged => {}
+                        ToolsWithoutAsking::Activated => {
+                            scheduler.push_ready(idx);
+                            continue;
+                        }
+                        ToolsWithoutAsking::Blocked(reason) => {
+                            let blocked = StepResult::blocked(step_name, reason.message());
+                            tally.record_blocked(&blocked, progress, &mut on_progress);
+                            slot_results[idx] = Some(blocked);
+                            scheduler.mark_done(idx);
+                            continue;
+                        }
+                    }
 
                     on_progress(RunProgress::StepStarting {
                         name: step_name,
@@ -394,6 +393,16 @@ impl<'a> WorkflowRunner<'a> {
                         total,
                     });
 
+                    let recorder = (!options.dry_run)
+                        .then(|| {
+                            recorded_results.recorder_without_asking(
+                                step,
+                                context,
+                                state.as_deref(),
+                                gap_checker.as_deref_mut(),
+                            )
+                        })
+                        .flatten();
                     let exec_options = ExecutionOptions {
                         force: step_forced,
                         dry_run: options.dry_run,
@@ -408,12 +417,12 @@ impl<'a> WorkflowRunner<'a> {
                         run_slots: run_slots.cloned(),
                         slot_weight_override: exec_overrides.slot_weight,
                         wait_callback: None,
-                        capture_tree_baseline_branch: tree_session
-                            .as_ref()
-                            .map(|session| session.baseline_branch().to_string()),
+                        recorder,
+                        check_search_path: recorded_results.check_search_path(step),
                     };
 
                     let worker_tx = tx.clone();
+                    let process_env = recorded_results.process_env();
 
                     in_flight += 1;
                     if needs_exclusive {
@@ -434,7 +443,7 @@ impl<'a> WorkflowRunner<'a> {
                             project_root,
                             context,
                             step_base_env,
-                            process_env,
+                            &process_env,
                             &exec_options,
                             None,
                         );
@@ -462,7 +471,7 @@ impl<'a> WorkflowRunner<'a> {
                     }
 
                     if done.panicked {
-                        all_success = false;
+                        tally.has_problem = true;
                         stop_launching = true;
                         scheduler.mark_done(done.idx);
                         continue;
@@ -473,6 +482,11 @@ impl<'a> WorkflowRunner<'a> {
 
                     let result = match done.outcome {
                         Ok(result) => result,
+                        Err(BivvyError::RequiredStepsUnmet(refusal)) => {
+                            refused.insert(done.idx, refusal);
+                            scheduler.push_ready(done.idx);
+                            continue;
+                        }
                         Err(e @ BivvyError::RunLocked { .. })
                         | Err(e @ BivvyError::SlotUnavailable { .. }) => {
                             if fatal_error.is_none() {
@@ -504,15 +518,13 @@ impl<'a> WorkflowRunner<'a> {
                         }
                     }
 
-                    record_step_tree_outcome(
-                        tree_session.as_ref(),
-                        tree_result_store,
-                        slot_prepared_tree[done.idx].as_ref(),
-                        &result,
+                    let status = result.status();
+                    note_attempt(
+                        recorded_results.progress(),
+                        step_name,
+                        status,
                         options.dry_run,
                     );
-
-                    let status = result.status();
 
                     if status == StepStatus::Completed && !options.dry_run {
                         if let Some(ref captured) = result.captured_baselines {
@@ -521,16 +533,16 @@ impl<'a> WorkflowRunner<'a> {
                     }
 
                     if status == StepStatus::Cancelled {
-                        all_success = false;
+                        tally.has_problem = true;
                         workflow_cancelled = true;
                         stop_launching = true;
                         if let Some(lock_id) = result.cancel_lock_id.clone() {
                             cancel_lock_ids.push(lock_id);
                         }
                     } else if status == StepStatus::Failed {
-                        all_success = false;
+                        tally.has_problem = true;
                         if !step.behavior.allow_failure {
-                            failed_steps.insert(step_name.clone());
+                            tally.failed_steps.insert(step_name.clone());
                         }
                     }
 
@@ -553,12 +565,12 @@ impl<'a> WorkflowRunner<'a> {
             steps: results,
             skipped: all_skipped,
             duration: start.elapsed(),
-            success: all_success,
+            success: !tally.has_problem,
             aborted: false,
             cancelled: workflow_cancelled,
             cancel_lock_ids,
             step_reports: Vec::new(),
-            has_blocked_steps,
+            has_blocked_steps: tally.has_blocked_steps,
         })
     }
 }

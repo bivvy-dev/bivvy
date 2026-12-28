@@ -7,10 +7,13 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cli::args::{Cli, Commands};
+use crate::cli::args::{Cli, Commands, InitArgs, RunArgs};
 use crate::config::{RemoteTrust, TrustPolicy};
 use crate::error::Result;
 use crate::ui::UserInterface;
+
+use super::init::InitCommand;
+use super::run::RunCommand;
 
 /// Trait for command implementations.
 ///
@@ -90,13 +93,11 @@ impl CommandDispatcher {
         let remote_trust =
             RemoteTrust::from_policy(trust_policy_for(cli.trust, ui.is_interactive()));
 
-        let config_override = self.config_override.clone().or_else(|| cli.config.clone());
+        let config_override = self.config_override_for(cli);
 
         match &cli.command {
             Some(Commands::Run(args)) => {
-                let cmd = super::run::RunCommand::new(&self.project_root, args.clone())
-                    .with_remote_trust(remote_trust.clone())
-                    .with_config_override(config_override);
+                let cmd = self.run_command(cli, &remote_trust, args.clone());
                 cmd.execute(ui)
             }
             Some(Commands::Cancel(args)) => {
@@ -104,7 +105,7 @@ impl CommandDispatcher {
                 cmd.execute(ui)
             }
             Some(Commands::Init(args)) => {
-                let cmd = super::init::InitCommand::new(&self.project_root, args.clone());
+                let cmd = self.init_command(cli, &remote_trust, args.clone());
                 cmd.execute(ui)
             }
             Some(Commands::Add(args)) => {
@@ -177,15 +178,33 @@ impl CommandDispatcher {
                 cmd.execute(ui)
             }
             None => {
-                let cmd = super::run::RunCommand::new(
-                    &self.project_root,
-                    crate::cli::args::RunArgs::default(),
-                )
-                .with_remote_trust(remote_trust.clone())
-                .with_config_override(config_override);
+                let cmd = self.run_command(cli, &remote_trust, RunArgs::default());
                 cmd.execute(ui)
             }
         }
+    }
+}
+
+impl CommandDispatcher {
+    fn config_override_for(&self, cli: &Cli) -> Option<PathBuf> {
+        self.config_override.clone().or_else(|| cli.config.clone())
+    }
+
+    fn run_command(&self, cli: &Cli, remote_trust: &RemoteTrust, args: RunArgs) -> RunCommand {
+        RunCommand::new(&self.project_root, args)
+            .with_remote_trust(remote_trust.clone())
+            .with_config_override(self.config_override_for(cli))
+            .with_project_flag(cli.project.clone())
+            .with_run_reasons(cli.verbose && !cli.quiet)
+    }
+
+    /// Create the init command. Its setup run uses the config that init writes, so
+    /// `--config` does not apply to it.
+    fn init_command(&self, cli: &Cli, remote_trust: &RemoteTrust, args: InitArgs) -> InitCommand {
+        let setup_run = self
+            .run_command(cli, remote_trust, RunArgs::default())
+            .with_config_override(None);
+        InitCommand::new(&self.project_root, args).with_setup_run(setup_run)
     }
 }
 
@@ -202,6 +221,8 @@ fn trust_policy_for(trust_flag: bool, interactive: bool) -> TrustPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BivvyConfig;
+    use clap::Parser;
 
     #[test]
     fn command_result_success() {
@@ -221,6 +242,34 @@ mod tests {
     fn dispatcher_creation() {
         let dispatcher = CommandDispatcher::new(std::path::PathBuf::from("/test"));
         assert_eq!(dispatcher.project_root(), std::path::Path::new("/test"));
+    }
+
+    #[test]
+    fn global_flags_reach_every_run() {
+        let cli = Cli::parse_from([
+            "bivvy",
+            "--project",
+            "app",
+            "--config",
+            "other.yml",
+            "--verbose",
+        ]);
+        let trust = RemoteTrust::new(TrustPolicy::TrustAll, PathBuf::from("trusted_urls.yml"));
+        let dispatcher = CommandDispatcher::new(PathBuf::from("app"));
+        let run = dispatcher.run_command(&cli, &trust, RunArgs::default());
+        let after_init = dispatcher
+            .init_command(&cli, &trust, InitArgs::default())
+            .setup_run(&["lint"]);
+
+        for (command, config) in [(&run, Some("other.yml")), (&after_init, None)] {
+            let options = command.build_options(&BivvyConfig::default());
+            assert_eq!(options.repeated_flags.project.as_deref(), Some("app"));
+            assert_eq!(options.repeated_flags.config.as_deref(), config);
+            assert!(options.show_run_reasons);
+            assert_eq!(command.remote_trust.policy(), TrustPolicy::TrustAll);
+        }
+        assert_eq!(after_init.args().force, ["lint"]);
+        assert!(after_init.args().suppress_header);
     }
 
     #[test]

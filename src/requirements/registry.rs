@@ -7,6 +7,9 @@
 use crate::config::CustomRequirement;
 use std::collections::HashMap;
 
+/// nvm is a shell function, so it has to be loaded before it can be used.
+const NVM_VERSION_COMMAND: &str = ". \"${NVM_DIR:-$HOME/.nvm}/nvm.sh\" --no-use; nvm --version";
+
 /// Context for resolving dynamic install dependencies.
 pub struct InstallContext {
     /// Version managers detected on the system
@@ -82,6 +85,7 @@ pub enum RequirementCheck {
 /// Registry of all known requirements.
 pub struct RequirementRegistry {
     requirements: HashMap<String, Requirement>,
+    custom_install_commands: HashMap<String, Option<String>>,
 }
 
 impl RequirementRegistry {
@@ -89,7 +93,6 @@ impl RequirementRegistry {
     pub fn new() -> Self {
         let mut requirements = HashMap::new();
 
-        // Ruby
         requirements.insert(
             "ruby".to_string(),
             Requirement {
@@ -117,7 +120,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Bundler (Ruby gem manager, ships with Ruby but may be missing or wrong version)
         requirements.insert(
             "bundler".to_string(),
             Requirement {
@@ -132,7 +134,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Node
         requirements.insert(
             "node".to_string(),
             Requirement {
@@ -157,7 +158,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Python
         requirements.insert(
             "python".to_string(),
             Requirement {
@@ -193,7 +193,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Postgres (client tools only)
         requirements.insert(
             "postgres".to_string(),
             Requirement {
@@ -208,7 +207,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Postgres server (running service)
         requirements.insert(
             "postgres-server".to_string(),
             Requirement {
@@ -225,7 +223,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Redis server
         requirements.insert(
             "redis-server".to_string(),
             Requirement {
@@ -243,7 +240,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Docker
         requirements.insert(
             "docker".to_string(),
             Requirement {
@@ -256,7 +252,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Homebrew
         requirements.insert(
             "brew".to_string(),
             Requirement {
@@ -273,7 +268,6 @@ impl RequirementRegistry {
             },
         );
 
-        // mise
         requirements.insert(
             "mise".to_string(),
             Requirement {
@@ -288,7 +282,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Rust
         requirements.insert(
             "rust".to_string(),
             Requirement {
@@ -306,7 +299,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Java
         requirements.insert(
             "java".to_string(),
             Requirement {
@@ -324,7 +316,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Terraform
         requirements.insert(
             "terraform".to_string(),
             Requirement {
@@ -342,7 +333,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Go
         requirements.insert(
             "go".to_string(),
             Requirement {
@@ -357,7 +347,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Elixir
         requirements.insert(
             "elixir".to_string(),
             Requirement {
@@ -375,7 +364,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Swift
         requirements.insert(
             "swift".to_string(),
             Requirement {
@@ -392,7 +380,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Dart
         requirements.insert(
             "dart".to_string(),
             Requirement {
@@ -409,7 +396,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Flutter
         requirements.insert(
             "flutter".to_string(),
             Requirement {
@@ -426,7 +412,6 @@ impl RequirementRegistry {
             },
         );
 
-        // .NET
         requirements.insert(
             "dotnet".to_string(),
             Requirement {
@@ -443,7 +428,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Deno
         requirements.insert(
             "deno".to_string(),
             Requirement {
@@ -461,7 +445,6 @@ impl RequirementRegistry {
             },
         );
 
-        // PHP
         requirements.insert(
             "php".to_string(),
             Requirement {
@@ -476,7 +459,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Maven
         requirements.insert(
             "mvn".to_string(),
             Requirement {
@@ -494,7 +476,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Helm
         requirements.insert(
             "helm".to_string(),
             Requirement {
@@ -512,7 +493,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Ansible
         requirements.insert(
             "ansible".to_string(),
             Requirement {
@@ -529,7 +509,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Pulumi
         requirements.insert(
             "pulumi".to_string(),
             Requirement {
@@ -547,7 +526,6 @@ impl RequirementRegistry {
             },
         );
 
-        // pre-commit
         requirements.insert(
             "pre-commit".to_string(),
             Requirement {
@@ -565,7 +543,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Diesel CLI
         requirements.insert(
             "diesel".to_string(),
             Requirement {
@@ -580,9 +557,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Version managers (used by install templates)
-
-        // fnm (Fast Node Manager)
         requirements.insert(
             "fnm".to_string(),
             Requirement {
@@ -599,7 +573,6 @@ impl RequirementRegistry {
             },
         );
 
-        // rbenv
         requirements.insert(
             "rbenv".to_string(),
             Requirement {
@@ -617,13 +590,12 @@ impl RequirementRegistry {
             },
         );
 
-        // nvm (Node Version Manager)
         requirements.insert(
             "nvm".to_string(),
             Requirement {
                 name: "nvm".to_string(),
                 checks: vec![RequirementCheck::CommandSucceeds(
-                    "nvm --version".to_string(),
+                    NVM_VERSION_COMMAND.to_string(),
                 )],
                 install_template: None,
                 install_hint: Some(
@@ -635,7 +607,6 @@ impl RequirementRegistry {
             },
         );
 
-        // Volta
         requirements.insert(
             "volta".to_string(),
             Requirement {
@@ -650,7 +621,6 @@ impl RequirementRegistry {
             },
         );
 
-        // pyenv
         requirements.insert(
             "pyenv".to_string(),
             Requirement {
@@ -668,7 +638,6 @@ impl RequirementRegistry {
             },
         );
 
-        // asdf
         requirements.insert(
             "asdf".to_string(),
             Requirement {
@@ -686,7 +655,10 @@ impl RequirementRegistry {
             },
         );
 
-        Self { requirements }
+        Self {
+            requirements,
+            custom_install_commands: HashMap::new(),
+        }
     }
 
     /// Add custom requirements from project config.
@@ -703,6 +675,8 @@ impl RequirementRegistry {
                     RequirementCheck::ServiceReachable(command.clone())
                 }
             }];
+            self.custom_install_commands
+                .insert(name.clone(), req.install_command.clone());
             self.requirements.insert(
                 name.clone(),
                 Requirement {
@@ -724,6 +698,19 @@ impl RequirementRegistry {
         self.requirements.insert(name, requirement);
     }
 
+    /// Return the command the project config sets to install a requirement.
+    pub fn install_command(&self, name: &str) -> Option<&str> {
+        self.custom_install_commands
+            .get(name)?
+            .as_deref()
+            .filter(|command| !command.trim().is_empty())
+    }
+
+    /// Return whether the project config defines a requirement.
+    pub fn is_custom(&self, name: &str) -> bool {
+        self.custom_install_commands.contains_key(name)
+    }
+
     /// Look up a requirement by name.
     pub fn get(&self, name: &str) -> Option<&Requirement> {
         self.requirements.get(name)
@@ -742,34 +729,22 @@ impl Default for RequirementRegistry {
 }
 
 fn ruby_install_requires(ctx: &InstallContext) -> Vec<String> {
-    if ctx.detected_managers.contains(&"rbenv".to_string()) {
-        vec!["rbenv".to_string()]
-    } else if ctx.detected_managers.contains(&"mise".to_string()) {
-        vec!["mise".to_string()]
-    } else {
-        // Default to mise
-        vec!["mise".to_string()]
-    }
+    first_detected(ctx, &["rbenv", "mise", "asdf"])
 }
 
 fn node_install_requires(ctx: &InstallContext) -> Vec<String> {
-    if ctx.detected_managers.contains(&"volta".to_string()) {
-        vec!["volta".to_string()]
-    } else if ctx.detected_managers.contains(&"nvm".to_string()) {
-        vec!["nvm".to_string()]
-    } else {
-        // Default to mise (also used when mise is explicitly detected)
-        vec!["mise".to_string()]
-    }
+    first_detected(ctx, &["volta", "nvm", "fnm", "mise", "asdf"])
 }
 
 fn python_install_requires(ctx: &InstallContext) -> Vec<String> {
-    if ctx.detected_managers.contains(&"pyenv".to_string()) {
-        vec!["pyenv".to_string()]
-    } else {
-        // Default to mise (also used when mise is explicitly detected)
-        vec!["mise".to_string()]
-    }
+    first_detected(ctx, &["pyenv", "mise", "asdf"])
+}
+
+fn first_detected(ctx: &InstallContext, managers: &[&str]) -> Vec<String> {
+    let detected = managers
+        .iter()
+        .find(|manager| ctx.detected_managers.iter().any(|name| name == *manager));
+    vec![detected.unwrap_or(&"mise").to_string()]
 }
 
 #[cfg(test)]
@@ -843,6 +818,7 @@ mod tests {
                 check: crate::config::CustomRequirementCheck::CommandSucceeds {
                     command: "internal-cli --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: Some("Download from intranet".to_string()),
             },
@@ -855,10 +831,31 @@ mod tests {
     }
 
     #[test]
+    fn registry_keeps_the_install_command_of_a_custom_requirement() {
+        let custom = serde_yaml::from_str(
+            r#"
+graphviz: {check: {type: command_succeeds, command: dot -V}, install_command: get graphviz}
+manual: {check: {type: command_succeeds, command: manual}, install_hint: Ask for it}
+blank: {check: {type: command_succeeds, command: blank}, install_command: "  "}
+"#,
+        )
+        .unwrap();
+
+        let registry = RequirementRegistry::new().with_custom(&custom);
+
+        assert_eq!(registry.install_command("graphviz"), Some("get graphviz"));
+        for name in ["manual", "blank", "ruby", "unknown"] {
+            assert_eq!(registry.install_command(name), None, "{name}");
+        }
+        assert!(registry.is_custom("manual"));
+        assert!(!registry.is_custom("ruby"));
+        assert!(!registry.is_custom("unknown"));
+    }
+
+    #[test]
     fn registry_known_names_includes_builtins() {
         let registry = RequirementRegistry::new();
         let names = registry.known_names();
-        // At least 10 built-in requirements
         assert!(names.len() >= 10);
     }
 
@@ -876,13 +873,10 @@ mod tests {
         }
     }
 
-    // --- Comprehensive property tests for all CommandSucceeds requirements ---
-
     #[test]
     fn command_succeeds_requirements_have_correct_checks() {
         let registry = RequirementRegistry::new();
 
-        // (name, expected_command, expected_depends_on, must_have_install_hint)
         let expectations: &[(&str, &str, &[&str], bool)] = &[
             ("bundler", "bundle --version", &["ruby"], true),
             ("postgres", "psql --version", &[], true),
@@ -908,7 +902,7 @@ mod tests {
             ("diesel", "diesel --version", &["rust"], true),
             ("fnm", "fnm --version", &[], true),
             ("rbenv", "rbenv --version", &[], true),
-            ("nvm", "nvm --version", &[], true),
+            ("nvm", NVM_VERSION_COMMAND, &[], true),
             ("volta", "volta --version", &[], true),
             ("pyenv", "pyenv --version", &[], true),
             ("asdf", "asdf --version", &[], true),
@@ -929,8 +923,6 @@ mod tests {
             }
         }
     }
-
-    // --- ManagedCommand requirements have correct check types ---
 
     #[test]
     fn managed_command_requirements_have_correct_checks() {
@@ -958,8 +950,6 @@ mod tests {
         );
     }
 
-    // --- ServiceReachable requirements ---
-
     #[test]
     fn service_requirements_have_service_reachable_checks() {
         let registry = RequirementRegistry::new();
@@ -980,8 +970,6 @@ mod tests {
             }
         }
     }
-
-    // --- Dependency chain correctness ---
 
     #[test]
     fn requirements_with_dependencies_point_to_registered_requirements() {
@@ -1037,6 +1025,7 @@ mod tests {
                 check: crate::config::CustomRequirementCheck::CommandSucceeds {
                     command: "my-ruby --version".to_string(),
                 },
+                install_command: None,
                 install_template: None,
                 install_hint: Some("Use our custom Ruby".to_string()),
             },
@@ -1050,7 +1039,6 @@ mod tests {
     #[test]
     fn platform_current_returns_valid() {
         let platform = Platform::current();
-        // Should return one of the valid platforms
         assert!(matches!(
             platform,
             Platform::MacOS | Platform::Linux | Platform::Windows
@@ -1059,8 +1047,6 @@ mod tests {
 
     #[test]
     fn ruby_depends_on_rbenv_when_rbenv_detected() {
-        // Verify the dynamic install_requires on the registry Requirement
-        // switches to rbenv when it's in detected_managers.
         let registry = RequirementRegistry::new();
         let ruby = registry.get("ruby").unwrap();
         let install_requires_fn = ruby
@@ -1076,8 +1062,6 @@ mod tests {
 
     #[test]
     fn node_depends_on_nvm_when_nvm_detected() {
-        // Verify the dynamic install_requires on the registry Requirement
-        // switches to nvm when it's in detected_managers.
         let registry = RequirementRegistry::new();
         let node = registry.get("node").unwrap();
         let install_requires_fn = node

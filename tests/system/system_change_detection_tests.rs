@@ -26,11 +26,8 @@ fn change_detection_first_run_establishes_baseline() {
 
     std::fs::write(temp.path().join("version.txt"), "1.0.0").unwrap();
 
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-    let output = std::process::Command::new(&bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -53,20 +50,14 @@ fn change_detection_no_change_skips_step() {
 
     std::fs::write(temp.path().join("version.txt"), "1.0.0").unwrap();
 
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-
-    let output = std::process::Command::new(&bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     assert!(output.status.success(), "First run should succeed");
 
-    let output = std::process::Command::new(&bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -85,22 +76,16 @@ fn change_detection_file_change_triggers_rerun() {
 
     std::fs::write(temp.path().join("version.txt"), "1.0.0").unwrap();
 
-    let bin = assert_cmd::cargo::cargo_bin("bivvy");
-
-    let output = std::process::Command::new(&bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     assert!(output.status.success(), "First run should succeed");
 
     std::fs::write(temp.path().join("version.txt"), "2.0.0").unwrap();
 
-    let output = std::process::Command::new(&bin)
+    let output = bivvy_assert_cmd(temp.path())
         .args(["run", "--non-interactive"])
-        .current_dir(temp.path())
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("Failed to run bivvy");
     let stdout = String::from_utf8_lossy(&output.stdout);

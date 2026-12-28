@@ -20,23 +20,19 @@ use crate::state::satisfaction::SatisfactionRecord;
 use crate::steps::{ResolvedStep, StepResult};
 use crate::ui::theme::BivvyTheme;
 
-use super::decision::{
-    effective_after_always, effective_recorded_result_reuse, effective_requires_passed,
-};
+use super::decision::effective_after_always;
 use super::json_report::{
-    build_json_secret_masker, format_utc_millis, BlockReasonKind, PlannedAction, StepJsonStatus,
+    build_step_secret_masker, format_utc_millis, BlockReasonKind, PlannedAction, StepJsonStatus,
     StepOutputJson, StepRunDecision, StepRunReport, SENSITIVE_COMMAND_PLACEHOLDER,
 };
 use super::plan::build_execution_plan;
+use super::result_reuse::{ResultSession, RunScope};
 use super::run_slots::RunSlotsPolicy;
 use super::step_manager::{
     SkipCategory, StepAction, StepExecState, StepExecutionOptions, StepManager, StepRunChannels,
-    WorkflowSnapshot,
+    StepTurn, WorkflowSnapshot,
 };
-use super::tree_cache::{
-    evaluate_required_steps_gate, evaluate_step_tree_outcome, record_step_tree_outcome,
-    RequiredStepsEvalContext, TreeRunSession,
-};
+use super::step_queue::StepQueue;
 use super::workflow::{
     record_and_persist_step_result, run_event_workflow_name, RunChannels, RunContext, RunInputs,
     WorkflowResult, WorkflowRunner,
@@ -58,6 +54,29 @@ impl<'a> WorkflowRunner<'a> {
         channels: RunChannels<'_>,
         workflow_non_interactive: bool,
         step_overrides: &HashMap<String, StepOverride>,
+    ) -> Result<WorkflowResult> {
+        let (_, resolved_workflow) = self.resolve_target(ctx.options)?;
+        let mut effective_overrides = resolved_workflow.step_overrides_map();
+        effective_overrides.extend(step_overrides.clone());
+        let replaced = self.apply_env_overrides(&effective_overrides);
+        let result = self.run_steps_with_ui(
+            ctx,
+            inputs,
+            channels,
+            workflow_non_interactive,
+            effective_overrides,
+        );
+        self.steps.extend(replaced);
+        result
+    }
+
+    fn run_steps_with_ui(
+        &mut self,
+        ctx: &RunContext<'_>,
+        inputs: RunInputs<'_>,
+        channels: RunChannels<'_>,
+        workflow_non_interactive: bool,
+        effective_overrides: HashMap<String, StepOverride>,
     ) -> Result<WorkflowResult> {
         let RunContext {
             options,
@@ -82,10 +101,6 @@ impl<'a> WorkflowRunner<'a> {
         let restrict_deps = workflow_name.is_none();
         let mut context = interpolation.clone();
 
-        let mut effective_overrides = resolved_workflow.step_overrides_map();
-        for (k, v) in step_overrides {
-            effective_overrides.insert(k.clone(), v.clone());
-        }
         let graph = self.build_graph_from_resolved_with_overrides(
             &resolved_workflow,
             &effective_overrides,
@@ -201,8 +216,6 @@ impl<'a> WorkflowRunner<'a> {
             }
         }
 
-        self.ensure_tree_result_store(project_root);
-
         if self.config.settings.execution.parallel {
             return self.run_with_ui_parallel(
                 super::parallel_ui::ParallelUiRun {
@@ -233,14 +246,22 @@ impl<'a> WorkflowRunner<'a> {
             );
         }
 
-        let tree_session = TreeRunSession::try_new(
-            &self.config.settings.state,
-            project_root,
-            workflow_name,
-            options.active_environment.as_deref(),
-        );
+        let recorded_results = ResultSession::new(
+            self.step_results.clone(),
+            RunScope::for_run(
+                self.config,
+                &self.steps,
+                ctx,
+                workflow_name,
+                &effective_overrides,
+                &step_base_envs,
+            ),
+        )?
+        .with_baselines(self.snapshot_store.run_baselines())
+        .with_snapshots(&self.snapshot_store)
+        .with_plan(&workflow_steps, &plan.steps_to_run);
 
-        let mut results = Vec::new();
+        let mut results: Vec<StepResult> = Vec::new();
         let mut all_success = true;
         let mut has_blocked_steps = false;
         let mut failed_steps: HashSet<String> = HashSet::new();
@@ -254,7 +275,8 @@ impl<'a> WorkflowRunner<'a> {
 
         workflow_display.start_progress(total);
 
-        for (index, step_name) in plan.steps_to_run.iter().enumerate() {
+        let mut queue = StepQueue::new(&plan.steps_to_run);
+        while let Some((index, step_name)) = queue.next() {
             let step =
                 &self
                     .steps
@@ -263,7 +285,7 @@ impl<'a> WorkflowRunner<'a> {
                         message: format!("Step '{}' not found in resolved steps", step_name),
                     })?;
 
-            workflow_display.update_progress(index + 1, total, start.elapsed());
+            workflow_display.update_progress(queue.visited(), total, start.elapsed());
 
             let mut step_display = workflow_display.begin_step(index, total);
 
@@ -281,47 +303,6 @@ impl<'a> WorkflowRunner<'a> {
                 self.config.settings.defaults.after_always,
             );
 
-            let step_requires_passed =
-                effective_requires_passed(step, step_name, &effective_overrides);
-            let required_steps_gate = evaluate_required_steps_gate(
-                &step_requires_passed,
-                &RequiredStepsEvalContext {
-                    state_settings: &self.config.settings.state,
-                    tree_session: tree_session.as_ref(),
-                    all_steps: &self.steps,
-                    step_overrides: &effective_overrides,
-                    interpolation: &context,
-                    step_base_envs: &step_base_envs,
-                    base_env,
-                    process_env,
-                },
-                &mut self.tree_result_store,
-            );
-            let step_reuse_recorded = effective_recorded_result_reuse(
-                step,
-                step_name,
-                &effective_overrides,
-                self.config.settings.defaults.reuse_recorded_result,
-                self.config.settings.state.is_tree_mode(),
-                options.fresh,
-            );
-            let prepared_tree = tree_session.as_ref().and_then(|session| {
-                session.prepare_step(
-                    step,
-                    &effective_overrides,
-                    &context,
-                    step_base_env,
-                    process_env,
-                )
-            });
-            let tree_outcome = evaluate_step_tree_outcome(
-                tree_session.as_ref(),
-                &mut self.tree_result_store,
-                prepared_tree.as_ref(),
-                options.dry_run,
-                step_reuse_recorded,
-            );
-
             let exec_opts = StepExecutionOptions {
                 dry_run: options.dry_run,
                 interactive: step_interactive,
@@ -330,18 +311,15 @@ impl<'a> WorkflowRunner<'a> {
                 workflow_name,
                 log_path: options.log_path.as_deref(),
                 base_env: step_base_env,
-                process_env,
                 force_steps: &effective_force,
                 force_all: options.force_all,
                 provided_requirements: &options.provided_requirements,
                 after_always: step_after_always,
                 secret_patterns,
                 run_slots: run_slots_policy.as_ref(),
-                tree_outcome: tree_outcome.as_ref(),
-                required_steps_gate: required_steps_gate.as_ref(),
-                capture_tree_baseline_branch: tree_session
-                    .as_ref()
-                    .map(|session| session.baseline_branch()),
+                results: &recorded_results,
+                installer: &self.installer,
+                show_run_reasons: options.show_run_reasons,
             };
 
             let exec_state = StepExecState {
@@ -366,7 +344,19 @@ impl<'a> WorkflowRunner<'a> {
                 step_display: step_display.as_mut(),
                 event_bus,
             };
-            let action = step_mgr.execute(&exec_opts, exec_state, &snapshot, channels)?;
+            let action = match step_mgr.execute(&exec_opts, exec_state, &snapshot, channels)? {
+                StepTurn::RunFirst(first) => {
+                    for name in &first {
+                        satisfied_steps.remove(name);
+                        reports_by_name.remove(name);
+                    }
+                    results.retain(|result| !first.contains(&result.name));
+                    queue.run_first(&first, index);
+                    continue;
+                }
+                StepTurn::Done(action) => *action,
+            };
+            action.note_in(&recorded_results, step_name, options.dry_run);
 
             match action {
                 StepAction::Completed(result) => {
@@ -390,14 +380,6 @@ impl<'a> WorkflowRunner<'a> {
                             captured.record_into(&mut self.snapshot_store);
                         }
                     }
-
-                    record_step_tree_outcome(
-                        tree_session.as_ref(),
-                        &mut self.tree_result_store,
-                        prepared_tree.as_ref(),
-                        &result,
-                        options.dry_run,
-                    );
 
                     record_and_persist_step_result(
                         state.as_deref_mut(),
@@ -448,30 +430,6 @@ impl<'a> WorkflowRunner<'a> {
                                 ),
                             );
                         }
-                        SkipCategory::RequirementNotMet => {
-                            all_success = false;
-                            has_blocked_steps = true;
-                            blocked_steps.insert(step_name.clone());
-                            let message = result
-                                .check_result
-                                .as_ref()
-                                .map(|c| c.description.clone())
-                                .unwrap_or_else(|| "Blocked (requirement not met)".to_string());
-                            reports_by_name.insert(
-                                step_name.clone(),
-                                build_blocked_report(
-                                    step,
-                                    project_root,
-                                    &effective_overrides,
-                                    BlockReasonKind::RequirementNotMet,
-                                    message,
-                                    &context,
-                                    step_base_env,
-                                    process_env,
-                                    secret_patterns,
-                                ),
-                            );
-                        }
                         SkipCategory::UserDeclined | SkipCategory::DependencySkipped => {
                             user_skipped_steps.insert(step_name.clone());
                             reports_by_name.insert(
@@ -489,15 +447,10 @@ impl<'a> WorkflowRunner<'a> {
                                 ),
                             );
                         }
-                        SkipCategory::RecoverySkipped | SkipCategory::Other => {
+                        SkipCategory::RecoverySkipped
+                        | SkipCategory::PolicySkipped
+                        | SkipCategory::Other => {
                             if category == SkipCategory::RecoverySkipped {
-                                record_step_tree_outcome(
-                                    tree_session.as_ref(),
-                                    &mut self.tree_result_store,
-                                    prepared_tree.as_ref(),
-                                    &result,
-                                    options.dry_run,
-                                );
                                 record_and_persist_step_result(
                                     state.as_deref_mut(),
                                     self.state_project_id.as_ref(),
@@ -525,13 +478,6 @@ impl<'a> WorkflowRunner<'a> {
                 }
 
                 StepAction::Failed(result) => {
-                    record_step_tree_outcome(
-                        tree_session.as_ref(),
-                        &mut self.tree_result_store,
-                        prepared_tree.as_ref(),
-                        &result,
-                        options.dry_run,
-                    );
                     record_and_persist_step_result(
                         state.as_deref_mut(),
                         self.state_project_id.as_ref(),
@@ -565,20 +511,29 @@ impl<'a> WorkflowRunner<'a> {
                     all_success = false;
                     has_blocked_steps = true;
                     blocked_steps.insert(step_name.clone());
-                    reports_by_name.insert(
-                        step_name.clone(),
-                        build_blocked_report(
-                            step,
-                            project_root,
-                            &effective_overrides,
-                            reason_kind,
-                            message,
-                            &context,
-                            step_base_env,
-                            process_env,
-                            secret_patterns,
-                        ),
+                    let mut report = build_blocked_report(
+                        step,
+                        project_root,
+                        &effective_overrides,
+                        reason_kind,
+                        message,
+                        &context,
+                        step_base_env,
+                        process_env,
+                        secret_patterns,
                     );
+                    if let Some(failed) = recorded_results.progress().take_failed_attempt(step_name)
+                    {
+                        report = report.after_failed_attempt(&failed);
+                        record_and_persist_step_result(
+                            state.as_deref_mut(),
+                            self.state_project_id.as_ref(),
+                            &failed,
+                            options.dry_run,
+                        );
+                        results.push(failed);
+                    }
+                    reports_by_name.insert(step_name.clone(), report);
                 }
 
                 StepAction::RunLocked { message } => {
@@ -600,7 +555,7 @@ impl<'a> WorkflowRunner<'a> {
                         ),
                     );
                     record_remaining_pending(
-                        &plan.steps_to_run[index + 1..],
+                        &plan.steps_to_run,
                         &self.steps,
                         project_root,
                         &effective_overrides,
@@ -615,13 +570,6 @@ impl<'a> WorkflowRunner<'a> {
                 }
 
                 StepAction::Aborted(result) => {
-                    record_step_tree_outcome(
-                        tree_session.as_ref(),
-                        &mut self.tree_result_store,
-                        prepared_tree.as_ref(),
-                        &result,
-                        options.dry_run,
-                    );
                     record_and_persist_step_result(
                         state.as_deref_mut(),
                         self.state_project_id.as_ref(),
@@ -645,7 +593,7 @@ impl<'a> WorkflowRunner<'a> {
                     workflow_aborted = true;
                     all_success = false;
                     record_remaining_pending(
-                        &plan.steps_to_run[index + 1..],
+                        &plan.steps_to_run,
                         &self.steps,
                         project_root,
                         &effective_overrides,
@@ -686,7 +634,7 @@ impl<'a> WorkflowRunner<'a> {
                     workflow_cancelled = true;
                     all_success = false;
                     record_remaining_pending(
-                        &plan.steps_to_run[index + 1..],
+                        &plan.steps_to_run,
                         &self.steps,
                         project_root,
                         &effective_overrides,
@@ -701,7 +649,7 @@ impl<'a> WorkflowRunner<'a> {
                 }
             }
 
-            workflow_display.update_progress(index + 1, total, start.elapsed());
+            workflow_display.update_progress(queue.visited(), total, start.elapsed());
         }
 
         if !options.dry_run {
@@ -778,7 +726,7 @@ fn resolve_safe_command(
     ctx.env = env.clone();
     let raw = resolve_string(&step.execution.command, &ctx)
         .unwrap_or_else(|_| step.execution.command.clone());
-    let masker = build_json_secret_masker(&env, secret_patterns);
+    let masker = build_step_secret_masker(&env, &ctx, secret_patterns);
     masker.mask(&raw)
 }
 
@@ -794,10 +742,10 @@ fn mask_step_error(
     let raw_error = error?;
     let env =
         crate::steps::executor::build_step_env_lenient(step, project_root, base_env, process_env);
-    let masker = build_json_secret_masker(&env, secret_patterns);
+    let mut ctx = context.with_step_inputs(&step.inputs);
+    let masker = build_step_secret_masker(&env, &ctx, secret_patterns);
     let mut sanitized = masker.mask(raw_error);
     if step.behavior.sensitive {
-        let mut ctx = context.with_step_inputs(&step.inputs);
         ctx.env = env;
         if let Ok(resolved) = resolve_string(&step.execution.command, &ctx) {
             if !resolved.is_empty() {
@@ -894,7 +842,10 @@ pub(super) fn build_completed_report(
         status: StepJsonStatus::Completed,
         decision: StepRunDecision::Passed,
         ran: true,
-        decision_reason: result.recovery_detail.clone(),
+        decision_reason: result
+            .recovery_detail
+            .clone()
+            .or_else(|| result.run_reason.clone()),
         planned_action: PlannedAction::Run,
         skip_reason: None,
         block_reason: None,
@@ -936,10 +887,20 @@ pub(super) fn build_skipped_report(
         .or_else(|| result.recovery_detail.clone());
 
     let (decision, planned_action, skip_reason) = match category {
-        SkipCategory::Satisfied => (
+        SkipCategory::Satisfied if result.satisfied_from_history() => (
             StepRunDecision::ReusedRecordedResult,
             PlannedAction::SkipCompleted,
             Some("completed".to_string()),
+        ),
+        SkipCategory::Satisfied => (
+            StepRunDecision::Satisfied,
+            PlannedAction::SkipCompleted,
+            Some("satisfied".to_string()),
+        ),
+        SkipCategory::PolicySkipped => (
+            StepRunDecision::Skipped,
+            PlannedAction::Run,
+            Some("prompt_policy".to_string()),
         ),
         SkipCategory::DependencySkipped => (
             StepRunDecision::Skipped,
@@ -956,7 +917,7 @@ pub(super) fn build_skipped_report(
             PlannedAction::Run,
             Some("recovery_skipped".to_string()),
         ),
-        SkipCategory::RequirementNotMet | SkipCategory::Other => (
+        SkipCategory::Other => (
             StepRunDecision::Skipped,
             PlannedAction::Run,
             Some("skipped".to_string()),

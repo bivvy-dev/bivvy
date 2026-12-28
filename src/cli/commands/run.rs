@@ -2,6 +2,7 @@
 //!
 //! The `bivvy run` command executes setup workflows.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -18,10 +19,13 @@ use crate::config::{
 };
 use crate::environment::resolver::ResolvedEnvironment;
 use crate::error::{BivvyError, Result};
+use crate::registry::template::TemplateSource;
 use crate::registry::Registry;
 use crate::requirements::checker::GapChecker;
+use crate::requirements::install_command::installs_known_tool;
+use crate::requirements::install_environment::{context_for, InstallEnvironment};
 use crate::requirements::probe::EnvironmentProbe;
-use crate::requirements::registry::RequirementRegistry;
+use crate::requirements::registry::{Platform, RequirementRegistry};
 use crate::runner::display::{
     NonInteractiveWorkflowDisplay, RunHeader, RunSummary, SilentRunUI, SilentWorkflowDisplay,
     StepSummary, TerminalWorkflowDisplay, WorkflowDisplay,
@@ -29,24 +33,48 @@ use crate::runner::display::{
 use crate::runner::json_report::{
     compute_config_hash, JsonErrorReport, RunJsonReport, RunJsonStatus, RunReportMetadata,
 };
+use crate::runner::required_steps::RepeatedFlags;
+use crate::runner::result_reuse::SharedResults;
 use crate::runner::{
-    capture_starting_tree, RunChannels, RunContext, RunInputs, RunOptions, SkipBehavior,
-    WorkflowRunner,
+    capture_starting_tree, NeededStep, RunChannels, RunContext, RunInputs, RunOptions,
+    SkipBehavior, WorkflowRunner,
 };
 use crate::session::SessionId;
-use crate::state::{ProjectId, StateStore, TreeResultStore};
-use crate::steps::ResolvedStep;
+use crate::state::{ProjectId, StateStore, StepResultStore};
+use crate::steps::template_defaults::uses_only_template_conditions;
+use crate::steps::template_inputs::{problems_in_run, StepInRun};
+use crate::steps::{
+    config_with_template_defaults, with_template_defaults, ResolvedStep, SatisfiedBy,
+};
 use crate::ui::surface::TerminalSurface;
-use crate::ui::{hints, OutputMode, StatusKind, UserInterface};
+use crate::ui::{
+    already_passed_label, already_satisfied_label, check_passed_label, hints, OutputMode,
+    StatusKind, UserInterface,
+};
 
 use super::dispatcher::{Command, CommandResult};
 
+fn satisfied_label(satisfied_by: Option<SatisfiedBy>, description: &str) -> String {
+    match satisfied_by {
+        Some(SatisfiedBy::RecordedPass) => already_passed_label(description),
+        Some(SatisfiedBy::SatisfiedWhen) => already_satisfied_label(description),
+        Some(SatisfiedBy::Check) | None => check_passed_label(description),
+    }
+}
+
+fn flag_value(path: Option<&Path>) -> Option<String> {
+    path.map(|path| path.display().to_string())
+}
+
 /// The run command implementation.
+#[derive(Clone)]
 pub struct RunCommand {
     project_root: PathBuf,
     args: RunArgs,
-    remote_trust: RemoteTrust,
+    pub(super) remote_trust: RemoteTrust,
     config_override: Option<PathBuf>,
+    project_flag: Option<PathBuf>,
+    show_run_reasons: bool,
 }
 
 impl RunCommand {
@@ -57,7 +85,27 @@ impl RunCommand {
             args,
             remote_trust: RemoteTrust::default(),
             config_override: None,
+            project_flag: None,
+            show_run_reasons: false,
         }
+    }
+
+    /// Set the command arguments.
+    pub fn with_args(mut self, args: RunArgs) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Set the value of `--project`, which suggested commands repeat.
+    pub fn with_project_flag(mut self, project_flag: Option<PathBuf>) -> Self {
+        self.project_flag = project_flag;
+        self
+    }
+
+    /// Set whether to show why each step runs.
+    pub fn with_run_reasons(mut self, show_run_reasons: bool) -> Self {
+        self.show_run_reasons = show_run_reasons;
+        self
     }
 
     /// Set how remote URLs that are not yet trusted are handled.
@@ -83,7 +131,7 @@ impl RunCommand {
     }
 
     /// Build run options from args.
-    fn build_options(&self, config: &crate::config::BivvyConfig) -> RunOptions {
+    pub(super) fn build_options(&self, config: &crate::config::BivvyConfig) -> RunOptions {
         let skip_behavior = match self.args.skip_behavior.as_str() {
             "skip_only" => SkipBehavior::SkipOnly,
             "run_anyway" => SkipBehavior::RunAnyway,
@@ -99,12 +147,6 @@ impl RunCommand {
         };
 
         let step_mode = !self.args.step.is_empty();
-        let workflow_config = if step_mode {
-            None
-        } else {
-            config.workflows.get(&self.args.workflow)
-        };
-        let (force, force_all) = merge_force_directives(&self.args, workflow_config);
 
         RunOptions {
             workflow: (!step_mode).then(|| self.args.workflow.clone()),
@@ -112,14 +154,20 @@ impl RunCommand {
             only: self.args.only.iter().cloned().collect(),
             skip: self.args.skip.iter().cloned().collect(),
             skip_behavior,
-            force,
-            force_all,
+            force: self.args.force.iter().cloned().collect(),
+            force_all: self.args.force_all,
             dry_run: self.args.dry_run,
             provided_requirements: HashSet::new(),
             active_environment: None,
             diagnostic_funnel,
             fresh: self.args.fresh,
             log_path: None,
+            repeated_flags: RepeatedFlags {
+                project: flag_value(self.project_flag.as_deref()),
+                config: flag_value(self.config_override.as_deref()),
+                environment: self.args.env.clone(),
+            },
+            show_run_reasons: self.show_run_reasons,
         }
     }
 
@@ -139,18 +187,36 @@ impl RunCommand {
     /// Steps with a `template` field are resolved through the Registry,
     /// which merges template defaults with config overrides. Steps without
     /// a template are treated as inline definitions.
+    #[cfg(test)]
     fn resolve_steps(
         &self,
         config: &crate::config::BivvyConfig,
         environment: Option<&str>,
         ui: &mut dyn UserInterface,
     ) -> Result<(HashMap<String, ResolvedStep>, Vec<String>)> {
-        let registry = Registry::for_config(
+        let registry = self.load_templates(config, ui)?;
+        self.resolve_steps_with(&registry, config, environment)
+    }
+
+    fn load_templates(
+        &self,
+        config: &crate::config::BivvyConfig,
+        ui: &mut dyn UserInterface,
+    ) -> Result<Registry> {
+        Registry::for_config(
             &self.project_root,
             &config.template_sources,
             &self.remote_trust_for_run(ui.is_interactive()),
             ui,
-        )?;
+        )
+    }
+
+    fn resolve_steps_with(
+        &self,
+        registry: &Registry,
+        config: &crate::config::BivvyConfig,
+        environment: Option<&str>,
+    ) -> Result<(HashMap<String, ResolvedStep>, Vec<String>)> {
         let warnings = registry.warnings().to_vec();
 
         let defaults = &config.settings.defaults;
@@ -161,18 +227,28 @@ impl RunCommand {
             .as_deref());
 
         let mut steps = HashMap::new();
-        for (name, step_config) in &config.steps {
-            let mut resolved = if let Some(template_name) = &step_config.template {
-                let (template, _source) = registry.resolve(template_name)?;
-                ResolvedStep::from_template(
+        for (name, written_step) in &config.steps {
+            let mut step_config = Cow::Borrowed(written_step);
+            let mut resolved = if let Some(template_name) = &written_step.template {
+                let (template, source) = registry.resolve(template_name)?;
+                step_config = Cow::Owned(with_template_defaults(
+                    written_step,
+                    &template.step_with_inputs(&written_step.inputs),
+                    environment,
+                ));
+                let mut step = ResolvedStep::from_template(
                     name,
                     template,
-                    step_config,
-                    &step_config.inputs,
+                    written_step,
+                    &written_step.inputs,
                     environment,
-                )
+                );
+                step.execution.checks_look_in_known_folders = source == TemplateSource::Builtin
+                    && installs_known_tool(&template.name)
+                    && uses_only_template_conditions(written_step, environment);
+                step
             } else {
-                ResolvedStep::from_config(name, step_config, environment)
+                ResolvedStep::from_config(name, written_step, environment)
             };
 
             let env_override =
@@ -184,10 +260,12 @@ impl RunCommand {
             if step_config.behavior.prompt_on_rerun.is_none() {
                 resolved.behavior.prompt_on_rerun = defaults.prompt_on_rerun;
             }
-            if step_config.behavior.rerun_window.is_none() {
+            if step_config.behavior.rerun_window.is_none()
+                && env_override.and_then(|o| o.rerun_window.as_ref()).is_none()
+            {
                 if let Some(window_str) = global_rerun_window {
                     if let Ok(w) = window_str.parse() {
-                        resolved.behavior.rerun_window = w;
+                        resolved.behavior.rerun_window = Some(w);
                     }
                 }
             }
@@ -218,7 +296,50 @@ impl RunCommand {
 
             steps.insert(name.clone(), resolved);
         }
+
+        let filled = config_with_template_defaults(config, registry);
+        let problems = self.step_setting_problems(&filled);
+        if !problems.is_empty() {
+            return Err(BivvyError::ConfigValidationError {
+                message: problems.join("; "),
+            });
+        }
         Ok((steps, warnings))
+    }
+
+    fn step_setting_problems(&self, config: &crate::config::BivvyConfig) -> Vec<String> {
+        crate::config::collect_state_validation_errors(config)
+            .into_iter()
+            .chain(crate::config::collect_requires_passed_validation_errors(
+                config,
+            ))
+            .chain(crate::config::collect_change_check_errors(
+                config,
+                &self.project_root,
+            ))
+            .map(|issue| issue.message)
+            .collect()
+    }
+
+    fn template_input_problems(
+        registry: &Registry,
+        config: &crate::config::BivvyConfig,
+        needed_steps: &[NeededStep<'_>],
+    ) -> Vec<String> {
+        needed_steps
+            .iter()
+            .filter_map(|needed| {
+                let written = config.steps.get(&needed.step.name)?;
+                let template = registry.get(written.template.as_ref()?)?;
+                let step = StepInRun {
+                    written,
+                    resolved: needed.step,
+                    input_files: &needed.input_files,
+                };
+                Some(problems_in_run(&step, template, &config.vars))
+            })
+            .flatten()
+            .collect()
     }
 
     fn resolve_scripts(
@@ -251,24 +372,6 @@ fn remote_source_problems(config: &crate::config::BivvyConfig) -> Vec<String> {
         .into_iter()
         .map(|issue| issue.message)
         .collect()
-}
-
-/// Combine CLI force flags with the matching workflow's force directives.
-///
-/// Force is monotonic — any source can opt a step in — so the result is
-/// the union of `--force <steps>` / `workflow.force` and the OR of
-/// `--force-all` / `workflow.force_all`. Returns `(force_steps, force_all)`.
-pub(crate) fn merge_force_directives(
-    args: &RunArgs,
-    workflow: Option<&crate::config::WorkflowConfig>,
-) -> (HashSet<String>, bool) {
-    let mut force: HashSet<String> = args.force.iter().cloned().collect();
-    let mut force_all = args.force_all;
-    if let Some(workflow) = workflow {
-        force.extend(workflow.force.iter().cloned());
-        force_all = force_all || workflow.force_all;
-    }
-    (force, force_all)
 }
 
 fn validate_only_steps_for_step_run(only: &[String], selected_steps: &[String]) -> Option<String> {
@@ -476,6 +579,14 @@ impl RunCommand {
     fn emit_warning(&self, ui: &mut dyn UserInterface, message: &str) {
         if !self.args.json {
             ui.warning(message);
+        }
+    }
+
+    fn report_unsaved_result(&self, ui: &mut dyn UserInterface, problem: &str) {
+        if self.args.json {
+            eprintln!("{problem}");
+        } else {
+            ui.warning(problem);
         }
     }
 
@@ -722,15 +833,7 @@ impl Command for RunCommand {
             return Ok(refused);
         }
 
-        let mut state_errors: Vec<String> = crate::config::collect_state_validation_errors(&config)
-            .into_iter()
-            .map(|issue| issue.message)
-            .collect();
-        state_errors.extend(
-            crate::config::collect_requires_passed_validation_errors(&config)
-                .into_iter()
-                .map(|issue| issue.message),
-        );
+        let state_errors = self.step_setting_problems(&config);
         if let Some(refused) = self.refuse_invalid_configuration(ui, state_errors) {
             return Ok(refused);
         }
@@ -875,9 +978,20 @@ impl Command for RunCommand {
 
         let (mut state, baseline_migrations) = StateStore::load(&project_id)?;
 
-        let (steps, template_warnings) = self.with_load_ui(ui, |load_ui| {
-            self.resolve_steps(&config, Some(&env_name), load_ui)
-        })?;
+        let templates = self.with_load_ui(ui, |load_ui| self.load_templates(&config, load_ui))?;
+        let resolved_steps = self.resolve_steps_with(&templates, &config, Some(&env_name));
+        let (steps, template_warnings) = match resolved_steps {
+            Err(BivvyError::ConfigValidationError { message }) => {
+                self.emit_error(
+                    ui,
+                    EXIT_CONFIG_ERROR,
+                    "config",
+                    &format!("Invalid configuration: {message}"),
+                );
+                return Ok(CommandResult::failure(EXIT_CONFIG_ERROR));
+            }
+            resolved => resolved?,
+        };
         for warning in &template_warnings {
             self.emit_warning(ui, warning);
         }
@@ -908,13 +1022,16 @@ impl Command for RunCommand {
             );
         }
 
-        let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store);
+        let mut runner = WorkflowRunner::with_snapshot_store(&config, steps, snapshot_store)
+            .with_step_results(StepResultStore::load(project_id.step_results_path()));
         if !self.args.dry_run {
             runner = runner.with_state_project_id(project_id.clone());
         }
-        if config.settings.state.is_tree_mode() {
-            runner =
-                runner.with_tree_result_store(TreeResultStore::load(project_id.results_path()));
+
+        let needed_steps = runner.steps_needed_by(&options)?;
+        let input_problems = Self::template_input_problems(&templates, &config, &needed_steps);
+        if let Some(refused) = self.refuse_invalid_configuration(ui, input_problems) {
+            return Ok(refused);
         }
 
         let probe = EnvironmentProbe::run();
@@ -938,6 +1055,21 @@ impl Command for RunCommand {
             scripts.apply_to_interpolation(&mut ctx);
             scripts.apply_to_env(&mut process_env);
         }
+        gap_checker = gap_checker.with_search_path(process_env.get("PATH").map(String::as_str));
+        let mut own_vars: HashMap<String, String> = std::env::vars().collect();
+        if let Some(path) = process_env.get("PATH") {
+            own_vars.insert("PATH".to_string(), path.clone());
+        }
+        let mut project_vars = base_env.clone();
+        project_vars.extend(process_env.clone());
+        runner = runner.with_installer(context_for(InstallEnvironment {
+            project_root: self.project_root.clone(),
+            vars: own_vars,
+            project_vars,
+            secret_env: config.settings.env_vars.secret_env.clone(),
+            templates,
+            platform: Platform::current(),
+        }));
 
         let mut event_bus = crate::logging::EventBus::new();
         if config.settings.logging.logging {
@@ -1026,7 +1158,12 @@ impl Command for RunCommand {
             run_channels,
             workflow_non_interactive,
             &step_overrides,
-        )?;
+        );
+        let unsaved_results = runner.step_results().map(SharedResults::take_problems);
+        for problem in unsaved_results.into_iter().flatten() {
+            self.report_unsaved_result(ui, &problem);
+        }
+        let result = result?;
 
         if !self.args.dry_run {
             state.save(&project_id)?;
@@ -1035,9 +1172,10 @@ impl Command for RunCommand {
                 tracing::warn!("Failed to save snapshot store: {}", e);
             }
 
-            if let Some(tree_store) = runner.tree_result_store_mut() {
-                if let Err(e) = tree_store.save(config.settings.state.effective_max_entries()) {
-                    tracing::warn!("Failed to save tree result store: {}", e);
+            if let Some(step_results) = runner.step_results() {
+                let max_entries = config.settings.state.effective_max_entries();
+                if let Err(e) = step_results.save(max_entries) {
+                    tracing::warn!("Failed to save which step results were used: {}", e);
                 }
             }
         }
@@ -1082,12 +1220,9 @@ impl Command for RunCommand {
                                 .unwrap_or_else(|| "already complete".to_string()),
                         )
                     } else if s.success && s.check_result.is_some() && s.duration.as_millis() == 0 {
-                        Some(
-                            s.check_result
-                                .as_ref()
-                                .map(|c| format!("Check passed ({})", c.description))
-                                .unwrap_or_else(|| "Check passed".to_string()),
-                        )
+                        s.check_result
+                            .as_ref()
+                            .map(|check| satisfied_label(s.satisfied_by, &check.description))
                     } else if !s.success && !s.skipped {
                         s.error.clone()
                     } else {
@@ -2297,60 +2432,42 @@ workflows:
     }
 
     #[test]
-    fn merge_force_directives_no_workflow_uses_cli_only() {
-        let args = RunArgs {
-            force: vec!["a".to_string()],
-            force_all: false,
-            ..Default::default()
-        };
-        let (force, force_all) = merge_force_directives(&args, None);
-        assert_eq!(force, ["a".to_string()].into_iter().collect());
-        assert!(!force_all);
-    }
+    fn build_options_uses_the_force_flags() {
+        let temp = TempDir::new().unwrap();
+        let config = crate::config::BivvyConfig::default();
+        let options_for = |args| RunCommand::new(temp.path(), args).build_options(&config);
 
-    #[test]
-    fn merge_force_directives_unions_force_lists() {
-        let args = RunArgs {
-            force: vec!["cli_step".to_string()],
+        let named = options_for(RunArgs {
+            force: vec!["lint".to_string()],
             ..Default::default()
-        };
-        let workflow = crate::config::WorkflowConfig {
-            force: vec!["workflow_step".to_string()],
-            ..Default::default()
-        };
-        let (force, force_all) = merge_force_directives(&args, Some(&workflow));
-        assert!(force.contains("cli_step"));
-        assert!(force.contains("workflow_step"));
-        assert_eq!(force.len(), 2);
-        assert!(!force_all);
-    }
+        });
+        assert_eq!(named.force, HashSet::from(["lint".to_string()]));
+        assert!(!named.force_all);
 
-    #[test]
-    fn merge_force_directives_workflow_force_all_propagates() {
-        let args = RunArgs {
-            force_all: false,
-            ..Default::default()
-        };
-        let workflow = crate::config::WorkflowConfig {
+        let all = options_for(RunArgs {
             force_all: true,
             ..Default::default()
-        };
-        let (_force, force_all) = merge_force_directives(&args, Some(&workflow));
-        assert!(force_all);
+        });
+        assert!(all.force.is_empty());
+        assert!(all.force_all);
     }
 
     #[test]
-    fn merge_force_directives_cli_force_all_overrides_workflow_default() {
+    fn build_options_leaves_the_force_settings_of_a_workflow_to_its_own_steps() {
+        let temp = TempDir::new().unwrap();
+        let config: crate::config::BivvyConfig = serde_yaml::from_str(
+            "workflows: {default: {steps: [lint], force: [lint], force_all: true}}",
+        )
+        .unwrap();
         let args = RunArgs {
-            force_all: true,
+            workflow: "default".to_string(),
             ..Default::default()
         };
-        let workflow = crate::config::WorkflowConfig {
-            force_all: false,
-            ..Default::default()
-        };
-        let (_force, force_all) = merge_force_directives(&args, Some(&workflow));
-        assert!(force_all);
+
+        let options = RunCommand::new(temp.path(), args).build_options(&config);
+
+        assert!(options.force.is_empty());
+        assert!(!options.force_all);
     }
 
     #[test]

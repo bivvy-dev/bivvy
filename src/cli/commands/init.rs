@@ -21,6 +21,7 @@ use super::run::RunCommand;
 pub struct InitCommand {
     project_root: PathBuf,
     args: InitArgs,
+    setup_run: RunCommand,
 }
 
 impl InitCommand {
@@ -29,7 +30,24 @@ impl InitCommand {
         Self {
             project_root: project_root.to_path_buf(),
             args,
+            setup_run: RunCommand::new(project_root, RunArgs::default()),
         }
+    }
+
+    /// Set the run that starts when the user wants to run setup right away. Its arguments
+    /// are replaced.
+    pub fn with_setup_run(mut self, setup_run: RunCommand) -> Self {
+        self.setup_run = setup_run;
+        self
+    }
+
+    /// Return the run that sets up the project with every step in `steps`.
+    pub(super) fn setup_run(&self, steps: &[&str]) -> RunCommand {
+        self.setup_run.clone().with_args(RunArgs {
+            force: steps.iter().map(ToString::to_string).collect(),
+            suppress_header: true,
+            ..RunArgs::default()
+        })
     }
 
     /// Get the project root path.
@@ -125,12 +143,7 @@ impl InitCommand {
                 config.push_str(&format!("  {}:\n    template: {}\n", name, name));
 
                 if let Some(tmpl) = template {
-                    // Show command
-                    if let Some(ref cmd) = tmpl.step.command {
-                        config.push_str(&format!("    # command: {}\n", cmd));
-                    }
-
-                    // Template details are shown as command comment above
+                    config.push_str(&tmpl.config_comments());
                 }
 
                 config.push('\n');
@@ -183,15 +196,11 @@ impl InitCommand {
             }
         };
 
-        // Collect matching templates: first try as a direct template name,
-        // then try as a category name to find all templates in that category.
         let mut steps: Vec<(String, Option<&Template>)> = Vec::new();
 
         if let Some(tmpl) = loader.get(template_name) {
-            // Direct template match
             steps.push((tmpl.name.clone(), Some(tmpl)));
         } else {
-            // Try as a category — find all templates in this category
             for qualified_name in loader.template_names() {
                 if let Some(tmpl) = loader.get(qualified_name) {
                     if tmpl.category == template_name {
@@ -238,6 +247,7 @@ impl InitCommand {
         ));
         ui.message("");
 
+        warn_about_missing_inputs(ui, &steps_with_templates);
         ui.show_hint(hints::after_init());
         Ok(CommandResult::success())
     }
@@ -275,13 +285,11 @@ impl InitCommand {
 
 impl Command for InitCommand {
     fn execute(&self, ui: &mut dyn UserInterface) -> Result<CommandResult> {
-        // Check if config already exists
         if self.config_exists() && !self.args.force {
             ui.warning("Configuration already exists. Use --force to overwrite.");
             return Ok(CommandResult::failure(1));
         }
 
-        // Show init header with version
         let version = crate::updates::version::VERSION;
         ui.message(&format!(
             "\n{} {} {}\n",
@@ -290,20 +298,16 @@ impl Command for InitCommand {
             console::style("· init").dim(),
         ));
 
-        // Handle --from: copy config from another project
         if let Some(ref from_path) = self.args.from {
             return self.execute_from(ui, from_path);
         }
 
-        // Handle --template: use a specific template instead of detection
         if let Some(ref template_name) = self.args.template {
             return self.execute_template(ui, template_name);
         }
 
-        // Run detection
         let detection = DetectionRunner::run(&self.project_root);
 
-        // Show detected technologies
         if !detection.project.details.is_empty() {
             ui.message("Detected technologies:");
             for detail in &detection.project.details {
@@ -312,23 +316,19 @@ impl Command for InitCommand {
             ui.message("");
         }
 
-        // Show conflicts
         for conflict in &detection.conflicts {
             ui.warning(&conflict.message);
             ui.message(&format!("  Suggestion: {}", conflict.suggestion));
             ui.message("");
         }
 
-        // Collect steps to include
         let mut steps = Vec::new();
 
         if self.args.minimal || !ui.is_interactive() {
-            // Just use detected templates
             for suggestion in &detection.suggested_templates {
                 steps.push(suggestion.name.to_string());
             }
         } else if !detection.suggested_templates.is_empty() {
-            // Interactive multi-select checklist
             let options: Vec<PromptOption> = detection
                 .suggested_templates
                 .iter()
@@ -357,7 +357,6 @@ impl Command for InitCommand {
             }
         }
 
-        // Load templates to enrich config output
         let loader = BuiltinLoader::new().ok();
         let steps_with_templates: Vec<(&str, Option<&Template>)> = steps
             .iter()
@@ -367,22 +366,18 @@ impl Command for InitCommand {
             })
             .collect();
 
-        // Generate config
         let schema = Self::schema_path();
         let config = self.create_config(&steps_with_templates, schema.as_deref());
 
-        // Write config
         let bivvy_dir = self.project_root.join(".bivvy");
         fs::create_dir_all(&bivvy_dir)?;
         fs::write(bivvy_dir.join("config.yml"), &config)?;
 
-        // Update gitignore
         self.update_gitignore(ui)?;
 
         ui.message("");
         ui.success("Created .bivvy/config.yml");
 
-        // Show init summary
         let step_names: Vec<&str> = steps.iter().map(|s| s.as_str()).collect();
         ui.message("Workflow: default");
         ui.message(&format!(
@@ -392,7 +387,8 @@ impl Command for InitCommand {
         ));
         ui.message("");
 
-        // Offer to run setup immediately (interactive only)
+        warn_about_missing_inputs(ui, &steps_with_templates);
+
         if ui.is_interactive() {
             let prompt = Prompt {
                 key: "run_after_init".to_string(),
@@ -415,13 +411,7 @@ impl Command for InitCommand {
             if let Ok(PromptResult::String(answer)) = ui.prompt(&prompt) {
                 if answer == "yes" {
                     ui.message("");
-                    let run_args = RunArgs {
-                        force: steps.iter().map(|s| s.to_string()).collect(),
-                        suppress_header: true,
-                        ..RunArgs::default()
-                    };
-                    let run_cmd = RunCommand::new(&self.project_root, run_args);
-                    return run_cmd.execute(ui);
+                    return self.setup_run(&step_names).execute(ui);
                 }
             }
         }
@@ -429,6 +419,16 @@ impl Command for InitCommand {
         ui.show_hint(hints::after_init());
 
         Ok(CommandResult::success())
+    }
+}
+
+fn warn_about_missing_inputs(ui: &mut dyn UserInterface, steps: &[(&str, Option<&Template>)]) {
+    for (name, template) in steps {
+        for line in template.iter().flat_map(|template| template.input_hints()) {
+            ui.warning(&format!(
+                "Before you run Bivvy, complete step '{name}' in .bivvy/config.yml. {line}"
+            ));
+        }
     }
 }
 
@@ -481,15 +481,12 @@ mod tests {
             vec![("bundle-install", bundler), ("yarn-install", yarn)];
         let config = cmd.create_config(&steps, None);
 
-        // Should contain template references
         assert!(config.contains("template: bundle-install"));
         assert!(config.contains("template: yarn-install"));
 
-        // Should contain commented-out command info from templates
         assert!(config.contains("# command: bundle install"));
         assert!(config.contains("# command: yarn install"));
 
-        // Should contain customization guide in the header
         assert!(config.contains("# Override any template field per-step:"));
     }
 
@@ -539,7 +536,6 @@ mod tests {
 
     #[test]
     fn schema_path_resolves_under_home() {
-        // home_dir() reads $HOME, which is set in normal test environments.
         let path = InitCommand::schema_path().unwrap();
         assert!(path.ends_with(".bivvy/schema.json"));
         assert!(path.is_absolute());
@@ -558,7 +554,6 @@ mod tests {
         assert!(config.contains("# Docs: https://bivvy.dev/configuration"));
         assert!(config.contains("output: verbose  # verbose | quiet | silent"));
 
-        // Customization guide should appear before app_name (in the header)
         let guide_pos = config.find("# Override any template field").unwrap();
         let app_name_pos = config.find("app_name:").unwrap();
         assert!(guide_pos < app_name_pos);
@@ -575,7 +570,6 @@ mod tests {
 
         assert!(config.contains("app_name:"));
         assert!(config.contains("settings:"));
-        // Should not have actual steps/workflows sections (only in comments)
         assert!(!config.contains("\nsteps:\n"));
         assert!(!config.contains("\nworkflows:\n"));
     }
@@ -670,7 +664,6 @@ mod tests {
 
         let config = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
         assert!(config.contains("bundle-install"));
-        // Enriched output should include template info
         assert!(config.contains("# command: bundle install"));
     }
 
@@ -718,7 +711,6 @@ mod tests {
     #[test]
     fn init_interactive_uses_multiselect() {
         let temp = TempDir::new().unwrap();
-        // Create a Ruby project so detection suggests bundler
         fs::write(temp.path().join("Gemfile"), "source 'https://rubygems.org'").unwrap();
 
         let args = InitArgs::default();
@@ -730,7 +722,6 @@ mod tests {
         let result = cmd.execute(&mut ui).unwrap();
 
         assert!(result.success);
-        // Should prompt with single multiselect key, not per-step include_X
         assert!(ui.prompts_shown().contains(&"init_steps".to_string()));
         assert!(!ui.prompts_shown().iter().any(|k| k.starts_with("include_")));
     }
@@ -781,7 +772,6 @@ mod tests {
         let cmd = InitCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
         ui.set_interactive(true);
-        // Only select cargo-build, not bundle-install
         ui.set_prompt_response("init_steps", "cargo-build");
         ui.set_prompt_response("run_after_init", "no");
 
@@ -789,11 +779,8 @@ mod tests {
 
         assert!(result.success);
         let config = fs::read_to_string(temp.path().join(".bivvy/config.yml")).unwrap();
-        // Should have cargo-build as a step definition
         assert!(config.contains("  cargo-build:\n    template: cargo-build\n"));
-        // Should NOT have bundle-install as a step definition
         assert!(!config.contains("  bundle-install:\n    template: bundle-install\n"));
-        // Workflow should only list cargo-build
         assert!(config.contains("steps: [cargo-build]"));
     }
 
@@ -814,7 +801,6 @@ mod tests {
 
         assert!(result.success);
         assert!(ui.prompts_shown().contains(&"run_after_init".to_string()));
-        // Should show hint when user declines
         assert!(ui.has_hint("bivvy run"));
     }
 
@@ -828,14 +814,11 @@ mod tests {
         };
         let cmd = InitCommand::new(temp.path(), args);
         let mut ui = MockUI::new();
-        // Non-interactive (default for MockUI)
 
         let result = cmd.execute(&mut ui).unwrap();
 
         assert!(result.success);
-        // Should NOT prompt for run_after_init
         assert!(!ui.prompts_shown().contains(&"run_after_init".to_string()));
-        // Should show hint instead
         assert!(ui.has_hint("bivvy run"));
     }
 
@@ -851,12 +834,8 @@ mod tests {
         let mut ui = MockUI::new();
         ui.set_interactive(true);
         ui.set_prompt_response("run_after_init", "yes");
-        // If a step fails, the recovery menu prompts with a key like "recovery_brew".
-        // Step names depend on template detection, so use a default response to abort.
         ui.set_default_prompt_response("abort");
 
-        // The run may succeed or fail depending on template availability,
-        // but the prompt should have been shown and the run attempted.
         let _result = cmd.execute(&mut ui);
         assert!(ui.prompts_shown().contains(&"run_after_init".to_string()));
     }

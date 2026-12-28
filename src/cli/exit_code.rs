@@ -44,15 +44,21 @@ pub fn exit_code_for_error(error: &BivvyError) -> i32 {
         | BivvyError::RefusedExtendsUrl { .. }
         | BivvyError::RefusedAddress(_)
         | BivvyError::RefusedTemplateSource(_)
-        | BivvyError::InvalidTemplateSourceUrl { .. } => EXIT_CONFIG_ERROR,
+        | BivvyError::InvalidTemplateSourceUrl { .. }
+        | BivvyError::InvalidAnswer { .. } => EXIT_CONFIG_ERROR,
         BivvyError::UnknownTemplate { .. } => EXIT_TEMPLATE_ERROR,
-        BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => EXIT_STEP_BLOCKED,
+        BivvyError::RunLocked { .. }
+        | BivvyError::SlotUnavailable { .. }
+        | BivvyError::RequiredStepsUnmet(_) => EXIT_STEP_BLOCKED,
         BivvyError::StepExecutionError { .. }
         | BivvyError::CommandFailed { .. }
         | BivvyError::RequirementMissing { .. }
         | BivvyError::RequirementCheckFailed { .. }
         | BivvyError::ShellError { .. } => EXIT_STEP_FAILURE,
-        BivvyError::Io(_) | BivvyError::Other(_) => EXIT_INTERNAL_ERROR,
+        BivvyError::StepResultsNotSaved { .. }
+        | BivvyError::BaselinesNotRemoved { .. }
+        | BivvyError::Io(_)
+        | BivvyError::Other(_) => EXIT_INTERNAL_ERROR,
     }
 }
 
@@ -69,15 +75,21 @@ pub fn error_kind_for_error(error: &BivvyError) -> &'static str {
         | BivvyError::RefusedExtendsUrl { .. }
         | BivvyError::RefusedAddress(_)
         | BivvyError::RefusedTemplateSource(_)
-        | BivvyError::InvalidTemplateSourceUrl { .. } => "config",
+        | BivvyError::InvalidTemplateSourceUrl { .. }
+        | BivvyError::InvalidAnswer { .. } => "config",
         BivvyError::UnknownTemplate { .. } => "template",
-        BivvyError::RunLocked { .. } | BivvyError::SlotUnavailable { .. } => "blocked",
+        BivvyError::RunLocked { .. }
+        | BivvyError::SlotUnavailable { .. }
+        | BivvyError::RequiredStepsUnmet(_) => "blocked",
         BivvyError::StepExecutionError { .. }
         | BivvyError::CommandFailed { .. }
         | BivvyError::RequirementMissing { .. }
         | BivvyError::RequirementCheckFailed { .. }
         | BivvyError::ShellError { .. } => "engine",
-        BivvyError::Io(_) | BivvyError::Other(_) => "internal",
+        BivvyError::StepResultsNotSaved { .. }
+        | BivvyError::BaselinesNotRemoved { .. }
+        | BivvyError::Io(_)
+        | BivvyError::Other(_) => "internal",
     }
 }
 
@@ -240,6 +252,16 @@ mod tests {
         };
         assert_eq!(exit_code_for_error(&err), EXIT_STEP_BLOCKED);
         assert_eq!(error_kind_for_error(&err), "blocked");
+    }
+
+    #[test]
+    fn unsaved_step_results_map_to_exit_1_internal() {
+        let err = BivvyError::StepResultsNotSaved {
+            path: "step-results.json".into(),
+            source: std::io::Error::other("disk full"),
+        };
+        assert_eq!(exit_code_for_error(&err), EXIT_INTERNAL_ERROR);
+        assert_eq!(error_kind_for_error(&err), "internal");
     }
 
     #[test]

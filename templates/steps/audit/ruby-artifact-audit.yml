@@ -26,6 +26,21 @@ step:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    has() {
+      local code=0
+      LC_ALL=C grep -q "$@" || code=$?
+      if [ "$code" -gt 1 ]; then
+        echo "AUDIT FAILED: a search could not finish" >&2
+        exit 1
+      fi
+      return "$code"
+    }
+    list() {
+      local code=0
+      LC_ALL=C grep "$@" || code=$?
+      [ "$code" -le 1 ]
+    }
+
     PKG="${pkg_dir}"
     ISSUES=0
 
@@ -36,7 +51,7 @@ step:
 
     echo "=== Ruby Artifact Audit: $PKG ==="
 
-    GEMS=$(find "$PKG" -maxdepth 1 -type f -name "*.gem" 2>/dev/null || true)
+    GEMS=$(find "$PKG" -maxdepth 1 -type f -name "*.gem")
 
     if [ -z "$GEMS" ]; then
       echo "No .gem files found — nothing to audit."
@@ -45,54 +60,40 @@ step:
 
     while IFS= read -r GEM; do
       echo "--- Auditing: $(basename "$GEM") ---"
-
-      # Extract gem contents listing
-      CONTENTS=$(gem spec "$GEM" --ruby 2>/dev/null | grep -A1000 'files =' | head -200 || true)
-      FILE_LIST=$(tar tf "$GEM" 2>/dev/null || true)
-
-      # 1. Check for .env files
-      if echo "$CONTENTS" | grep -qE '\.env$|\.env\.'; then
+      CONTENTS=$(tar -xOf "$GEM" data.tar.gz | tar -tzf -)
+      if has -E '(^|/)\.env(\..*)?$' <<< "$CONTENTS"; then
         echo "FAIL: Gem contains .env file(s)"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No .env files in gem"
       fi
-
-      # 2. Check for credential files
-      if echo "$CONTENTS" | grep -qiE 'credentials|secrets\.yml|master\.key|\.key$'; then
+      if has -iE 'credentials|secrets\.yml|master\.key|\.key$' <<< "$CONTENTS"; then
         echo "FAIL: Gem may contain credential files"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No credential files found"
       fi
-
-      # 3. Check for .git directory
-      if echo "$CONTENTS" | grep -q '\.git/'; then
+      if has '\.git/' <<< "$CONTENTS"; then
         echo "FAIL: Gem contains .git directory"
         ISSUES=$((ISSUES + 1))
       else
         echo "PASS: No .git directory in gem"
       fi
-
-      # 4. Check for test fixtures that might contain real data
-      if echo "$CONTENTS" | grep -qiE 'fixtures/.*\.(yml|yaml|json)$'; then
+      if has -iE 'fixtures/.*\.(yml|yaml|json)$' <<< "$CONTENTS"; then
         echo "WARN: Gem contains test fixtures — verify no real credentials"
       fi
-
-      # 5. Check for vendored dependencies
-      if echo "$CONTENTS" | grep -q 'vendor/'; then
+      if has 'vendor/' <<< "$CONTENTS"; then
         echo "WARN: Gem contains vendored dependencies"
       fi
 
     done <<< "$GEMS"
-
-    # 6. Check gemspec for overly broad file inclusion
-    GEMSPEC=$(find . -maxdepth 1 -name "*.gemspec" | head -1)
+    GEMSPECS=$(find . -maxdepth 1 -name "*.gemspec")
+    GEMSPEC=$(sed -n 1p <<< "$GEMSPECS")
     if [ -n "$GEMSPEC" ]; then
-      if grep -qE 'git ls-files' "$GEMSPEC" 2>/dev/null; then
+      if has -E 'git ls-files' "$GEMSPEC"; then
         echo "INFO: Gemspec uses git ls-files — ensure .gitignore excludes secrets"
       fi
-      if grep -qE "Dir\['\*\*/\*'\]|Dir\.glob" "$GEMSPEC" 2>/dev/null; then
+      if has -E "Dir\['\*\*/\*'\]|Dir\.glob" "$GEMSPEC"; then
         echo "WARN: Gemspec uses broad glob — may include unintended files"
       fi
     fi
@@ -106,20 +107,7 @@ step:
     fi
   requires:
     - ruby
-  precondition:
-    type: execution
-    command: "test -d ${pkg_dir}"
-    validation: success
-  checks:
-    - type: change
-      target: "*.gemspec"
-      on_change: proceed
-    - type: change
-      target: Gemfile
-      on_change: proceed
-    - type: change
-      target: Gemfile.lock
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Read-only audit — does not modify gem artifacts"

@@ -12,15 +12,15 @@ step:
   command: "composer install"
   requires:
     - php
+  input_files:
+    - "composer.json"
+    - "composer.lock"
   checks:
     - type: presence
-      target: vendor
+      target: vendor/autoload.php
+      kind: file
     - type: change
-      target: composer.json
-      on_change: proceed
-    - type: change
-      target: composer.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   path_additions:

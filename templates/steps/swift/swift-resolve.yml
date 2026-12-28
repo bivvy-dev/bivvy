@@ -10,15 +10,16 @@ step:
   title: "Resolve Swift packages"
   description: "Download and resolve Swift Package Manager dependencies"
   command: "swift package resolve"
+  input_files:
+    - "Package.swift"
+    - "Package@swift-*.swift"
+    - "Package.resolved"
   checks:
     - type: presence
       target: .build
+      kind: file
     - type: change
-      target: Package.swift
-      on_change: proceed
-    - type: change
-      target: Package.resolved
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Dependencies are resolved into the .build directory"

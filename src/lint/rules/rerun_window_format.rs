@@ -30,10 +30,13 @@ impl LintRule for RerunWindowFormatRule {
         Severity::Error
     }
 
+    fn checks_template_fields(&self) -> bool {
+        true
+    }
+
     fn check(&self, config: &BivvyConfig) -> Vec<LintDiagnostic> {
         let mut diagnostics = Vec::new();
 
-        // settings.execution.default_rerun_window
         if let Some(value) = config.settings.execution.default_rerun_window.as_deref() {
             if let Err(err) = RerunWindow::from_str(value) {
                 diagnostics.push(LintDiagnostic::new(
@@ -47,7 +50,6 @@ impl LintRule for RerunWindowFormatRule {
             }
         }
 
-        // settings.defaults.rerun_window
         if let Some(value) = config.settings.defaults.rerun_window.as_deref() {
             if let Err(err) = RerunWindow::from_str(value) {
                 diagnostics.push(LintDiagnostic::new(
@@ -61,7 +63,6 @@ impl LintRule for RerunWindowFormatRule {
             }
         }
 
-        // Each step's behavior.rerun_window and any environment override.
         for (step_name, step) in &config.steps {
             if let Some(value) = step.behavior.rerun_window.as_deref() {
                 if let Err(err) = RerunWindow::from_str(value) {
@@ -92,10 +93,6 @@ impl LintRule for RerunWindowFormatRule {
             }
         }
 
-        // Workflow-level step overrides also carry their own rerun_window
-        // (consumed at runtime via `StepOverride.rerun_window`). Validate them
-        // so a typo inside `workflows.<wf>.overrides.<step>.rerun_window`
-        // surfaces here instead of falling through to the runtime warning.
         for (workflow_name, workflow) in &config.workflows {
             for (step_name, override_) in &workflow.overrides {
                 if let Some(value) = override_.rerun_window.as_deref() {

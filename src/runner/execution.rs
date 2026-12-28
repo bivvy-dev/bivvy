@@ -16,14 +16,20 @@ use crate::config::SlotWeight;
 use crate::error::Result;
 use crate::logging::{BivvyEvent, EventBus};
 use crate::runner::run_slots::{RunSlotsPolicy, SlotWaitEvent, WaitStatusCallback};
+use crate::secrets::OutputMasker;
 use crate::shell::OutputCallback;
-use crate::steps::{execute_step, ExecutionOptions, ResolvedStep, StepResult, StepStatus};
+use crate::steps::executor::build_step_env_lenient;
+use crate::steps::{
+    execute_step, ExecutionOptions, ResolvedStep, RunRecorder, StepResult, StepStatus,
+};
 use crate::ui::{format_duration, OutputMode, Prompt, PromptOption, PromptType, UserInterface};
 
 use super::diagnostic;
 use super::display::StepDisplay;
+use super::json_report::build_step_secret_masker;
 use super::patterns::{self, FixSuggestion, StepContext};
 use super::recovery::{self, RecoveryAction};
+use super::result_reuse::ResultSession;
 
 /// Maximum total execution attempts per step (auto-retries + manual retries).
 /// Prevents infinite loops when the recovery prompt always returns "retry"
@@ -32,10 +38,30 @@ pub(super) const MAX_STEP_ATTEMPTS: u32 = 100;
 
 /// Diagnostic analysis produced after a step fails.
 pub(super) struct FailureAnalysis {
+    /// The error and output, with secret values masked.
     pub combined_output: String,
+    /// The fix that fits best. Its label and command can hold secret values.
     pub fix: Option<FixSuggestion>,
+    /// What to try, with secret values masked.
     pub hint: Option<String>,
+    /// Possible fixes. Their labels and commands can hold secret values.
     pub resolutions: Vec<diagnostic::ResolutionCandidate>,
+    /// Masks the step's secret values in what is shown or logged.
+    pub masker: OutputMasker,
+}
+
+/// Return what masks the secret values a step runs with.
+pub(super) fn step_masker(
+    step: &ResolvedStep,
+    project_root: &Path,
+    context: &InterpolationContext,
+    base_env: &HashMap<String, String>,
+    process_env: &HashMap<String, String>,
+    secret_patterns: &[String],
+) -> OutputMasker {
+    let env = build_step_env_lenient(step, project_root, base_env, process_env);
+    let context = context.with_step_inputs(&step.inputs);
+    build_step_secret_masker(&env, &context, secret_patterns)
 }
 
 /// Analyze a failed step result through the diagnostic funnel or pattern matcher.
@@ -44,10 +70,13 @@ pub(super) fn analyze_step_failure(
     diagnostic_funnel: bool,
     step_ctx: &StepContext<'_>,
     workflow_state: &diagnostic::WorkflowState<'_>,
+    masker: OutputMasker,
 ) -> FailureAnalysis {
     let trimmed_output = result
-        .output
-        .as_deref()
+        .unmasked_output
+        .as_ref()
+        .map(|output| output.0.as_str())
+        .or(result.output.as_deref())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
     let combined_output = match (result.termination_reason, trimmed_output) {
@@ -90,10 +119,11 @@ pub(super) fn analyze_step_failure(
     };
 
     FailureAnalysis {
-        combined_output,
+        combined_output: masker.mask(&combined_output),
         fix,
-        hint,
+        hint: hint.map(|hint| masker.mask(&hint)),
         resolutions,
+        masker,
     }
 }
 
@@ -125,10 +155,11 @@ pub(super) struct StepRunEnv<'a> {
     pub context: &'a InterpolationContext,
     pub base_env: &'a HashMap<String, String>,
     pub process_env: &'a HashMap<String, String>,
+    pub results: &'a ResultSession<'a>,
 }
 
 /// Flags controlling step execution behavior.
-pub(super) struct StepRunFlags {
+pub(super) struct StepRunFlags<'a> {
     pub needs_force: bool,
     pub dry_run: bool,
     pub interactive: bool,
@@ -140,7 +171,7 @@ pub(super) struct StepRunFlags {
     pub secret_patterns: Vec<String>,
     pub run_slots: Option<RunSlotsPolicy>,
     pub slot_weight_override: Option<SlotWeight>,
-    pub capture_tree_baseline_branch: Option<String>,
+    pub recorder: Option<Arc<dyn RunRecorder + 'a>>,
 }
 
 /// Mutable UI channels available to the step execution lifecycle.
@@ -163,7 +194,7 @@ pub(super) struct StepRunDiagnostics<'a> {
 pub(super) fn execute_step_with_recovery(
     identity: &StepIdentity<'_>,
     env: &StepRunEnv<'_>,
-    flags: &StepRunFlags,
+    flags: &StepRunFlags<'_>,
     diagnostics: &StepRunDiagnostics<'_>,
     run_ui: StepRunUi<'_>,
 ) -> Result<StepExecutionResult> {
@@ -243,7 +274,8 @@ pub(super) fn execute_step_with_recovery(
                 run_slots: flags.run_slots.clone(),
                 slot_weight_override: flags.slot_weight_override,
                 wait_callback: Some(wait_callback),
-                capture_tree_baseline_branch: flags.capture_tree_baseline_branch.clone(),
+                recorder: flags.recorder.clone(),
+                check_search_path: env.results.check_search_path(step),
             };
             let mut outcome: Option<Result<StepResult>> = None;
             std::thread::scope(|scope| {
@@ -296,7 +328,8 @@ pub(super) fn execute_step_with_recovery(
                 run_slots: None,
                 slot_weight_override: flags.slot_weight_override,
                 wait_callback: None,
-                capture_tree_baseline_branch: flags.capture_tree_baseline_branch.clone(),
+                recorder: flags.recorder.clone(),
+                check_search_path: env.results.check_search_path(step),
             };
             execute_step(
                 step,
@@ -311,19 +344,18 @@ pub(super) fn execute_step_with_recovery(
         let result = match exec_outcome {
             Ok(result) => result,
             Err(e @ crate::error::BivvyError::RunLocked { .. })
-            | Err(e @ crate::error::BivvyError::SlotUnavailable { .. }) => {
+            | Err(e @ crate::error::BivvyError::SlotUnavailable { .. })
+            | Err(e @ crate::error::BivvyError::RequiredStepsUnmet(_)) => {
                 step_display.finish_and_clear();
                 return Err(e);
             }
             Err(e) => {
-                let merged_env = crate::steps::executor::build_step_env_lenient(
+                let masker = step_masker(
                     step,
                     project_root,
+                    context,
                     base_env,
                     process_env,
-                );
-                let masker = crate::runner::json_report::build_json_secret_masker(
-                    &merged_env,
                     &flags.secret_patterns,
                 );
                 let safe_error = crate::steps::executor::sanitize_step_error(
@@ -391,6 +423,9 @@ pub(super) fn execute_step_with_recovery(
                 break 'step_execution;
             }
             StepStatus::Failed => {
+                env.results
+                    .progress()
+                    .keep_failed_attempt(&result, retry_count + 1);
                 let termination_detail = result.termination_reason.map(|r| r.description());
                 step_display.finish(
                     StepStatus::Failed,
@@ -404,13 +439,27 @@ pub(super) fn execute_step_with_recovery(
                     fix,
                     hint,
                     resolutions,
-                } = analyze_step_failure(&result, diagnostic_funnel, step_ctx, workflow_state);
+                    masker,
+                } = analyze_step_failure(
+                    &result,
+                    diagnostic_funnel,
+                    step_ctx,
+                    workflow_state,
+                    step_masker(
+                        step,
+                        project_root,
+                        context,
+                        base_env,
+                        process_env,
+                        &flags.secret_patterns,
+                    ),
+                );
 
                 let output_was_streamed =
                     !step_display.is_interactive() && output_mode == OutputMode::Verbose;
                 if !output_was_streamed {
                     step_display.show_error_block(
-                        &step.execution.command,
+                        &masker.mask(&step.execution.command),
                         &combined_output,
                         hint.as_deref(),
                         step_indent,
@@ -461,6 +510,7 @@ pub(super) fn execute_step_with_recovery(
                     fix,
                     hint,
                     resolutions: &resolutions,
+                    masker: &masker,
                     diagnostic_funnel,
                 };
                 let mut outcome = RecoveryOutcome {
@@ -470,7 +520,7 @@ pub(super) fn execute_step_with_recovery(
                     aborted: &mut aborted,
                     final_result: &mut final_result,
                 };
-                handle_recovery_menu(
+                let answered = handle_recovery_menu(
                     RecoveryStep {
                         step,
                         name: step_name,
@@ -488,7 +538,9 @@ pub(super) fn execute_step_with_recovery(
                         step_display,
                         event_bus,
                     },
-                )?;
+                );
+                env.results.files_may_have_changed();
+                answered?;
                 if final_result.is_some() {
                     break 'step_execution;
                 }
@@ -541,6 +593,7 @@ pub(super) struct FailureContext<'a> {
     pub fix: Option<FixSuggestion>,
     pub hint: Option<String>,
     pub resolutions: &'a [diagnostic::ResolutionCandidate],
+    pub masker: &'a OutputMasker,
     pub diagnostic_funnel: bool,
 }
 
@@ -595,6 +648,7 @@ pub(super) fn handle_recovery_menu(
         fix,
         hint,
         resolutions,
+        masker,
         diagnostic_funnel,
     } = failure;
     let StepRunUi {
@@ -616,6 +670,7 @@ pub(super) fn handle_recovery_menu(
                 step_name,
                 resolutions,
                 outcome.fix_history,
+                masker,
                 step_indent,
             )?
         } else {
@@ -625,6 +680,7 @@ pub(super) fn handle_recovery_menu(
                 fix.as_ref(),
                 has_hint,
                 outcome.fix_history,
+                masker,
                 step_indent,
             )?
         };
@@ -642,7 +698,8 @@ pub(super) fn handle_recovery_menu(
             RecoveryAction::Fix(ref cmd) | RecoveryAction::CustomFix(ref cmd) => {
                 let is_custom = matches!(action, RecoveryAction::CustomFix(_));
                 let cmd = cmd.clone();
-                if recovery::confirm_fix(ui, step_name, &cmd)? {
+                let shown_cmd = masker.mask(&cmd);
+                if recovery::confirm_fix(ui, step_name, &shown_cmd)? {
                     event_bus.emit(&BivvyEvent::RecoveryActionTaken {
                         step: step_name.to_string(),
                         action: if is_custom {
@@ -650,9 +707,10 @@ pub(super) fn handle_recovery_menu(
                         } else {
                             "fix".to_string()
                         },
-                        command: Some(cmd.clone()),
+                        command: Some(shown_cmd),
                     });
-                    let fix_ok = recovery::run_fix(&cmd, project_root, &step.env_vars.env)?;
+                    let fix_env = build_step_env_lenient(step, project_root, base_env, process_env);
+                    let fix_ok = recovery::run_fix(&cmd, project_root, &fix_env)?;
                     outcome.fix_history.insert(cmd.clone());
                     if fix_ok {
                         step_display.message(&format!("{}Fix command succeeded.", pad));
@@ -662,7 +720,6 @@ pub(super) fn handle_recovery_menu(
                     *outcome.retry_count += 1;
                     return Ok(());
                 }
-                // User declined the fix — re-show recovery menu
             }
             RecoveryAction::Shell => {
                 event_bus.emit(&BivvyEvent::RecoveryActionTaken {
@@ -677,7 +734,6 @@ pub(super) fn handle_recovery_menu(
                 let debug_env =
                     crate::steps::build_step_env(step, project_root, base_env, process_env)?;
                 crate::shell::debug::spawn_debug_shell(step_name, project_root, &debug_env)?;
-                // After shell exit, re-show recovery menu
             }
             RecoveryAction::Skip => {
                 event_bus.emit(&BivvyEvent::RecoveryActionTaken {
@@ -705,6 +761,16 @@ pub(super) fn handle_recovery_menu(
             }
         }
     }
+}
+
+/// Return the answer to use for a prompt when nobody can be asked.
+pub(super) fn default_answer(config: &crate::config::schema::PromptConfig) -> Option<String> {
+    config.default.as_ref().map(|default| match default {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        _ => format!("{:?}", default),
+    })
 }
 
 /// Convert a config-level PromptConfig into a UI Prompt.

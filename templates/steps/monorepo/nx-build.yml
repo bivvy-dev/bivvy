@@ -1,10 +1,17 @@
 name: nx-build
-description: "Set up Nx workspace"
+description: "Build Nx workspace projects. Needs the input output: a folder or file the build creates, relative to the project. If the build creates several, name one that shows it finished, and keep the others in .gitignore. If you replace the command, set checks for its output too"
 category: monorepo
 version: "1.0.0"
 platforms: [macos, linux, windows]
 
 detectors: [nx-project.file]
+
+inputs:
+  output:
+    description: "Folder or file the build creates, relative to the project"
+    type: path
+    required: true
+    example: apps/web/dist
 
 step:
   title: "Set up Nx workspace"
@@ -12,15 +19,17 @@ step:
   command: "npx nx reset && npx nx run-many --target=build --all --skip-nx-cache"
   requires:
     - node
+  input_files:
+    - "!${output}"
+    - "!${output}/**"
+    - "!.nx/**"
+    - "!**/node_modules/.cache/**"
   checks:
     - type: presence
-      target: node_modules/.cache/nx
+      target: "${output}"
+      kind: file
     - type: change
-      target: nx.json
-      on_change: proceed
-    - type: change
-      target: workspace.json
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Initializes Nx workspace cache and builds all projects"

@@ -19,6 +19,7 @@ steps:
     check:
       type: presence
       target: "node_modules"
+      kind: file
 ```
 
 Use `kind: binary` to check for a binary on `$PATH`:
@@ -45,7 +46,11 @@ steps:
       command: "docker info"
 ```
 
-When `kind` is omitted, Bivvy infers from context: targets containing `/`, `.`, or `~` are treated as files; simple names like `rustc` or `node` are treated as binaries.
+When you leave out `kind`, Bivvy guesses it from the target. A target with `/` or `.` is a file or folder. A simple name such as `rustc` is a program on your `$PATH`.
+
+`~` does not stand for your home folder here. Write the full path instead.
+
+Always set `kind: file` for a folder with a simple name, such as `node_modules` or `dist`. Without it, Bivvy looks for a program with that name, so the check never passes.
 
 ### Execution
 
@@ -66,19 +71,21 @@ The `validation` field controls how the result is interpreted:
 - `truthy` -- command exits 0 and produces non-empty stdout
 - `falsy` -- command exits 0 with empty stdout, or exits non-zero
 
+This check passes only when the command prints something, so the step is skipped once there are users:
+
 ```yaml
 steps:
   seed:
     command: "rails db:seed"
     check:
       type: execution
-      command: "rails runner 'exit(User.any? ? 0 : 1)'"
+      command: "rails runner 'puts User.count if User.any?'"
       validation: truthy
 ```
 
 ### Change
 
-Detects whether a target has changed since the last run. This replaces the old `watches` field with a richer model:
+Detects whether a file has changed since the step last succeeded. This replaces the old `watches` field:
 
 ```yaml
 steps:
@@ -92,9 +99,22 @@ steps:
 
 The `on_change` field controls what happens when a change is detected:
 
-- `proceed` (default) -- the step runs (change means "work needed"); when the target is unchanged, the step is skipped
-- `fail` -- the step fails immediately (change means "unexpected drift"); when the target is unchanged, the step is skipped
-- `require` -- records another step name via `require_step`
+- `proceed` (default) - the step runs. When the target is unchanged, the step is skipped.
+- `fail` - the step also runs, and Bivvy reports that the target `changed unexpectedly`. When the target is unchanged, the step is skipped.
+- `require` - records another step name via `require_step`
+
+To stop a step when a file has changed, use the check as a [precondition](steps.md#preconditions) that compares with git:
+
+```yaml
+steps:
+  release:
+    command: "scripts/release.sh"
+    precondition:
+      type: change
+      target: "schema.rb"
+      on_change: fail
+      baseline_git: main
+```
 
 `require` names a *different* step, so the check is written on the step that
 observes the change and points at the step that has to do something about it:
@@ -106,6 +126,7 @@ steps:
     check:
       type: presence
       target: "node_modules"
+      kind: file
 
   build:
     command: "yarn build"
@@ -119,28 +140,37 @@ steps:
 
 `require` records that the named step should run, but it does not currently
 change the decision Bivvy makes about either step: the check reports no
-verdict either way, so the step falls through to its rerun window. Use
-`proceed` when you want a change to actually re-run the step, and `fail` when
-a change should stop the workflow.
+verdict either way, so the step's [recorded results](state.md#recorded-results)
+decide. Use `proceed` when you want a change to run the step again.
 
 ### When a change check has no answer
 
-A change check needs two things to reach a verdict: the target has to exist,
-and a baseline has to have been recorded for it. If either is missing, the
-check reports no verdict rather than passing or failing, and Bivvy moves on
-to the next satisfaction signal (the rerun window). The same is true when the
-target cannot be read or is larger than its `size_limit`.
+A change check can't decide when it has nothing to compare with. Then the step's [recorded results](state.md#recorded-results) decide.
 
-This is what makes it safe to list several possible filenames under
-`checks:` - the ones that are absent stay quiet instead of forcing the step
-to run every time. If you need "this file must exist" to be an actual
-requirement, use a `presence` check instead.
+| What happened to the watched file | What Bivvy does |
+|---|---|
+| It has never existed | No verdict. Recorded results decide. |
+| The step has not succeeded yet in this folder | No verdict. Recorded results decide. |
+| It existed when the step last succeeded, and is now deleted | Counts as a change, so the step runs. |
+| It was deleted, and is now back | Counts as a change, so the step runs. |
+| It can't be read, is larger than its `size_limit`, or its command fails | No verdict, and an earlier pass is not used. The step runs. |
+| It can be compared again after that | Counts as a change, so the step runs once. |
+
+This makes it safe to list several possible file names under `checks:`. The ones that never existed don't make the step run. If a file must exist, use a `presence` check instead.
+
+Used as a [precondition](steps.md#preconditions), a check without a verdict blocks the step.
+
+If a step watches a file only in one environment, the check has nothing to compare until the step has run once in that environment and folder. List such a file in the step's [`input_files`](steps.md#input-files-input_files) too, so a change to it is noticed from the start.
+
+### Target kinds
 
 Change checks support different target kinds:
 
-- `file` (default) -- hash a single file
-- `glob` -- hash all files matching a pattern
-- `command` -- hash the output of a command
+- `file` (default) - compares one file. If the target contains `*` or `?`, Bivvy treats it as a pattern, unless a file with exactly that name exists.
+- `glob` - compares all files that match a pattern
+- `command` - compares the output of a command
+
+A folder can't be compared. Use a pattern such as `src/**/*` to watch the files inside it, or `.` for [all of the step's inputs](#watch-all-of-a-steps-inputs).
 
 ```yaml
 steps:
@@ -155,18 +185,20 @@ steps:
 
 ### Baselines
 
-Change checks compare the current hash of the target against a stored baseline.
-The first time a step with a change check runs, there is no baseline yet, so
-the check reports no verdict and the run establishes the baseline. From the
-second run onward the comparison is meaningful.
+A baseline is the earlier content that a change check compares with. The first
+time a step with a change check runs, there is no baseline yet. That run
+records one if it succeeds.
 
-By default the baseline is recorded after each successful run (`each_run`),
-so the check answers "has this changed since the last time this step
-succeeded?". Bivvy captures the target hash before the step command starts
-and stores that starting hash once the step succeeds, so files edited while
-the step is running do not count as tested. Use `first_run` to freeze the
-baseline at the value captured before the first run, so the check answers
-"has this changed since we started watching it?":
+By default Bivvy records a new baseline after each successful run
+(`each_run`), so the check answers "has this changed since the step last
+succeeded?". It records the content from before the command started, so a file
+you edit while the step is running counts as changed on the next run.
+
+If a run fails or is interrupted, its baseline no longer proves that the work
+is done. The check then has no verdict, unless the file has changed.
+
+Use `first_run` to always compare with the content from the first successful
+run:
 
 ```yaml
 steps:
@@ -176,11 +208,19 @@ steps:
       type: change
       target: "ruby --version"
       kind: command
-      on_change: fail
+      on_change: proceed
       baseline: first_run
 ```
 
-You can also compare against a named snapshot or a git ref instead of the run-based baseline:
+Once the target differs from that first content, the step runs every time until
+the target changes back. If the first run could not compare the target, the
+first successful run that can compare it sets the baseline.
+
+If you delete the project folder and create it again in the same place, for
+example with a new clone, `each_run` and `first_run` both start over. The first
+successful run in the new folder records a new baseline. Named snapshots stay.
+
+You can also compare against a named snapshot or a git ref instead of an earlier run:
 
 ```yaml
 check:
@@ -188,13 +228,57 @@ check:
   target: "schema.rb"
   on_change: fail
   baseline_snapshot: v1.0     # compare against named snapshot "v1.0"
+```
 
+```yaml
 check:
   type: change
   target: "schema.rb"
   on_change: fail
   baseline_git: main          # compare against content at git ref "main"
 ```
+
+### Watch all of a step's inputs
+
+Set the target to `.` to compare everything that affects the step: its
+[`input_files`](steps.md#input-files-input_files), its command, and its other
+[inputs](state.md#recorded-results). If you don't list `input_files`, all your
+project files count.
+
+The check compares with the step's last run in this folder:
+
+- It passes when that run passed with the same inputs.
+- It fails when that run passed with different inputs, so the step runs.
+- It has no verdict when that run did not pass, or the step has not run in this folder.
+
+With `.` you can't set `baseline`, `baseline_snapshot`, `baseline_git`,
+`scope`, or `size_limit`. If you do, Bivvy stops with exit code `2` and names
+the setting.
+
+### Skip a build that is up to date
+
+A build is up to date when its output exists and nothing it was built from has
+changed. Check both:
+
+```yaml
+steps:
+  build:
+    command: "yarn build"
+    input_files:
+      - "!dist/**"
+    checks:
+      - type: presence
+        target: "dist/app.js"
+      - type: change
+        target: "."
+```
+
+- Name a file the build creates, not only its folder.
+- Leave the output folder out of `input_files`, as above, unless `.gitignore`
+  already ignores it. Otherwise the build changes its own inputs.
+
+The build runs when a file changes, when `dist/app.js` is missing, and in each
+new checkout.
 
 ### Size Limits
 
@@ -210,7 +294,7 @@ check:
 
 ### Snapshot Scope
 
-By default, change check baselines are shared across all workflows in the project. Use `scope: workflow` to isolate baselines per workflow:
+By default, all workflows in the project compare with the same earlier run. Use `scope: workflow` to keep them apart:
 
 ```yaml
 check:
@@ -235,6 +319,7 @@ steps:
       checks:
         - type: presence
           target: "node_modules"
+          kind: file
         - type: execution
           command: "yarn check --integrity"
 ```
@@ -248,6 +333,7 @@ steps:
     checks:
       - type: presence
         target: "node_modules"
+        kind: file
       - type: execution
         command: "yarn check --integrity"
 ```
@@ -265,6 +351,7 @@ steps:
       checks:
         - type: presence
           target: "node_modules"
+          kind: file
         - type: presence
           target: "vendor/bundle"
 ```
@@ -277,13 +364,14 @@ does not exist, for example - is neither a pass nor a failure.
 `all` still fails as soon as one sub-check definitely fails, but if none fail
 and any were undecided, the combinator reports no verdict. `any` still passes
 as soon as one sub-check passes, but if every branch was undecided it reports
-no verdict rather than a failure. In both cases Bivvy moves on to the next
-satisfaction signal instead of forcing the step to run.
+no verdict rather than a failure. For a step's `check` or `checks`, Bivvy then
+looks at the step's [recorded results](state.md#recorded-results).
 
 ## Forcing Re-run
 
-Bypass `check:`, `satisfied_when`, and rerun window evaluation for one or
-more steps. Preconditions are not bypassed by either flag.
+Run one or more steps whatever their `check`, `satisfied_when`, and recorded
+results say. Neither flag bypasses a precondition or
+[`requires_passed`](steps.md#requiring-passed-steps-across-runs-requires_passed).
 
 Force specific steps (comma-separated):
 
@@ -297,10 +385,10 @@ Force every step in the workflow:
 bivvy run --force-all
 ```
 
-`--force-all` also overrides any step-level configuration that would
-otherwise prompt or skip — it means "run it all, don't bother me about
-it." `--force` and `--force-all` can be passed together; `--force-all`
-is a superset.
+Steps you force with these flags run without asking, even if they set
+`confirm: true` or `sensitive: true`. To force a step on every run, set
+[`force: true`](steps.md#always-re-run-a-step) on the step. It still asks when
+the step sets `confirm` or `sensitive`.
 
 ## Named Checks
 
@@ -314,6 +402,7 @@ steps:
       type: presence
       name: deps_installed
       target: "node_modules"
+      kind: file
 ```
 
 See [`satisfied_when`](#satisfied_when) below for how to reference named checks.
@@ -322,7 +411,14 @@ See [`satisfied_when`](#satisfied_when) below for how to reference named checks.
 
 `satisfied_when` declares when a step's purpose is already fulfilled. It is a list of conditions that must **all** pass for the step to be considered satisfied. Unlike `check`, which reports whether the step's side effects already exist, `satisfied_when` lets you compose conditions from multiple sources, including checks defined on other steps.
 
-When `satisfied_when` is present and all conditions pass, the step is skipped. When `satisfied_when` is present but any condition fails, the step runs -- even if the step's own `check` would have passed. In other words, `satisfied_when` takes priority over `check`.
+When all conditions pass, the step is skipped, even if it has never run. When any condition fails or can't be decided, the step runs, even if the step's own `check` would have passed or an earlier run passed. In other words, `satisfied_when` decides alone.
+
+### Choosing between `check` and `satisfied_when`
+
+- Use `check` when one test, or a few tests on the same step, tell you the work is done.
+- Use `satisfied_when` when the answer depends on checks from other steps, or when an earlier pass must never be enough on its own.
+
+Write conditions that prove what you care about. A `node_modules` folder that exists may still hold old packages, so the examples below also check the packages.
 
 ### Inline conditions
 
@@ -335,6 +431,7 @@ steps:
     satisfied_when:
       - type: presence
         target: "node_modules"
+        kind: file
       - type: execution
         command: "yarn check --integrity"
 ```
@@ -351,6 +448,7 @@ steps:
       type: presence
       name: deps_present
       target: "node_modules"
+      kind: file
 
   build:
     command: "yarn build"
@@ -359,9 +457,14 @@ steps:
       - ref: install_deps.deps_present
       - type: presence
         target: "dist"
+        kind: file
+      - type: change
+        target: "."
 ```
 
-In this example, the `build` step is satisfied only when both `install_deps`'s `deps_present` check passes **and** the `dist` directory exists.
+In this example, the `build` step is skipped only when `install_deps`'s `deps_present` check passes, the `dist` folder exists, **and** nothing the step uses has changed since it last ran here. It assumes that `.gitignore` ignores `dist`. See [Watch all of a step's inputs](#watch-all-of-a-steps-inputs).
+
+The other step must come earlier in the same run. If it is left out, for example with `--only` or `--step`, the condition fails and the step runs.
 
 ### Mixing refs and inline checks
 
@@ -377,17 +480,27 @@ satisfied_when:
 
 ### How satisfaction is evaluated
 
-Bivvy evaluates satisfaction in priority order (first match wins):
+Bivvy looks at these in order and stops at the first one that decides:
 
-1. **`satisfied_when`** -- if present and all conditions pass, the step is satisfied. If present and any condition fails, the step is **not** satisfied (no fallthrough to `check` or history).
-2. **`check`/`checks`** -- if the step's check passes, the step is satisfied. If it fails, the step is **not** satisfied (no fallthrough to history). A check that cannot reach a verdict does fall through. A `change` check reaches no verdict when it has no recorded baseline yet, when its target is missing or unreadable, when the target exceeds its `size_limit`, or when `on_change: require` is set.
-3. **Execution history** -- if the step ran successfully within its rerun window, the step is satisfied.
+1. **`satisfied_when`** - if the step has any conditions here, they decide alone. The step is skipped only when all of them pass.
+2. **`check` or `checks`** - if the check passes, the step is skipped. If it fails, the step runs. If it has no verdict, Bivvy goes on to the next point.
+3. **[Recorded results](state.md#recorded-results)** - if the step already passed with the same inputs, it is skipped. Otherwise it runs.
 
-If none of these apply, the step needs to run.
+Two things follow from this order:
 
-This hierarchy is only consulted after the step's dependencies and its
-`precondition` have passed. A failing precondition blocks the step outright,
-so a passing `check` never turns a blocked step into a skipped one. See
+- A passing check skips the step even if you changed its `input_files`. To notice those changes, add a `change` check with the target `.`.
+- A failing check always makes the step run. An earlier pass can't overrule it.
+
+One exception: when a later step in the run lists this step in
+[`requires_passed`](steps.md#requiring-passed-steps-across-runs-requires_passed),
+a passing check is not enough. The step must also have a recorded pass, so it
+runs once if it has none.
+
+A setting such as [`rerun_window`](../guides/auto-run.md#rerun_window) can ask
+for a step to run again, but it never makes a step count as done.
+
+Bivvy checks the step's dependencies and its `precondition` before any of this.
+A failing precondition blocks the step, even if its `check` passes. See
 [Preconditions](steps.md#preconditions).
 
 ## Behavior Options
@@ -399,6 +512,7 @@ steps:
     check:
       type: presence
       target: "node_modules"
-    prompt_on_rerun: false     # Skip silently after a recent run (default: false)
+      kind: file
+    prompt_on_rerun: false     # Don't ask before skipping after a recent pass (default: false)
     skippable: true            # Allow skipping (default: true)
 ```

@@ -12,12 +12,14 @@ step:
   command: "pre-commit install"
   requires:
     - pre-commit
+  input_files:
+    - ".pre-commit-config.yaml"
   checks:
-    - type: presence
-      target: ".git/hooks/pre-commit"
+    - type: execution
+      command: 'grep -q pre-commit "$(git rev-parse --git-path hooks/pre-commit)"'
+      validation: success
     - type: change
-      target: ".pre-commit-config.yaml"
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Installs git hooks that run checks before each commit"

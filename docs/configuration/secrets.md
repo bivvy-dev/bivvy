@@ -5,15 +5,13 @@ description: Configuring automatic secret masking in Bivvy output
 
 # Secret Masking
 
-Bivvy automatically masks sensitive values in all output to prevent
-accidental exposure of secrets. Whenever an environment variable's
-**name** matches a secret pattern, its **value** is registered with
-the output masker and replaced with `[REDACTED]` everywhere it
-appears in command output, logs, status messages, and error reports.
+Bivvy automatically masks secret values to prevent accidental exposure. Whenever the
+**name** of an environment variable, a variable in `vars`, or a prompt looks like a
+secret, Bivvy hides its **value** in the output it shows and the files it saves.
 
 ## Built-in Patterns
 
-By default, Bivvy treats environment variables as secrets when their
+By default, Bivvy treats a value as a secret when its
 name matches any of the following case-insensitive patterns. The
 `*` placeholder represents zero or more characters (including an
 optional underscore separator).
@@ -23,7 +21,7 @@ optional underscore separator).
 | `api_key` | `API_KEY`, `APIKEY`, `GITHUB_API_KEY`, `MY_APIKEY` |
 | `secret` | `SECRET`, `SECRET_KEY`, `AWS_SECRET`, `MY_APP_SECRET` |
 | `token` | `TOKEN`, `ACCESS_TOKEN`, `AUTH_TOKEN`, `GITHUB_TOKEN` |
-| `password` | `PASSWORD`, `PASSWD`, `PWD`, `DB_PASSWORD`, `MYSQL_PWD` |
+| `password` | `PASSWORD`, `PASSWD`, `DB_PASSWORD`, `MYSQL_PWD` |
 | `credential` | `CREDENTIAL`, `VENDOR_CREDENTIAL` |
 | `private_key` | `PRIVATE_KEY`, `SSH_PRIVATE_KEY` |
 | `connection_string` | `CONNECTION_STRING`, `DATABASE_URL`, `*_DATABASE_URL` |
@@ -35,7 +33,7 @@ the keyword (so both `API_KEY` and `APIKEY` match).
 
 ## Custom Secret Patterns
 
-Add additional environment variable names to treat as secrets via
+Add additional names to treat as secrets via
 `settings.secret_env`:
 
 ```yaml
@@ -53,32 +51,42 @@ each one explicitly or rely on the built-in patterns above.
 
 ## How Masking Works
 
-When Bivvy executes a step, it walks the merged environment for the
-step, identifies any keys matching the patterns above (built-in or
-custom), and registers their **values** with the output masker. The
-masker then scans every byte of subsequent output and replaces every
-occurrence of those values with `[REDACTED]`:
+When a step runs, Bivvy looks at every environment variable the step gets: from
+your config, from an `env_file`, and from your shell. It also looks at your `vars`,
+your answers to `prompts`, and the `inputs` of templates. If a name matches, Bivvy
+replaces its value with `***` wherever it appears:
 
 ```
-$ bivvy run
-Setting DATABASE_URL=[REDACTED]
-Running migration with API_KEY=[REDACTED]
+Setting DATABASE_URL=***
+Running migration with API_KEY=***
 ```
 
-Masking operates on the value, not the variable name, so a secret
-that leaks into command output (for example, by being echoed,
-written to a log line, or included in a stack trace) is still
-redacted.
+The error of a failed `after` command and the reports sent with
+`bivvy feedback` show `[REDACTED]` instead.
 
-## Masking in Different Contexts
+If a secret has several lines, such as a private key, Bivvy also masks each line
+of 8 or more characters on its own.
 
-Secrets are masked in:
+`PWD` and `OLDPWD` are not masked, because they hold folder names.
 
-1. **Command output**: stdout and stderr from executed steps
-2. **Log files**: when JSONL event logging is enabled
-3. **Status messages**: progress and status output
-4. **Error and telemetry reports**: failure summaries and
-   diagnostic-funnel input
+## Where Secrets Are Masked
+
+- The output of a step, while it runs and in the error shown when it fails
+- Suggested fixes and the question Bivvy asks before it runs one. The real
+  command still runs.
+- Commands shown by `--dry-run`
+- Checks and preconditions, which show the command from your config with the names of its
+  variables, such as `curl -H ${api_token}`
+- The [event log](../guides/event-log.md)
+- The output of a tool's [`install_command`](requirements.md#let-bivvy-install-your-tool), and the question about it
+- The `--json` report
+
+## What Is Not Masked
+
+- What a fix command prints in your terminal. It is not saved in the event log.
+- Lines shorter than 8 characters, when a secret with several lines is printed
+  one line at a time.
+- Files that your commands write.
 
 ## Tokens for Remote Files
 

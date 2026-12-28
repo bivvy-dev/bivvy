@@ -69,7 +69,11 @@ steps:
     check:
       type: presence
       target: "node_modules"
+      kind: file
 ```
+
+Set `kind: file` for a folder with a simple name, such as `node_modules`.
+Without it, Bivvy looks for a program with that name.
 
 `type: marker` had no specific behavior of its own beyond "this file's
 existence means the step is done" -- migrate it the same way as
@@ -79,7 +83,7 @@ served no real purpose, drop the check entirely.
 ### `watches:` paths → `check: { type: change }`
 
 The top-level `watches:` list has been replaced by `change` checks, which
-hash the target and compare against a stored baseline. A list of watched
+compare a file with what it contained when the step last succeeded. A list of watched
 paths becomes one `change` check per path (combined under `checks:` for
 multiple targets):
 
@@ -113,20 +117,21 @@ For a single watched path, use `check:` instead of `checks:`. See
 [Change checks](../configuration/completed-checks.md#change) for `on_change`,
 `baseline`, and glob/command target kinds.
 
-The first `bivvy run` after converting establishes the baseline for each new
-`change` check rather than comparing against one, so change detection starts
-working from the second run onward. If a converted step has no other check and
-no recent successful run, it will simply run once to set the baseline.
+A new `change` check has nothing to compare with until the step has succeeded
+once. Until then, Bivvy skips the step only if it already passed with the same
+[inputs](../configuration/state.md#recorded-results).
 
 ### `prompt_if_complete:` → `prompt_on_rerun:`
 
-Pure rename. The default also changed: the old `prompt_if_complete` defaulted
+The field has a new name and a new default: the old `prompt_if_complete` defaulted
 to `true` (always ask before re-running a satisfied step), while
-`prompt_on_rerun` defaults to `false` (silently skip a step that ran recently).
-If you relied on the old default, set `prompt_on_rerun: true` explicitly. Note
-that `prompt_on_rerun` only applies to steps satisfied by a recent successful
-run; a step satisfied by `satisfied_when` or a passing `check` is always
-skipped silently.
+`prompt_on_rerun` defaults to `false` (skip the step without asking).
+If you relied on the old default, set `prompt_on_rerun: true` explicitly.
+
+`prompt_on_rerun` asks only about a step that passed recently with the same
+inputs. A step with a passing `satisfied_when` or `check` is always skipped
+without asking. See [`prompt_on_rerun`](auto-run.md#prompt_on_rerun) for what
+happens when nobody can be asked.
 
 **Before:**
 
@@ -146,13 +151,39 @@ steps:
     prompt_on_rerun: true
 ```
 
+## Which Check to Use
+
+- Use `check` or `checks` when a test on the step itself tells you the work is
+  done. If the check can't decide, an earlier pass with the same inputs is enough
+  to skip the step.
+- Use `satisfied_when` when the answer depends on checks from other steps, or
+  when an earlier pass must never be enough. If any condition does not pass, the
+  step runs.
+- If a step has both, only `satisfied_when` decides.
+
+A passing check always skips the step, even if it has never run. Write a check
+that proves what you care about. For example, a `node_modules` folder may exist
+but hold old packages, so check the lock file too:
+
+```yaml
+steps:
+  deps:
+    command: "yarn install"
+    checks:
+      - type: presence
+        target: "node_modules"
+        kind: file
+      - type: change
+        target: "yarn.lock"
+```
+
 ## Quick Reference
 
 | Legacy field                        | Modern replacement                              |
 | ----------------------------------- | ----------------------------------------------- |
 | `completed_check: { type: command_succeeds, command: ... }` | `check: { type: execution, command: ... }` |
-| `completed_check: { type: file_exists, path: ... }`         | `check: { type: presence, target: ... }`   |
-| `completed_check: { type: marker, ... }`                    | `check: { type: presence, target: ... }` (or remove) |
+| `completed_check: { type: file_exists, path: ... }`         | `check: { type: presence, target: ..., kind: file }` |
+| `completed_check: { type: marker, ... }`                    | `check: { type: presence, target: ..., kind: file }` (or remove) |
 | `watches: [path, ...]`              | `checks: [{ type: change, target: path, on_change: proceed }, ...]` |
 | `prompt_if_complete: true`          | `prompt_on_rerun: true`                         |
 | `prompt_if_complete: false`         | `prompt_on_rerun: false` (now the default)      |

@@ -13,9 +13,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::interpolation::InterpolationContext;
 use crate::config::BivvyConfig;
 use crate::error::Result;
 use crate::secrets::{OutputMasker, SecretMatcher};
+use crate::steps::StepResult;
 
 /// Current JSON output schema version.
 pub const JSON_SCHEMA_VERSION: u32 = 1;
@@ -67,8 +69,10 @@ pub enum StepRunDecision {
     Passed,
     /// Step executed and failed (including timeouts).
     Failed,
-    /// Step reused an already-satisfied check or recorded result without re-running.
+    /// Step reused a recorded pass for the same inputs without re-running.
     ReusedRecordedResult,
+    /// Step's own `check`, `checks` or `satisfied_when` passed, so it did not run.
+    Satisfied,
     /// Step was not allowed to run because of a precondition, dependency, or lock.
     Blocked,
     /// Step is waiting for a concurrency slot.
@@ -171,6 +175,18 @@ pub struct StepRunReport {
     pub output: Option<StepOutputJson>,
 }
 
+impl StepRunReport {
+    /// Add how the last attempt failed before the step was blocked.
+    pub(super) fn after_failed_attempt(mut self, failed: &StepResult) -> Self {
+        self.ran = true;
+        self.attempts = failed.attempts;
+        self.exit_code = failed.exit_code;
+        self.duration_ms = failed.duration.as_millis() as u64;
+        self.started_at = failed.started_at.map(format_utc_millis);
+        self
+    }
+}
+
 /// Top-level JSON report emitted on stdout by `bivvy run --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunJsonReport {
@@ -254,7 +270,9 @@ impl RunJsonReport {
             .filter(|s| {
                 matches!(
                     s.decision,
-                    StepRunDecision::ReusedRecordedResult | StepRunDecision::Skipped
+                    StepRunDecision::ReusedRecordedResult
+                        | StepRunDecision::Satisfied
+                        | StepRunDecision::Skipped
                 )
             })
             .count();
@@ -392,10 +410,27 @@ pub fn build_json_secret_masker(
     env: &HashMap<String, String>,
     custom_patterns: &[String],
 ) -> OutputMasker {
+    masker_for(env, custom_patterns)
+}
+
+/// Build an [`OutputMasker`] like [`build_json_secret_masker`] that also masks the values
+/// of variables, prompt answers and template inputs in `context` with a secret name.
+pub fn build_step_secret_masker(
+    env: &HashMap<String, String>,
+    context: &InterpolationContext,
+    custom_patterns: &[String],
+) -> OutputMasker {
+    masker_for(env.iter().chain(context.given_values()), custom_patterns)
+}
+
+fn masker_for<'v>(
+    values: impl IntoIterator<Item = (&'v String, &'v String)>,
+    custom_patterns: &[String],
+) -> OutputMasker {
     let matcher = SecretMatcher::with_builtins_and_custom(custom_patterns);
     let mut masker = OutputMasker::with_mask("***");
-    for (key, value) in env {
-        if key != "PWD" && key != "OLDPWD" && matcher.is_secret(key) {
+    for (name, value) in values {
+        if name != "PWD" && name != "OLDPWD" && matcher.is_secret(name) {
             masker.add_secret(value);
         }
     }
@@ -449,6 +484,7 @@ mod tests {
                 StepRunDecision::ReusedRecordedResult,
                 "\"reused_recorded_result\"",
             ),
+            (StepRunDecision::Satisfied, "\"satisfied\""),
             (StepRunDecision::Blocked, "\"blocked\""),
             (StepRunDecision::WaitingForSlot, "\"waiting_for_slot\""),
             (StepRunDecision::Skipped, "\"skipped\""),
@@ -714,6 +750,25 @@ mod tests {
             masked,
             "cwd=/workspace/project old=/workspace/other first=*** second=***"
         );
+    }
+
+    #[test]
+    fn step_masker_also_masks_vars_answers_and_inputs_with_secret_names() {
+        let named = |name: &str, value: &str| HashMap::from([(name.into(), value.into())]);
+        let context = InterpolationContext {
+            prompts: named("db_password", "from-prompt"),
+            preferences: named("api_key", "from-preference"),
+            vars: named("api_token", "from-var"),
+            inputs: named("client_secret", "from-input"),
+            env: named("OTHER_TOKEN", "from-context"),
+            builtins: named("project_name", "demo"),
+        };
+        let env = named("DEPLOY_TOKEN", "from-env");
+        let text = "from-prompt from-preference from-var from-input from-env demo";
+
+        let masker = build_step_secret_masker(&env, &context, &[]);
+
+        assert_eq!(masker.mask(text), "*** *** *** *** *** demo");
     }
 
     #[test]

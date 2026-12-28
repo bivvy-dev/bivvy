@@ -24,32 +24,49 @@ step:
   title: "Bump version"
   description: "Update version in build.gradle.kts or gradle.properties"
   command: |
-    if [ -f gradle.properties ] && grep -q '^version=' gradle.properties; then
-      version_file="gradle.properties"
-      current=$(grep -oP '^version=\K.*' gradle.properties)
+    bump="${bump}"
+    fail() { echo "$1. Nothing was changed." >&2; exit 1; }
+    if [ -f gradle.properties ] && grep -Eq '^[[:space:]]*version[[:space:]]*=' gradle.properties; then
+      file=gradle.properties
+      quote=''
     elif [ -f build.gradle.kts ]; then
-      version_file="build.gradle.kts"
-      current=$(grep -oP 'version\s*=\s*"\K[^"]+' build.gradle.kts)
+      file=build.gradle.kts
+      quote='"'
     else
-      echo "No version file found" >&2; exit 1
+      fail "Can't find a version in gradle.properties or build.gradle.kts"
     fi
-    major=$(echo "$current" | cut -d. -f1)
-    minor=$(echo "$current" | cut -d. -f2)
-    patch=$(echo "$current" | cut -d. -f3)
-    case "${bump}" in
-      patch) patch=$((patch + 1)) ;;
-      minor) minor=$((minor + 1)); patch=0 ;;
-      major) major=$((major + 1)); minor=0; patch=0 ;;
-      *) major=$(echo "${bump}" | cut -d. -f1); minor=$(echo "${bump}" | cut -d. -f2); patch=$(echo "${bump}" | cut -d. -f3) ;;
+    pattern="^[[:space:]]*version[[:space:]]*=[[:space:]]*$quote"
+    count=$(grep -Ec "$pattern" "$file")
+    if [ "$count" -ne 1 ]; then
+      fail "Expected one version in $file, found $count"
+    fi
+    current=$(sed -nE "s/$pattern([^\"]*)$quote.*/\1/p" "$file")
+    case "$bump" in
+      patch|minor|major)
+        lines=$(printf '%s\n' "$current" | wc -l | tr -d ' ')
+        if [ "$lines" -ne 1 ] || ! printf '%s\n' "$current" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+          fail "Can't read a version such as 1.2.3 from $file (found '$current'). Set bump to the full new version instead"
+        fi
+        new_version=$(printf '%s\n' "$current" | awk -F. -v part="$bump" '{
+          if (part == "major") print ($1 + 1) ".0.0"
+          else if (part == "minor") print $1 "." ($2 + 1) ".0"
+          else print $1 "." ($2 + 0) "." ($3 + 1)
+        }')
+        ;;
+      *) new_version="$bump" ;;
     esac
-    new_version="${major}.${minor}.${patch}"
-    if [ "$version_file" = "gradle.properties" ]; then
-      sed -i.bak "s/^version=.*/version=${new_version}/" gradle.properties && rm -f gradle.properties.bak
-    else
-      sed -i.bak "s/version = \"${current}\"/version = \"${new_version}\"/" build.gradle.kts && rm -f build.gradle.kts.bak
+    if ! printf '%s\n' "$new_version" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.+-]+)?$'; then
+      fail "'$new_version' is not a version such as 1.2.3"
     fi
-
+    edit_version() { sed -E "s/($pattern)[^\"]*$quote/\1$new_version$quote/" "$file"; }
+    updated="$file.bivvy-new"
+    if ! edit_version > "$updated" || ! grep -Fq "$quote$new_version$quote" "$updated"; then
+      rm -f "$updated"
+      fail "Can't write the new version to $file"
+    fi
+    cat "$updated" > "$file" && rm -f "$updated"
   precondition:
     type: execution
     command: "test -f build.gradle.kts || test -f gradle.properties"
     validation: success
+  force: true

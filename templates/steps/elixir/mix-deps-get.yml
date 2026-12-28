@@ -12,15 +12,17 @@ step:
   command: "mix deps.get"
   requires:
     - elixir
+  input_files:
+    - "**/mix.exs"
+    - "mix.lock"
+    - "!**/deps/**"
+    - "!**/_build/**"
   checks:
     - type: presence
       target: deps
+      kind: file
     - type: change
-      target: mix.exs
-      on_change: proceed
-    - type: change
-      target: mix.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Dependencies are installed to the deps directory"

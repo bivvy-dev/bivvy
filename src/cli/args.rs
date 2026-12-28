@@ -137,8 +137,7 @@ pub struct RunArgs {
     #[arg(short, long, value_delimiter = ',')]
     pub force: Vec<String>,
 
-    /// Force re-run of every step in the workflow, bypassing all checks
-    /// and step-level configuration
+    /// Run every step in the workflow without asking, whatever its checks and earlier results say
     #[arg(long)]
     pub force_all: bool,
 
@@ -154,7 +153,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Discard all persisted satisfaction records and evaluate everything fresh
+    /// Ignore recorded results for this run; steps whose own checks pass are still skipped
     #[arg(long)]
     pub fresh: bool,
 

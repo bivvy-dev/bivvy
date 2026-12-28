@@ -12,15 +12,18 @@ step:
   command: "flutter pub get"
   requires:
     - flutter
+  input_files:
+    - "**/pubspec.yaml"
+    - "pubspec.lock"
+    - "pubspec_overrides.yaml"
+    - "!**/.dart_tool/**"
+    - "!**/build/**"
   checks:
     - type: presence
-      target: .dart_tool
+      target: .dart_tool/package_config.json
+      kind: file
     - type: change
-      target: pubspec.yaml
-      on_change: proceed
-    - type: change
-      target: pubspec.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Packages are cached in ~/.pub-cache"

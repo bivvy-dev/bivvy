@@ -51,8 +51,8 @@ settings:
   # Type: path (optional)
   env_file: .env
 
-  # Additional patterns to mask in output (added to built-in patterns)
-  # Built-in patterns: *_KEY, *_SECRET, *_TOKEN, *_PASSWORD, *_CREDENTIALS
+  # Exact names of more variables whose values are masked in output
+  # Names such as *_API_KEY, *_SECRET, *_TOKEN, *_PASSWORD, *_CREDENTIAL are always masked
   # Type: list of strings
   secret_env:
     - CUSTOM_API_KEY
@@ -115,14 +115,12 @@ settings:
   #     max: 8.0
   #     action: delay        # refuse | delay
 
-  # Where step state is kept and what decides whether a recorded result matches.
-  # mode: folder keeps state per project folder; mode: tree shares results
+  # Where step results are kept, and what makes an earlier result stop counting.
+  # mode: folder keeps results per project folder; mode: tree shares them
   # across every worktree of a git repository.
   # Type: map (optional)
   # state:
   #   mode: tree             # folder | tree
-  #   # Branch whose clean passing runs become each step's baseline
-  #   baseline_branch: main
   #   # Most recorded results kept for each step
   #   max_entries: 500
   #   key:
@@ -152,16 +150,16 @@ settings:
     # Default: true
     auto_run: true
 
-    # Whether to prompt before re-running a step completed within the rerun window.
-    # When false, recently-completed steps are silently skipped.
+    # Whether to ask before skipping a step that passed recently.
+    # When false, the step is skipped without asking.
     # Default: false
     prompt_on_rerun: false
 
-    # Default rerun window for all steps (how long a previous success counts as recent).
+    # Run every step again when its last pass is older than this.
     # Steps override with their own rerun_window field.
     # Accepts: "4h", "30m", "7d", "0"/"never", "forever"
-    # Default: "4h"
-    rerun_window: "4h"
+    # Default: none (a pass does not expire)
+    # rerun_window: "7d"
 
     # Default time limit for every step
     # Accepts: seconds, or "500ms", "30s", "5m", "1h", "1d"; 0, "none", or "off" turns it off
@@ -183,9 +181,9 @@ settings:
     # Default: 1
     slot_weight: 1
 
-    # Skip a step when it already passed on the same files (tree mode)
-    # Default: true when settings.state.mode is tree, false otherwise
-    # reuse_recorded_result: true
+    # Skip a step that already passed with the same inputs
+    # Default: true
+    # reuse_recorded_result: false
 
 
 # --------------------------------------------------------------------------
@@ -228,8 +226,9 @@ vars:
 #     check:
 #       type: command_succeeds
 #       command: "dot -V"
-#     install_template: brew-install
-#     install_hint: "brew install graphviz"
+#     # Bivvy asks before it runs this. install_hint is only shown, never run.
+#     install_command: "brew install graphviz"
+#     install_hint: "Install Graphviz: https://graphviz.org/download"
 
 
 extends:
@@ -336,6 +335,7 @@ steps:
     checks:
       - type: presence
         target: node_modules
+        kind: file              # without this, a simple name means a program
       - type: change
         target: package.json
         on_change: proceed
@@ -369,7 +369,7 @@ steps:
     # Type: bool (optional - omit to use global default)
     # auto_run: true
 
-    # Ask before re-running a step that's already complete
+    # Ask before skipping this step when it passed recently
     # Default: false
     prompt_on_rerun: false
 
@@ -400,10 +400,10 @@ steps:
     # Type: int or string (optional, inherits settings.defaults.no_output_timeout)
     # no_output_timeout: "5m"
 
-    # --- Recorded Results (settings.state.mode: tree) ---
+    # --- Recorded Results ---
     # Files that decide whether an earlier pass still counts.
     # Use ! to exclude files. Alias: input_globs
-    # Type: list of patterns (optional)
+    # Type: list of patterns (optional - omit to count all project files)
     # input_files:
     #   - "package.json"
     #   - "package-lock.json"
@@ -416,14 +416,24 @@ steps:
     #   commands: ["git diff --cached --merge-base main"]
     #   files: false
 
-    # Steps that must have passed on the current files before this one runs
-    # Type: list of step names, or { steps: [...], hard: false }
+    # Steps that must have passed on their current inputs before this one runs
+    # No flag bypasses this
+    # Type: list of step names
     # requires_passed:
     #   - check_node
 
-    # Skip this step when it already passed on the same files
+    # Set to false to run this step even when it already passed with the same inputs
     # Type: bool (optional, inherits settings.defaults.reuse_recorded_result)
-    # reuse_recorded_result: true
+    # reuse_recorded_result: false
+
+    # Run this step again when its last pass is older than this
+    # Accepts: "4h", "30m", "7d", "0"/"never", "forever"
+    # Type: string (optional - omit so a pass does not expire)
+    # rerun_window: "24h"
+
+    # Run this step every time, whatever its checks and earlier results say
+    # Default: false
+    # force: true
 
     # --- Environment ---
     # Step-specific environment variables (merged with global settings.env)
@@ -542,6 +552,7 @@ steps:
 # check:
 #   type: presence
 #   target: node_modules          # relative to project root
+#   kind: file                    # needed for a folder with a simple name
 #
 # --- execution ---
 # check:
@@ -552,7 +563,7 @@ steps:
 # --- change ---
 # check:
 #   type: change
-#   target: package.json
+#   target: package.json          # or "." for everything that affects the step
 #   on_change: proceed
 #
 # --- all (every check must pass) ---
@@ -561,6 +572,7 @@ steps:
 #   checks:
 #     - type: presence
 #       target: node_modules
+#       kind: file
 #     - type: execution
 #       command: "node --version"
 #       validation: success
@@ -580,7 +592,7 @@ steps:
 # Workflows - orchestrate step execution
 # --------------------------------------------------------------------------
 # Named sequences of steps. `default` runs when you type `bivvy` with
-# no arguments. Run others with `bivvy run <workflow-name>`.
+# no arguments. Run others with `bivvy run -w <workflow-name>`.
 workflows:
 
   default:
@@ -623,18 +635,25 @@ workflows:
         # result_key: { env: [COMMIT_MESSAGE] }
         # requires_passed: [check_node]
         # reuse_recorded_result: false
+        # non_interactive: true
+        # Replaces the step's own values; a variable set in the shell still wins
+        # env: { NODE_ENV: test }
 
-    # Override auto_run for all steps in this workflow.
+    # The settings below apply to the steps this workflow lists, not to the
+    # steps of included workflows. To change an included step, name it in
+    # `overrides` or `force`.
+
+    # Override auto_run for these steps.
     # Individual step overrides take precedence.
     # Type: bool (optional)
     # auto_run_steps: true
 
     # Workflow-level settings
     settings:
-      # Force non-interactive mode for this workflow
+      # Run these steps without asking anything
       # Default: false
       non_interactive: false
-      # Default after_always for steps in this workflow
+      # Default after_always for these steps
       # after_always: true
 
     # Workflow-level environment variables (merged with settings.env)

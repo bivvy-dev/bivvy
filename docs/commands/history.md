@@ -67,7 +67,7 @@ Note: --step filter is not yet supported with event log history.
 
 and then runs as if the flag were not given. The reason: `bivvy history`
 is reconstructed from `WorkflowCompleted` events, which only record
-`steps_run` and `steps_skipped` counts — not the names of individual steps.
+`steps_run` and `steps_skipped` counts - not the names of individual steps.
 For per-step results from a single run, use `bivvy last --step <name>`.
 
 ## Detailed View
@@ -156,5 +156,6 @@ To skip the confirmation prompt (e.g., in scripts), add `--force`:
 bivvy history --clear --force
 ```
 
-Run history is for reporting only — clearing it does not affect step
-satisfaction state. To re-evaluate steps from scratch, use `bivvy run --fresh`.
+Run history is for reporting only - clearing it does not affect step
+results. To ignore recorded results, use `bivvy run --fresh`. To run every
+step, use `bivvy run --force-all`.

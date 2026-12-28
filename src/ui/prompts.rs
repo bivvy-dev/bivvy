@@ -138,19 +138,10 @@ fn is_yes_no(options: &[PromptOption]) -> bool {
 }
 
 fn prompt_select(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Result<PromptResult> {
-    // Use custom yes/no prompt for y/n keyboard shortcut support.
-    // Requires a real TTY — prompt_yes_no uses term.read_key() directly.
-    // On non-TTY, fall through to dialoguer's Select.
-    //
-    // Terminal foreground group is claimed in main.rs via tcsetpgrp(),
-    // so read_key() works even when launched via `cargo run`.
     if is_yes_no(options) && term.is_term() {
         return prompt_yes_no(prompt, options, term);
     }
 
-    // Dumb terminals don't support cursor movement, so dialoguer's
-    // clear-and-repaint cycles produce non-deterministic garbage.
-    // Use a forward-only renderer instead.
     if super::is_dumb_term() && term.is_term() {
         return prompt_select_dumb(prompt, options, term);
     }
@@ -279,7 +270,6 @@ impl RawModeGuard {
 
             let mut raw = original;
             libc::cfmakeraw(&mut raw);
-            // Preserve output processing so \n maps to \r\n in prompt text.
             raw.c_oflag = original.c_oflag;
 
             if libc::tcsetattr(fd, libc::TCSADRAIN, &raw) != 0 {
@@ -345,9 +335,6 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
 
     let mut sel = default_idx;
 
-    // Calculate indent from leading whitespace in the question text.
-    // Questions are pre-indented to align with the step header above.
-    // No leading whitespace and no bracket → no indent (e.g., "Run setup now?").
     let leading_ws = prompt.question.len() - prompt.question.trim_start().len();
     let pad = if leading_ws > 0 {
         " ".repeat(leading_ws)
@@ -362,29 +349,16 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
     let inactive_prefix = Style::new().dim();
     let inactive_style = Style::new().dim();
 
-    // Enter raw mode BEFORE writing any prompt output. On macOS,
-    // keystrokes that arrive while in canonical (cooked) mode are lost
-    // when tcsetattr switches to raw mode — the canonical buffer is not
-    // drained into the non-canonical read queue. By setting raw mode
-    // first, any keystroke (from user or PTY test harness) lands
-    // directly in the raw input queue and is immediately available.
-    //
-    // Guard is dropped after the selection, restoring cooked mode for
-    // normal output.
     let _raw_guard = RawModeGuard::enter(term).map_err(BivvyError::Io)?;
 
-    // Write prompt question
     term.write_line(&prompt.question).map_err(BivvyError::Io)?;
 
-    // Hide cursor with RAII guard — cursor is restored on drop (panic, Ctrl+C, early return).
-    // Dumb terminals don't support cursor visibility, so skip the CSI sequence.
     let _cursor_guard = if dumb {
         None
     } else {
         Some(CursorGuard::new(term).map_err(BivvyError::Io)?)
     };
 
-    // Draw initial option lines
     for (i, opt) in options.iter().enumerate() {
         let line = if i == sel {
             format!(
@@ -406,8 +380,6 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
     term.flush().map_err(BivvyError::Io)?;
 
     loop {
-        // Read key — terminal is already in raw mode so read_key() is a
-        // no-op mode switch (raw→raw). Characters are available immediately.
         let key = term.read_key().map_err(BivvyError::Io)?;
 
         let chosen = match key {
@@ -415,8 +387,6 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
             Key::Char('n') | Key::Char('N') => options.iter().position(|o| o.value == "no"),
             Key::Enter | Key::Char(' ') => Some(sel),
             Key::Escape => {
-                // Treat Escape as "no" (matching dialoguer's abort behavior).
-                // Find "no" option; fall back to default if somehow absent.
                 let no_idx = options
                     .iter()
                     .position(|o| o.value == "no")
@@ -435,8 +405,6 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
         };
 
         if let Some(idx) = chosen {
-            // Drop raw mode before writing answer text — restores output
-            // processing (OPOST) so \n maps to \r\n correctly.
             drop(_raw_guard);
 
             let (icon, answer_label) = if options[idx].value == "yes" {
@@ -446,31 +414,24 @@ fn prompt_yes_no(prompt: &Prompt, options: &[PromptOption], term: &Term) -> Resu
             };
 
             if dumb {
-                // Forward-only: print answer below the options, no clearing.
                 term.write_line(&format!("{}{} {}", pad, icon, answer_label))
                     .map_err(BivvyError::Io)?;
             } else {
-                // Clear option lines
                 term.clear_last_lines(options.len())
                     .map_err(BivvyError::Io)?;
-                // Clear the prompt question line
                 term.clear_last_lines(1).map_err(BivvyError::Io)?;
-                // Re-print prompt question, then answer on a new line with indicator
                 term.write_line(&prompt.question).map_err(BivvyError::Io)?;
                 term.write_line(&format!("{}{} {}", pad, icon, answer_label))
                     .map_err(BivvyError::Io)?;
             }
 
-            // _cursor_guard is dropped here, restoring the cursor.
             return Ok(PromptResult::String(options[idx].value.clone()));
         }
 
         if !dumb {
-            // Clear option lines for redraw (cursor movement not supported on dumb)
             term.clear_last_lines(options.len())
                 .map_err(BivvyError::Io)?;
 
-            // Redraw option lines with updated selection
             for (i, opt) in options.iter().enumerate() {
                 let line = if i == sel {
                     format!(
@@ -516,7 +477,6 @@ fn prompt_multiselect(
         ..prompt_theme()
     };
 
-    // Print prompt question and hint text for keyboard controls
     term.write_line(&prompt.question).map_err(BivvyError::Io)?;
     term.write_line(&format!(
         "{}",
@@ -678,58 +638,23 @@ mod tests {
     #[test]
     fn select_theme_creates_without_panic() {
         let theme = select_theme();
-        // Verify the theme object can be used (smoke test)
         drop(theme);
     }
 
     #[test]
     fn cursor_guard_restores_on_drop() {
-        // CursorGuard::new requires a real terminal for hide_cursor(),
-        // but we can verify the struct compiles and the Drop impl exists
-        // by constructing with Term::stdout() in a non-panicking context.
-        // On non-TTY (CI), hide_cursor is a no-op that still succeeds.
         let term = Term::stdout();
-        // If hide_cursor succeeds, guard will restore on drop.
-        // If it fails (no TTY), that's fine — the guard pattern is still valid.
         let guard_result = CursorGuard::new(&term);
         if let Ok(guard) = guard_result {
             drop(guard);
-            // After drop, cursor should be visible again (no-op on non-TTY).
         }
     }
 
-    // -----------------------------------------------------------------------
-    // SIGTTOU/SIGTTIN regression tests — DO NOT REMOVE
-    //
-    // These tests exist because `prompt_yes_no` calls `term.read_key()`
-    // directly, which invokes `tcsetattr` (SIGTTOU) and reads from the
-    // terminal fd (SIGTTIN). When bivvy is not the terminal's foreground
-    // process group (e.g., `cargo run`), this triggers suspension.
-    //
-    // The SIGTTOU signal is ignored in main.rs, but these tests verify:
-    //   1. The prompt code doesn't panic or crash on non-TTY
-    //   2. Yes/no and multi-option selects produce consistent error behavior
-    //
-    // History: These tests were originally added in commit 09d5292, then
-    // removed in commit 520c90c when the custom yes/no prompt was
-    // reintroduced. Removing them allowed the SIGTTOU regression to go
-    // undetected. They are restored here to prevent that from happening
-    // again.
-    //
-    // If you need to change prompt_yes_no's output formatting, do so
-    // WITHOUT removing these tests. The custom yes/no prompt (y/n
-    // shortcuts, cursor guard, styled indicators) is a legitimate
-    // customization — but it MUST coexist with SIGTTOU safety.
-    // -----------------------------------------------------------------------
-
     #[test]
     fn yes_no_prompt_does_not_crash_on_non_tty() {
-        // Term::stdout() in test context is piped (non-TTY) because
-        // cargo test captures stdout. prompt_yes_no detects non-TTY via
-        // read_key() and returns an IO error — no SIGTTOU, no panic.
         let term = Term::stdout();
         if term.is_term() {
-            return; // Skip under --nocapture with real TTY
+            return;
         }
 
         let options = vec![
@@ -750,24 +675,17 @@ mod tests {
             Some("yes"),
         );
 
-        // Call the REAL prompt code, not MockUI.
-        // No SIGTTOU, no panic, no crash — just a clean IO error.
         let result = prompt_select(&prompt, &options, &term);
         assert!(result.is_err());
     }
 
     #[test]
     fn yes_no_and_multi_option_selects_error_consistently() {
-        // Verify that yes/no prompts and multi-option selects produce
-        // the same kind of error on non-TTY. If yes/no had a different
-        // code path that crashed instead of erroring, this test would
-        // catch it.
         let term = Term::stdout();
         if term.is_term() {
-            return; // Skip under --nocapture with real TTY
+            return;
         }
 
-        // 2-option yes/no (takes the custom prompt_yes_no path)
         let yn_options = vec![
             PromptOption {
                 label: "Yes (y)".to_string(),
@@ -786,7 +704,6 @@ mod tests {
             Some("yes"),
         );
 
-        // 3-option select (goes through dialoguer's Select)
         let multi_options = vec![
             PromptOption {
                 label: "A".to_string(),
@@ -809,7 +726,6 @@ mod tests {
             Some("a"),
         );
 
-        // Both must error on non-TTY — neither should panic or crash.
         let result_yn = prompt_select(&yn_prompt, &yn_options, &term);
         let result_multi = prompt_select(&multi_prompt, &multi_options, &term);
 

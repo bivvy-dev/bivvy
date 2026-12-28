@@ -12,16 +12,7 @@ step:
   command: "pulumi install"
   requires:
     - pulumi
-  checks:
-    - type: execution
-      command: "pulumi plugin ls 2>&1 | grep -q ."
-      validation: success
-    - type: change
-      target: Pulumi.yaml
-      on_change: proceed
-    - type: change
-      target: Pulumi.lock
-      on_change: proceed
+  force: true
 
 environment_impact:
   note: "Pulumi plugins are installed to ~/.pulumi/plugins"

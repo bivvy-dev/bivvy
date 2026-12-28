@@ -53,6 +53,12 @@ steps:
 That's it. Bivvy will scan `dist/` for source maps, secrets, and other
 leaks after every build.
 
+Audits run every time, because Bivvy can't tell whether the files they scan have
+changed.
+
+An audit also fails when a search can't finish. The Docker audit fails when the
+image is not on your machine. It never downloads one.
+
 ## Audit Inputs
 
 Each audit template takes a different input describing where to look. The

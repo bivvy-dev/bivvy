@@ -15,16 +15,8 @@ step:
   precondition:
     type: presence
     target: requirements.yml
-  checks:
-    - type: execution
-      command: "ansible-galaxy list 2>&1 | grep -q ."
-      validation: success
-    - type: change
-      target: requirements.yml
-      on_change: proceed
-    - type: change
-      target: ansible.cfg
-      on_change: proceed
+    kind: file
+  force: true
 
 environment_impact:
   note: "Galaxy roles are installed to ~/.ansible/roles"

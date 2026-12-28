@@ -12,15 +12,17 @@ step:
   command: "uv sync"
   requires:
     - python
-  checks:
-    - type: presence
-      target: .venv
-    - type: change
-      target: pyproject.toml
-      on_change: proceed
-    - type: change
-      target: uv.lock
-      on_change: proceed
+  input_files:
+    - "**/pyproject.toml"
+    - "uv.lock"
+    - "uv.toml"
+    - ".python-version"
+    - "!**/.venv/**"
+    - "!**/node_modules/**"
+  check:
+    type: execution
+    command: 'uv sync --check'
+    validation: success
 
 environment_impact:
   note: "uv creates a .venv virtual environment in the project"

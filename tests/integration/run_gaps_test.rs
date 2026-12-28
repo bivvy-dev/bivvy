@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-use crate::support::bivvy_cmd;
+use crate::support::{bivvy_cmd, combined_output};
 
 struct IsolatedProject {
     _temp: TempDir,
@@ -1015,4 +1015,49 @@ fn run_help_documents_step_flag() {
         "expected -s, --step <STEP> in run --help:\n{stdout}"
     );
     insta::assert_snapshot!("run_help", stdout);
+}
+
+fn prompting_project(vars: &str, step: &str) -> IsolatedProject {
+    let project = setup_project(&format!(
+        "app_name: Prompting\n{vars}steps:\n  deploy: {step}\nworkflows:\n  default:\n    steps: [deploy]\n"
+    ));
+    let templates = project.root.join(".bivvy/templates/steps");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(
+        templates.join("ask.yml"),
+        "name: ask\ndescription: Ask\ncategory: common\ninputs:\n  target: {description: Where, type: string, required: true, prompt: {question: Where, type: input}}\nstep: {command: 'git check-ref-format \"refs/heads/${target}\"'}\n",
+    )
+    .unwrap();
+    project
+}
+
+#[test]
+fn unanswered_prompt_names_only_the_ways_that_provide_a_value() {
+    let own = "{command: 'git check-ref-format \"refs/heads/${target}\"', prompts: [{key: target, question: Where, type: input}]}";
+    let with_default = own.replace("type: input", "type: input, default: main");
+    let message = "Prompt 'target' requires a value in non-interactive mode. Give the prompt a default, or set target under vars. If a template asks for it, set target under the step's inputs.";
+    for flag in ["--non-interactive", "--json"] {
+        for step in [own, "{template: ask}"] {
+            let project = prompting_project("", step);
+            let output = project
+                .cmd()
+                .args(["run", flag])
+                .env("TARGET", "main")
+                .output()
+                .unwrap();
+            let printed = combined_output(&output);
+            let printed = printed.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(output.status.code(), Some(1), "{flag} {step}: {printed}");
+            assert!(printed.contains(message), "{flag} {step}: {printed}");
+        }
+        for (vars, step) in [
+            ("", with_default.as_str()),
+            ("vars: {target: main}\n", own),
+            ("vars: {target: main}\n", "{template: ask}"),
+            ("", "{template: ask, inputs: {target: main}}"),
+        ] {
+            let project = prompting_project(vars, step);
+            project.cmd().args(["run", flag]).assert().success();
+        }
+    }
 }

@@ -7,9 +7,30 @@
 //!
 //! Snapshots are stored per-project in `~/.bivvy/projects/{project_hash}/snapshots/`.
 
+mod baseline_folder;
+mod run_baselines;
+
+use baseline_folder::BaselineFolder;
+pub use run_baselines::RunBaselines;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+/// Name of the `each_run` baseline in a step's snapshot file.
+pub(crate) const LAST_RUN_BASELINE: &str = "_last_run";
+
+/// Name of the `first_run` baseline in a step's snapshot file.
+pub(crate) const FIRST_RUN_BASELINE: &str = "_first_run";
+
+/// Name of the `each_run` baseline that was replaced by a run that has not succeeded.
+pub(crate) const UNFINISHED_RUN_BASELINE: &str = "_before_unfinished_run";
+
+/// Saved instead of a hash when a target that had a baseline was missing.
+pub(crate) const ABSENT_TARGET: &str = "absent";
+
+/// Saved instead of a hash when a target was there but could not be compared.
+pub(crate) const NOT_COMPARED: &str = "not-compared";
 
 /// Describes what happened when a baseline was recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +98,18 @@ impl SnapshotKey {
 /// Information about a single baseline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineEntry {
-    /// The computed hash.
+    /// The computed hash, or `absent` or `not-compared` when there was none.
     pub hash: String,
     /// When this baseline was captured.
     pub captured_at: String,
-    /// What was hashed.
+    /// What was hashed, as configured.
     pub target: String,
+    /// The folder whose run this describes, from [`WorktreeInstance::id`]. Not set for
+    /// named snapshots and baselines saved by bivvy 1.12.0.
+    ///
+    /// [`WorktreeInstance::id`]: crate::state::WorktreeInstance::id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_instance: Option<String>,
 }
 
 /// Stored snapshot data for a step.
@@ -146,6 +173,8 @@ struct DirtySnapshotOps {
 pub struct SnapshotStore {
     /// Directory where snapshot files are stored.
     dir: PathBuf,
+    /// The project folder whose runs the baselines describe.
+    folder: BaselineFolder,
     /// In-memory cache of loaded snapshot data.
     cache: HashMap<String, SnapshotData>,
     /// Pending mutations per snapshot file, merged under lock on save.
@@ -159,9 +188,7 @@ impl SnapshotStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            cache: HashMap::new(),
-            dirty: HashMap::new(),
-            pending_events: Vec::new(),
+            ..Self::empty()
         }
     }
 
@@ -174,9 +201,20 @@ impl SnapshotStore {
     pub fn empty() -> Self {
         Self {
             dir: PathBuf::new(),
+            folder: BaselineFolder::default(),
             cache: HashMap::new(),
             dirty: HashMap::new(),
             pending_events: Vec::new(),
+        }
+    }
+
+    /// Return a store with the same baselines, whose changes stay out of this one.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            folder: self.folder.clone(),
+            cache: self.cache.clone(),
+            ..Self::empty()
         }
     }
 
@@ -194,7 +232,16 @@ impl SnapshotStore {
             .join("projects")
             .join(folder_id.hash())
             .join("snapshots");
-        Self::new(dir)
+        Self {
+            folder: BaselineFolder::of_project(project_id),
+            ..Self::new(dir)
+        }
+    }
+
+    /// Return the saved `each_run` baselines, to remove a step's while it runs.
+    pub fn run_baselines(&self) -> RunBaselines {
+        let saved_in = (!self.dir.as_os_str().is_empty()).then(|| self.dir.clone());
+        RunBaselines::new(saved_in, self.folder.clone())
     }
 
     /// Get the baseline hash for a change check.
@@ -223,23 +270,57 @@ impl SnapshotStore {
         hash: String,
         target: String,
     ) -> BaselineChange {
+        let previous = self.get_baseline(key, baseline_name);
+        let (change, entry) = self.show_baseline(key, baseline_name, hash, target, previous);
+        self.mark_unsaved(key, baseline_name, entry, false);
+        change
+    }
+
+    /// Take over a baseline that is on disk already, where it replaced `previous`, so
+    /// [`save`](Self::save) leaves it alone.
+    pub fn note_saved_baseline(
+        &mut self,
+        key: &SnapshotKey,
+        baseline_name: &str,
+        hash: String,
+        target: String,
+        previous: Option<String>,
+    ) -> BaselineChange {
         self.ensure_loaded(key);
-        let filename = key.filename();
-        let data = self.cache.entry(filename).or_insert_with(|| SnapshotData {
-            step: key.step_name.clone(),
-            scope: key.scope.clone(),
-            baselines: HashMap::new(),
-        });
+        self.show_baseline(key, baseline_name, hash, target, previous)
+            .0
+    }
 
-        let change = match data.baselines.get(baseline_name) {
+    /// Record a baseline unless there is one already.
+    pub fn record_baseline_if_absent(
+        &mut self,
+        key: &SnapshotKey,
+        baseline_name: &str,
+        hash: String,
+        target: String,
+    ) -> BaselineChange {
+        if self.get_baseline(key, baseline_name).is_some() {
+            return BaselineChange::Unchanged;
+        }
+        let (change, entry) = self.show_baseline(key, baseline_name, hash, target, None);
+        self.mark_unsaved(key, baseline_name, entry, true);
+        change
+    }
+
+    fn show_baseline(
+        &mut self,
+        key: &SnapshotKey,
+        baseline_name: &str,
+        hash: String,
+        target: String,
+        previous: Option<String>,
+    ) -> (BaselineChange, BaselineEntry) {
+        let change = match previous {
             None => BaselineChange::Established,
-            Some(existing) if existing.hash == hash => BaselineChange::Unchanged,
-            Some(existing) => BaselineChange::Updated {
-                old_hash: existing.hash.clone(),
-            },
+            Some(old_hash) if old_hash == hash => BaselineChange::Unchanged,
+            Some(old_hash) => BaselineChange::Updated { old_hash },
         };
-
-        if !matches!(change, BaselineChange::Unchanged) {
+        if change != BaselineChange::Unchanged {
             self.pending_events.push(BaselineEvent {
                 step: key.step_name.clone(),
                 target: target.clone(),
@@ -248,72 +329,27 @@ impl SnapshotStore {
                 change: change.clone(),
             });
         }
-
         let entry = BaselineEntry {
             hash,
             captured_at: now_iso8601(),
             target,
+            worktree_instance: self.folder.to_save_with(baseline_name),
         };
-        data.baselines
-            .insert(baseline_name.to_string(), entry.clone());
-
-        let dirty_ops = self
-            .dirty
-            .entry(key.filename())
-            .or_insert_with(|| DirtySnapshotOps {
-                step: key.step_name.clone(),
-                scope: key.scope.clone(),
-                upserts: HashMap::new(),
-                deletes: HashSet::new(),
-            });
-        dirty_ops.deletes.remove(baseline_name);
-        dirty_ops.upserts.insert(
-            baseline_name.to_string(),
-            DirtyBaselineOp {
-                entry,
-                if_absent: false,
-            },
-        );
-
-        change
+        if let Some(data) = self.cache.get_mut(&key.filename()) {
+            data.baselines
+                .insert(baseline_name.to_string(), entry.clone());
+        }
+        (change, entry)
     }
 
-    pub fn record_baseline_if_absent(
+    fn mark_unsaved(
         &mut self,
         key: &SnapshotKey,
         baseline_name: &str,
-        hash: String,
-        target: String,
-    ) -> BaselineChange {
-        self.ensure_loaded(key);
-        let filename = key.filename();
-        let data = self.cache.entry(filename).or_insert_with(|| SnapshotData {
-            step: key.step_name.clone(),
-            scope: key.scope.clone(),
-            baselines: HashMap::new(),
-        });
-
-        if data.baselines.contains_key(baseline_name) {
-            return BaselineChange::Unchanged;
-        }
-
-        self.pending_events.push(BaselineEvent {
-            step: key.step_name.clone(),
-            target: target.clone(),
-            hash: hash.clone(),
-            scope: key.scope.clone(),
-            change: BaselineChange::Established,
-        });
-
-        let entry = BaselineEntry {
-            hash,
-            captured_at: now_iso8601(),
-            target,
-        };
-        data.baselines
-            .insert(baseline_name.to_string(), entry.clone());
-
-        let dirty_ops = self
+        entry: BaselineEntry,
+        if_absent: bool,
+    ) {
+        let ops = self
             .dirty
             .entry(key.filename())
             .or_insert_with(|| DirtySnapshotOps {
@@ -322,16 +358,11 @@ impl SnapshotStore {
                 upserts: HashMap::new(),
                 deletes: HashSet::new(),
             });
-        dirty_ops.deletes.remove(baseline_name);
-        dirty_ops.upserts.insert(
+        ops.deletes.remove(baseline_name);
+        ops.upserts.insert(
             baseline_name.to_string(),
-            DirtyBaselineOp {
-                entry,
-                if_absent: true,
-            },
+            DirtyBaselineOp { entry, if_absent },
         );
-
-        BaselineChange::Established
     }
 
     /// Drain pending baseline change events.
@@ -421,6 +452,7 @@ impl SnapshotStore {
                 }
             };
 
+            self.folder.forget_earlier_folders(&mut merged);
             for slug in &ops.deletes {
                 merged.baselines.remove(slug);
             }
@@ -456,13 +488,13 @@ impl SnapshotStore {
         let path = self.dir.join(&filename);
         if path.exists() {
             if let Ok(contents) = std::fs::read_to_string(&path) {
-                if let Ok(data) = serde_yaml::from_str::<SnapshotData>(&contents) {
+                if let Ok(mut data) = serde_yaml::from_str::<SnapshotData>(&contents) {
+                    self.folder.forget_earlier_folders(&mut data);
                     self.cache.insert(filename, data);
                     return;
                 }
             }
         }
-        // Initialize empty
         self.cache.insert(
             filename,
             SnapshotData {
@@ -490,7 +522,8 @@ impl SnapshotStore {
                         continue;
                     }
                     if let Ok(contents) = std::fs::read_to_string(&path) {
-                        if let Ok(data) = serde_yaml::from_str::<SnapshotData>(&contents) {
+                        if let Ok(mut data) = serde_yaml::from_str::<SnapshotData>(&contents) {
+                            self.folder.forget_earlier_folders(&mut data);
                             self.cache.insert(filename, data);
                         }
                     }
@@ -657,7 +690,6 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let key = test_key();
 
-        // Save
         {
             let mut store = SnapshotStore::new(temp.path());
             store.record_baseline(
@@ -669,7 +701,6 @@ mod tests {
             store.save().unwrap();
         }
 
-        // Reload
         {
             let mut store = SnapshotStore::new(temp.path());
             let hash = store.get_baseline(&key, "_last_run");

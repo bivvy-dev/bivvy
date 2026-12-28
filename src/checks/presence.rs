@@ -2,8 +2,9 @@
 //!
 //! Confirms the existence of a file, binary, or custom resource.
 
+use super::check_folder::CheckFolder;
 use super::{truncate_display, Check, CheckResult, PresenceKind};
-use crate::shell::execute_check;
+use crate::shell::execute_check_with_path;
 use std::path::Path;
 
 /// Evaluate a presence check.
@@ -13,12 +14,13 @@ use std::path::Path;
 /// - If `kind: binary` is specified -> `Binary`
 /// - If `kind: file` is specified or omitted and `target` looks like a path -> `File`
 /// - Otherwise -> `Binary`
-pub fn evaluate_presence(
+pub fn evaluate_presence<'a>(
     target: Option<&str>,
     kind: Option<PresenceKind>,
     command: Option<&str>,
-    project_root: &Path,
+    folder: impl Into<CheckFolder<'a>>,
 ) -> CheckResult {
+    let folder = folder.into();
     let effective_kind = infer_kind(target, kind, command);
 
     match effective_kind {
@@ -32,7 +34,7 @@ pub fn evaluate_presence(
                     );
                 }
             };
-            check_file(target, project_root)
+            check_file(target, folder.project_root)
         }
         PresenceKind::Binary => {
             let target = match target {
@@ -44,7 +46,7 @@ pub fn evaluate_presence(
                     );
                 }
             };
-            check_binary(target)
+            check_binary(target, folder.search_path)
         }
         PresenceKind::Custom => {
             let cmd = match command {
@@ -56,28 +58,25 @@ pub fn evaluate_presence(
                     );
                 }
             };
-            check_custom(cmd, project_root)
+            check_custom(cmd, cmd, folder)
         }
     }
 }
 
 /// Infer the presence kind from the fields provided.
-fn infer_kind(
+pub(crate) fn infer_kind(
     target: Option<&str>,
     kind: Option<PresenceKind>,
     command: Option<&str>,
 ) -> PresenceKind {
-    // Explicit kind takes precedence
     if let Some(k) = kind {
         return k;
     }
 
-    // If command is specified, it's custom
     if command.is_some() {
         return PresenceKind::Custom;
     }
 
-    // Infer from target
     if let Some(t) = target {
         if looks_like_path(t) {
             return PresenceKind::File;
@@ -85,12 +84,11 @@ fn infer_kind(
         return PresenceKind::Binary;
     }
 
-    // Fallback
     PresenceKind::File
 }
 
 /// Heuristic: does this string look like a file path?
-fn looks_like_path(s: &str) -> bool {
+pub(crate) fn looks_like_path(s: &str) -> bool {
     s.contains('/') || s.contains('.') || s.starts_with('~')
 }
 
@@ -111,14 +109,14 @@ fn check_file(target: &str, project_root: &Path) -> CheckResult {
     }
 }
 
-fn check_binary(name: &str) -> CheckResult {
+fn check_binary(name: &str, search_path: Option<&str>) -> CheckResult {
     let check_cmd = if cfg!(windows) {
         format!("where {}", name)
     } else {
         format!("which {}", name)
     };
 
-    if execute_check(&check_cmd, None) {
+    if execute_check_with_path(&check_cmd, None, search_path) {
         CheckResult::passed(format!("\u{2713} {} found", name))
     } else {
         CheckResult::failed(
@@ -128,15 +126,17 @@ fn check_binary(name: &str) -> CheckResult {
     }
 }
 
-fn check_custom(command: &str, project_root: &Path) -> CheckResult {
-    if execute_check(command, Some(project_root)) {
+/// Run the command of a custom presence check, and call it `shown` in the result, because
+/// `command` can hold secret values.
+pub(super) fn check_custom(command: &str, shown: &str, folder: CheckFolder<'_>) -> CheckResult {
+    if execute_check_with_path(command, Some(folder.project_root), folder.search_path) {
         CheckResult::passed(format!(
             "\u{2713} {} succeeded",
-            truncate_display(command, 50)
+            truncate_display(shown, 50)
         ))
     } else {
         CheckResult::failed(
-            format!("\u{2717} {} failed", truncate_display(command, 50)),
+            format!("\u{2717} {} failed", truncate_display(shown, 50)),
             "Command exited with non-zero status",
         )
     }
@@ -208,7 +208,6 @@ mod tests {
         let temp = TempDir::new().unwrap();
         fs::create_dir_all(temp.path().join("node_modules/.cache")).unwrap();
 
-        // "node_modules/.cache" contains both / and ., so inferred as file
         let result = evaluate_presence(Some("node_modules/.cache"), None, None, temp.path());
         assert!(result.passed_check());
     }
@@ -230,7 +229,6 @@ mod tests {
 
     #[test]
     fn binary_found_returns_passed() {
-        // `sh` should exist on all Unix systems
         if cfg!(unix) {
             let result =
                 evaluate_presence(Some("sh"), Some(PresenceKind::Binary), None, Path::new("."));

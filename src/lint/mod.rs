@@ -50,8 +50,9 @@ pub use rules::{
     LocalConfigOverridesSecretRule, RequiredFieldsRule, SecretWithoutHandlerRule,
     SelfDependencyRule, ServiceRequirementWithoutHintRule, StepNameCollisionRule,
     TemplateInputsRule, UndefinedDependencyRule, UndefinedTemplateRule, UnknownRequirementRule,
-    UnusedStepRule, UnusedTemplateSourceRule, WorkflowReferencesTemplateNotStepRule,
-    WorkflowShapeShorthandRule, WorkflowSingularTypoRule,
+    UnusableInstallTemplateRule, UnusedInstallCommandRule, UnusedStepRule,
+    UnusedTemplateSourceRule, WorkflowReferencesTemplateNotStepRule, WorkflowShapeShorthandRule,
+    WorkflowSingularTypoRule,
 };
 pub use schema::{schema_json, schema_value, SchemaGenerator};
 pub use span::Span;

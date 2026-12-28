@@ -359,7 +359,7 @@ fn run_json_reports_passed_step_tree_id_and_log_path() {
 }
 
 #[test]
-fn run_json_reports_reused_recorded_result_for_check_and_rerun_window() {
+fn run_json_tells_a_passing_check_from_a_reused_recorded_result() {
     let (_temp, project, home) = setup_git_workspace(REUSE_CONFIG);
 
     let first = isolated_bivvy_cmd(&project, &home)
@@ -372,10 +372,10 @@ fn run_json_reports_reused_recorded_result_for_check_and_rerun_window() {
 
     let present_first = step_by_name(&first_json, "already_present");
     assert_eq!(present_first["status"], "skipped");
-    assert_eq!(present_first["decision"], "reused_recorded_result");
+    assert_eq!(present_first["decision"], "satisfied");
     assert_eq!(present_first["ran"], false);
     assert_eq!(present_first["planned_action"], "skip_completed");
-    assert_eq!(present_first["skip_reason"], "completed");
+    assert_eq!(present_first["skip_reason"], "satisfied");
     assert!(present_first["block_reason"].is_null());
     assert_eq!(present_first["attempts"], 0);
     assert!(present_first["output"].is_null());

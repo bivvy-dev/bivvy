@@ -35,7 +35,7 @@ These flags work with all commands:
 |------|-------|-------------|
 | `--help` | `-h` | Show help |
 | `--version` | `-V` | Show version |
-| `--verbose` | `-v` | Verbose output |
+| `--verbose` | `-v` | Verbose output. With `bivvy run`, also shows why each step runs |
 | `--quiet` | `-q` | Minimal output |
 | `--no-color` | | Disable colors |
 | `--config` | `-c` | Path to config file |

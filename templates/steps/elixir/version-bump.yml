@@ -26,19 +26,41 @@ step:
   requires:
     - elixir
   command: |
-    current=$(grep -oP 'version:\s*"\K[^"]+' mix.exs)
-    major=$(echo "$current" | cut -d. -f1)
-    minor=$(echo "$current" | cut -d. -f2)
-    patch=$(echo "$current" | cut -d. -f3)
-    case "${bump}" in
-      patch) patch=$((patch + 1)) ;;
-      minor) minor=$((minor + 1)); patch=0 ;;
-      major) major=$((major + 1)); minor=0; patch=0 ;;
-      *) major=$(echo "${bump}" | cut -d. -f1); minor=$(echo "${bump}" | cut -d. -f2); patch=$(echo "${bump}" | cut -d. -f3) ;;
+    bump="${bump}"
+    fail() { echo "$1. Nothing was changed." >&2; exit 1; }
+    file=mix.exs
+    pattern='^[[:space:]]*(@version|version:)[[:space:]]*"'
+    count=$(grep -Ec "$pattern" "$file")
+    if [ "$count" -ne 1 ]; then
+      fail "Expected one version in $file, found $count"
+    fi
+    current=$(sed -nE 's/^[[:space:]]*(@version|version:)[[:space:]]*"([^"]*)".*/\2/p' "$file")
+    case "$bump" in
+      patch|minor|major)
+        lines=$(printf '%s\n' "$current" | wc -l | tr -d ' ')
+        if [ "$lines" -ne 1 ] || ! printf '%s\n' "$current" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+          fail "Can't read a version such as 1.2.3 from $file (found '$current'). Set bump to the full new version instead"
+        fi
+        new_version=$(printf '%s\n' "$current" | awk -F. -v part="$bump" '{
+          if (part == "major") print ($1 + 1) ".0.0"
+          else if (part == "minor") print $1 "." ($2 + 1) ".0"
+          else print $1 "." ($2 + 0) "." ($3 + 1)
+        }')
+        ;;
+      *) new_version="$bump" ;;
     esac
-    new_version="${major}.${minor}.${patch}"
-    sed -i.bak "s/version: \"${current}\"/version: \"${new_version}\"/" mix.exs && rm -f mix.exs.bak
-
+    if ! printf '%s\n' "$new_version" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.+-]+)?$'; then
+      fail "'$new_version' is not a version such as 1.2.3"
+    fi
+    edit_version() { sed -E "s/($pattern)[^\"]*\"/\1$new_version\"/" "$file"; }
+    updated="$file.bivvy-new"
+    if ! edit_version > "$updated" || ! grep -Fq "\"$new_version\"" "$updated"; then
+      rm -f "$updated"
+      fail "Can't write the new version to $file"
+    fi
+    cat "$updated" > "$file" && rm -f "$updated"
   precondition:
     type: presence
     target: mix.exs
+    kind: file
+  force: true

@@ -68,6 +68,11 @@ pub trait LintRule: Send + Sync {
     /// Check the configuration and return any diagnostics.
     fn check(&self, config: &BivvyConfig) -> Vec<LintDiagnostic>;
 
+    /// Whether this rule also checks the fields a step takes from its template.
+    fn checks_template_fields(&self) -> bool {
+        false
+    }
+
     /// Whether this rule supports auto-fix.
     fn supports_fix(&self) -> bool {
         false

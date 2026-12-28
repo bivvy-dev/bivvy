@@ -13,19 +13,10 @@ step:
   requires:
     - ruby
     - bundler
-  precondition:
-    type: presence
-    target: config/database.yml
-  checks:
-    - type: change
-      target: db/migrate
-      on_change: proceed
-    - type: change
-      target: db/seeds.rb
-      on_change: proceed
-    - type: change
-      target: config/database.yml
-      on_change: proceed
+  check:
+    type: execution
+    command: 'bundle exec rails db:abort_if_pending_migrations'
+    validation: success
 
 environment_impact:
   note: "Creates and migrates the development database, then seeds it"

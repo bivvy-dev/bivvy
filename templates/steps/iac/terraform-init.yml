@@ -12,15 +12,17 @@ step:
   command: "terraform init"
   requires:
     - terraform
+  input_files:
+    - "**/*.tf"
+    - "**/*.tf.json"
+    - ".terraform.lock.hcl"
+    - "!**/.terraform/**"
   checks:
     - type: presence
       target: .terraform
+      kind: file
     - type: change
-      target: "*.tf"
-      on_change: proceed
-    - type: change
-      target: .terraform.lock.hcl
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Providers and modules are downloaded to the .terraform directory"

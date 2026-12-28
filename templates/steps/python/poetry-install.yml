@@ -12,16 +12,16 @@ step:
   command: "poetry install"
   requires:
     - python
+  input_files:
+    - "pyproject.toml"
+    - "poetry.lock"
+    - "poetry.toml"
   checks:
     - type: execution
-      command: "poetry check"
+      command: 'poetry env info --path'
       validation: success
     - type: change
-      target: pyproject.toml
-      on_change: proceed
-    - type: change
-      target: poetry.lock
-      on_change: proceed
+      target: "."
 
 environment_impact:
   note: "Poetry manages a virtual environment for the project"

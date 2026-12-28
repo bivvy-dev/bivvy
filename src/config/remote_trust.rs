@@ -221,6 +221,7 @@ fn url_with_control_characters(url: &str, kind: RemoteUrlKind) -> BivvyError {
     }
 }
 
+/// Ask the user to trust `url`. An environment variable can't answer for them.
 fn ask_to_trust(url: &str, kind: RemoteUrlKind, prompter: &mut dyn Prompter) -> bool {
     let prompt = Prompt {
         key: format!("trust_url_{}", url),

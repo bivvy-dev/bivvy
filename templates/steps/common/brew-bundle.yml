@@ -12,16 +12,12 @@ step:
   command: "brew bundle install"
   requires:
     - brew
-  checks:
-    - type: execution
-      command: "brew bundle check"
-      validation: success
-    - type: change
-      target: Brewfile
-      on_change: proceed
-    - type: change
-      target: Brewfile.lock.json
-      on_change: proceed
+  input_files:
+    - "Brewfile"
+  check:
+    type: execution
+    command: 'brew bundle check'
+    validation: success
 
 environment_impact:
   modifies_path: true

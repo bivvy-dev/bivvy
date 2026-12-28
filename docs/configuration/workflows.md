@@ -27,11 +27,11 @@ bivvy
 ```
 
 ```bash
-bivvy run ci
+bivvy run -w ci
 ```
 
 ```bash
-bivvy run reset
+bivvy run -w reset
 ```
 
 ## Including Other Workflows
@@ -70,8 +70,8 @@ other workflows).
   combined run.
 - **Each step runs once**: If two included workflows both list the same step,
   or you list it directly and through an include, it runs once, at the first
-  place it appears. The settings, environment variables, and overrides of the
-  workflow where it first appears apply to it.
+  place it appears. That place decides which workflows' settings and overrides
+  apply to it.
 - **Validation**: A workflow that includes itself, directly or through other
   workflows, and a workflow that includes a name that does not exist are
   config errors. `bivvy lint` reports them as
@@ -82,21 +82,52 @@ other workflows).
   `Workflow 'commit-gate' includes unknown workflow 'rust-tests'`, and exits
   with code `2`.
 
-### Precedence Between Outer and Included Workflows
+### Which Settings Reach Included Steps
 
-An included workflow's settings, environment variables, overrides, and force
-directives apply only to its own steps (and any workflows it includes) - they
-do not leak to sibling workflows or to the outer workflow's direct steps. When
-both an outer workflow and an included workflow configure the same setting,
-the outer workflow overrides the inner workflow:
+A workflow's settings apply to the steps it lists itself. An included workflow
+keeps its own settings, so its steps run the same way when it is included as when
+you run it alone.
 
-| Setting | Precedence (lowest to highest) | Notes |
-|---------|--------------------------------|-------|
-| `env_file` / `env` | `settings.env_file` < `settings.env` < innermost workflow `env_file` < innermost `env` < ... < outer workflow `env_file` < outer `env` < step `env_file` < step `env` < shell process env | Within each workflow, `env` overrides `env_file`. An outer workflow's `env_file` and `env` override any included workflow's values. |
-| `settings.non_interactive` | default (`false`) < innermost explicit value < ... < outermost explicit value < CLI `--non-interactive` | Omitting `non_interactive` inherits from an included workflow; setting `non_interactive: false` on the outer workflow explicitly overrides `non_interactive: true` on an included workflow. |
-| `settings.after_always` | global `settings.defaults.after_always` (`false`) < innermost workflow < ... < outermost workflow < step `after_always` < workflow `overrides.<step>.after_always` | Omitting `after_always` inherits from an included workflow or the global default. A step's own `after_always` overrides the workflow default unless `overrides.<step>.after_always` overrides the step. |
-| `overrides` and `auto_run_steps` | step/global default < innermost workflow < ... < outermost workflow | Within a single workflow, per-step `overrides.<step>.auto_run` wins over `auto_run_steps`. Across nesting levels, outer workflows override inner workflows field-by-field (`auto_run`, `prompt_on_rerun`, `rerun_window`, `required`, `skip_prompt`, `run_lock`, `timeout`, `no_output_timeout`, `after_always`, `slot_weight`, `input_files`, `result_key`, `requires_passed`, `reuse_recorded_result`); unset fields inherit from the inner workflow. |
-| `force` and `force_all` | forced if any workflow that leads to the step forces it, or the step sets `force: true`, or you pass `--force` / `--force-all` | `force_all: true` on an included workflow forces only that included workflow's steps, not unrelated steps in the outer workflow. |
+| Setting in the outer workflow | Reaches included steps? |
+|---|---|
+| `env` and `env_file` | No |
+| `settings.non_interactive` | No |
+| `settings.after_always` | No |
+| `auto_run_steps` | No |
+| `force_all` | No |
+| `overrides` | Yes, for the steps you name |
+| `force` | Yes, for the steps you name |
+
+If the included workflow does not set one of the first five, your project
+defaults apply, not the outer workflow's value. Command-line flags such as
+`--force-all` and `--non-interactive` apply to every step in the run.
+
+### Change an Included Step
+
+Name the step in the outer workflow's `overrides` or `force`:
+
+```yaml
+workflows:
+  rust-tests:
+    steps: [test-core, test-cli]
+
+  commit-gate:
+    steps:
+      - fmt
+      - workflow: rust-tests
+    env:
+      LOG_LEVEL: warn          # applies to fmt only
+    overrides:
+      test-core:
+        env:
+          LOG_LEVEL: warn      # applies to test-core too
+        non_interactive: true
+        after_always: true
+    force: [test-cli]
+```
+
+If several workflows in a chain override the same field of a step, the outermost
+workflow wins. For `env`, this is decided for each variable on its own.
 
 ### Portable Workflow Files and Inclusion
 
@@ -180,14 +211,14 @@ bivvy run --skip deps --skip-behavior skip_with_dependents
 |---|---|
 | `skip_with_dependents` | Skip the listed step **and** every step that depends on it (default) |
 | `skip_only` | Skip only the listed step; let dependents try to run |
-| `run_anyway` | Skip the listed step but run all dependents normally |
+| `run_anyway` | Skip nothing. The listed step runs too. |
 
 This option is **CLI-only**. It is not configured in YAML.
 
 ## Workflow Environment Variables
 
-A workflow can declare environment variables that apply to every step
-it runs:
+A workflow can declare environment variables for the steps it lists. They do
+not reach the steps of [included workflows](#which-settings-reach-included-steps):
 
 ```yaml
 workflows:
@@ -202,13 +233,14 @@ workflows:
 `env_file` is loaded relative to the project root. Values in `env:`
 win over `env_file`. Workflow-level values override
 `settings.env:` / `settings.env_file:` from the project-wide settings,
-and step-level `env:` / `env_file:` override workflow-level values.
+and step-level `env:` / `env_file:` override workflow-level values. To change a
+variable that a step sets itself, use [`overrides`](#per-step-overrides).
 Shell-exported variables (`FOO=bar bivvy run`) win over all of them.
 See [Environment Variable Precedence](steps.md#environment-variable-precedence).
 
 ## Workflow Settings
 
-Configure workflow-wide defaults with the `settings:` block:
+Configure defaults for the steps a workflow lists with the `settings:` block:
 
 ```yaml
 workflows:
@@ -219,13 +251,16 @@ workflows:
       after_always: true
 ```
 
-- `non_interactive: true` forces the workflow into the same mode as `bivvy run --non-interactive` - no prompts, all interactive choices use their defaults.
+- `non_interactive: true` runs these steps as `bivvy run --non-interactive` does - no prompts, all interactive choices use their defaults.
 - `after_always: true` sets the default for steps in this workflow to run their `after` commands even when a step fails, stops in a `before` hook, or is cancelled. Individual steps can still set `after_always` to override this default.
+
+These settings do not reach the steps of [included workflows](#which-settings-reach-included-steps).
 
 ## Workflow-Level Auto-Run
 
-Override the auto-run setting for every step in a workflow with
-`auto_run_steps`. Individual step overrides still take precedence:
+Override the auto-run setting for every step a workflow lists with
+`auto_run_steps`. Individual step overrides still take precedence. Steps of
+[included workflows](#which-settings-reach-included-steps) are not affected:
 
 ```yaml
 workflows:
@@ -235,15 +270,15 @@ workflows:
     auto_run_steps: false   # prompt before each step in this workflow
 ```
 
-`auto_run_steps: true` makes the workflow auto-run every step;
+`auto_run_steps: true` runs each of these steps without asking first;
 `auto_run_steps: false` prompts before each one. See
 [Auto-Run and the Decision Engine](../guides/auto-run.md).
 
 ## Per-Step Overrides
 
-A workflow can override a small set of behavior flags on individual
-steps without redefining the step itself. Use the `overrides:` map,
-keyed by step name:
+A workflow can change some settings of individual steps without redefining
+the step itself. Use the `overrides:` map, keyed by step name. You can also
+name steps of [included workflows](#change-an-included-step):
 
 ```yaml
 workflows:
@@ -253,7 +288,9 @@ workflows:
       publish:
         auto_run: false        # always prompt before publish in this workflow
         prompt_on_rerun: true
-        rerun_window: "0"      # never trust a previous successful run
+        rerun_window: "0"      # an earlier pass is never enough
+        env:
+          TARGET: production
 ```
 
 Supported override fields:
@@ -262,7 +299,7 @@ Supported override fields:
 |---|---|
 | `auto_run` | Override the step's auto-run flag for this workflow |
 | `prompt_on_rerun` | Override whether re-runs prompt |
-| `rerun_window` | Override the step's rerun window |
+| `rerun_window` | Override how old a pass may be before the step runs again |
 | `run_lock` | Override whether the step takes the worktree lock, so only one locked step runs at a time |
 | `after_always` | Override whether the step runs `after` hooks on failure or cancellation |
 | `timeout` | Override the step's wall-clock time limit (`0`, `"none"`, or `"off"` turns it off) |
@@ -270,8 +307,10 @@ Supported override fields:
 | `slot_weight` | Override how many machine-wide run slots the step uses |
 | `input_files` | Override the files that affect the step's recorded result (alias `input_globs`) |
 | `result_key` | Replace the step's `result_key` |
-| `requires_passed` | Override the steps that must have passed first |
+| `requires_passed` | Replace the list of steps that must have passed first. `[]` removes it for this workflow. |
 | `reuse_recorded_result` | Override whether a recorded pass is reused |
+| `env` | Set environment variables. They replace the step's own `env` and `env_file` values. A variable set in your shell still wins. |
+| `non_interactive` | Override whether the step runs without asking anything |
 
 ## Forcing Steps in a Workflow
 
@@ -279,7 +318,7 @@ Workflows can opt specific steps, or every step, out of check
 evaluation, the same way `--force` and `--force-all` do on the CLI.
 Useful when a workflow exists specifically to refresh state (a
 `fresh-start` workflow that always reinstalls, a `migrate` workflow
-that should never trust the satisfaction cache, etc.).
+that should never be skipped, etc.).
 
 Force specific steps every time the workflow runs:
 
@@ -290,7 +329,9 @@ workflows:
     force: [migrate]
 ```
 
-Force every step in the workflow:
+Force every step the workflow lists. Steps of
+[included workflows](#which-settings-reach-included-steps) are not forced, unless
+you name them in `force`:
 
 ```yaml
 workflows:
@@ -301,15 +342,17 @@ workflows:
 
 Workflow-level directives add to CLI flags and step-level
 `force: true`. Any of them can force a step, and none of them can turn
-force off. Preconditions are still never bypassed. See
-[Forcing Re-run](completed-checks.md#forcing-re-run) for the full
-matrix.
+force off. None of them bypasses a precondition or
+[`requires_passed`](steps.md#requiring-passed-steps-across-runs-requires_passed).
+Steps forced by a workflow or a CLI flag run without asking. A step with its own
+`force: true` still asks if it sets `confirm` or `sensitive`. See
+[Forcing Re-run](completed-checks.md#forcing-re-run).
 
 ## Portable Workflow Files
 
 A file at `.bivvy/workflows/<name>.yml` can carry its own step
 definitions and variables alongside the workflow declaration. Drop
-one of these into a project and `bivvy run <name>` works end-to-end, with
+one of these into a project and `bivvy run -w <name>` works end-to-end, with
 no need to split steps across multiple files.
 
 ```yaml
@@ -345,7 +388,7 @@ overridden by the project file or `.bivvy/config.local.yml`.
 
 ### Resolution Order
 
-When `bivvy run <name>` executes, configuration merges in this order
+When `bivvy run -w <name>` executes, configuration merges in this order
 (later overrides earlier):
 
 1. Remote `extends:` URLs

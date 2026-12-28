@@ -4,9 +4,12 @@
 //! various locations in the correct priority order.
 
 use crate::config::discovery::Discovery;
-use crate::config::extends::{ExtendsResolver, ExtendsUrlError};
+use crate::config::extends::{ExtendsResolver, ExtendsUrlError, UnreadableBaseConfig};
 use crate::config::merger::merge_configs;
 use crate::config::remote_trust::{RemoteTrust, RemoteUrlKind, TrustSession};
+use crate::config::requires_passed::{
+    describe_parse_error, describe_unlisted_requirement, YamlFile,
+};
 use crate::config::schema::{BivvyConfig, StepConfig, WorkflowConfig, WorkflowFile};
 use crate::config::trust::{TrustPolicy, TrustStore};
 use crate::error::{BivvyError, Result};
@@ -291,7 +294,7 @@ pub fn load_config_file(path: &Path) -> Result<BivvyConfig> {
 pub fn parse_config(content: &str, source_path: &Path) -> Result<BivvyConfig> {
     serde_yaml::from_str(content).map_err(|e| BivvyError::ConfigParseError {
         path: source_path.to_path_buf(),
-        message: e.to_string(),
+        message: describe_parse_error(content, &e, YamlFile::Config),
     })
 }
 
@@ -367,6 +370,11 @@ pub fn parse_workflow_file_value(
     value: serde_yaml::Value,
     source_path: &Path,
 ) -> Result<WorkflowFile> {
+    refuse_unlisted_requirement(
+        &value,
+        YamlFile::Workflow(&file_name(source_path)),
+        source_path,
+    )?;
     let is_new_format = value
         .as_mapping()
         .map(|m| m.contains_key(serde_yaml::Value::String("workflow".to_string())))
@@ -417,8 +425,28 @@ pub fn load_single_step_file(path: &Path) -> Result<StepConfig> {
     })?;
     serde_yaml::from_str(&content).map_err(|e| BivvyError::ConfigParseError {
         path: path.to_path_buf(),
-        message: e.to_string(),
+        message: describe_parse_error(&content, &e, YamlFile::Step(&file_name(path))),
     })
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn refuse_unlisted_requirement(
+    value: &serde_yaml::Value,
+    file: YamlFile<'_>,
+    path: &Path,
+) -> Result<()> {
+    match describe_unlisted_requirement(value, file) {
+        Some(message) => Err(BivvyError::ConfigParseError {
+            path: path.to_path_buf(),
+            message,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Convert a [`WorkflowFile`] into the partial `BivvyConfig` YAML value it
@@ -753,10 +781,12 @@ fn merge_config_files(
 
     let configs = collect_config_values(&paths, workflows)?;
     let merged = merge_configs(&configs);
+    let config_path = project_root.join(".bivvy").join("config.yml");
+    refuse_unlisted_requirement(&merged, YamlFile::Config, &config_path)?;
 
     let mut config: BivvyConfig =
         serde_yaml::from_value(merged).map_err(|e| BivvyError::ConfigParseError {
-            path: project_root.join(".bivvy").join("config.yml"),
+            path: config_path,
             message: format!("Failed to parse merged config: {}", e),
         })?;
 
@@ -910,11 +940,16 @@ pub fn resolve_extends_with_trust_and_warnings(
 }
 
 fn extends_failure(error: anyhow::Error) -> BivvyError {
-    match error.downcast_ref::<ExtendsUrlError>() {
-        Some(url_error) => BivvyError::RefusedExtendsUrl {
+    if let Some(url_error) = error.downcast_ref::<ExtendsUrlError>() {
+        return BivvyError::RefusedExtendsUrl {
             message: url_error.to_string(),
+        };
+    }
+    match error.downcast::<UnreadableBaseConfig>() {
+        Ok(base) => BivvyError::ConfigValidationError {
+            message: base.to_string(),
         },
-        None => BivvyError::from_remote_failure(error),
+        Err(error) => BivvyError::from_remote_failure(error),
     }
 }
 
@@ -1371,6 +1406,42 @@ steps:
             &trust_dir.path().join("trusted_urls.yml"),
             &mut crate::ui::MockUI::new(),
         )
+    }
+
+    #[test]
+    fn object_form_of_requires_passed_is_a_config_error_in_every_file() {
+        let object_form = "requires_passed: {steps: [lint], hard: false}";
+        let advice = "Step 'test': requires_passed takes a list of step names. Write it as requires_passed: [lint]";
+        let steps = format!("steps: {{test: {{command: jest, {object_form}}}}}");
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/base.yml");
+            then.status(200).body(&steps);
+        });
+        let temp = TempDir::new().unwrap();
+        let bivvy_dir = temp.path().join(".bivvy");
+        fs::create_dir_all(bivvy_dir.join("steps")).unwrap();
+        let config_path = bivvy_dir.join("config.yml");
+        let step_path = bivvy_dir.join("steps/test.yml");
+        let load = || load_merged_config_trusting_all(temp.path(), &resolver_for_mock(&server));
+
+        let extends = format!("extends: [{{url: '{}'}}]", server.url("/base.yml"));
+        fs::write(&config_path, extends).unwrap();
+        let in_base = load().unwrap_err();
+        assert!(matches!(in_base, BivvyError::ConfigValidationError { .. }));
+        assert!(in_base.to_string().ends_with(advice), "{in_base}");
+
+        fs::write(&config_path, "app_name: demo").unwrap();
+        fs::write(&step_path, format!("command: jest\n{object_form}")).unwrap();
+        fs::write(temp.path().join("override.yml"), &steps).unwrap();
+        for error in [
+            load().unwrap_err(),
+            load_single_step_file(&step_path).unwrap_err(),
+            load_config_file(&temp.path().join("override.yml")).unwrap_err(),
+        ] {
+            assert!(matches!(error, BivvyError::ConfigParseError { .. }));
+            assert!(error.to_string().ends_with(advice), "{error}");
+        }
     }
 
     #[test]

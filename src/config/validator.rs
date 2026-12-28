@@ -10,10 +10,9 @@
 //! - Computed vars must have non-empty commands
 
 use crate::config::remote_sources::collect_remote_source_issues;
+use crate::config::requires_passed::collect_requires_passed_validation_errors;
 use crate::config::schema::{BivvyConfig, TimeoutValue, VarDefinition, WorkflowStepEntry};
-use crate::config::state::{
-    collect_requires_passed_validation_errors, collect_state_validation_errors,
-};
+use crate::config::state::collect_state_validation_errors;
 use crate::config::workflow_resolver::{collect_reachable_step_names, find_workflow_cycles};
 use crate::error::{BivvyError, Result};
 use std::collections::HashSet;

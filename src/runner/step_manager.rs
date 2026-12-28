@@ -8,15 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::checks::evaluator::CheckEvaluator;
-use crate::checks::CheckResult;
+use crate::checks::{Check, CheckResult};
 use crate::config::interpolation::InterpolationContext;
 use crate::config::schema::StepOverride;
 use crate::error::{BivvyError, Result};
 use crate::logging::{BehaviorFlags, BivvyEvent, DecisionTrace, EventBus, StepOutcomeKind};
 use crate::requirements::checker::GapChecker;
-use crate::requirements::installer;
+use crate::requirements::installer::{GapsOutcome, InstallerContext};
+use crate::requirements::status::GapResult;
 use crate::snapshots::SnapshotStore;
-use crate::state::satisfaction::SatisfactionCache;
+use crate::state::satisfaction::{SatisfactionCache, SatisfactionRecord};
 use crate::state::StateStore;
 use crate::steps::{ResolvedStep, StepResult, StepStatus};
 use crate::ui::theme::BivvyTheme;
@@ -27,14 +28,22 @@ use super::diagnostic;
 use super::display::StepDisplay;
 use super::engine::{self, EngineContext, EvaluationResult};
 use super::execution::{
-    config_prompt_to_ui_prompt, execute_step_with_recovery, StepIdentity, StepRunDiagnostics,
-    StepRunEnv, StepRunFlags, StepRunUi,
+    config_prompt_to_ui_prompt, default_answer, execute_step_with_recovery, step_masker,
+    StepIdentity, StepRunDiagnostics, StepRunEnv, StepRunFlags, StepRunUi,
 };
 use super::json_report::BlockReasonKind;
 use super::patterns::StepContext;
+use super::prerequisites::{block_reason, gaps_of, precondition_needs_tools, provide};
+use super::required_steps::{
+    RequiredStepsBlock, RequiredStepsCheck, RequiredStepsVerdict, StartCheck, StartRefusal,
+};
+use super::result_reuse::ResultSession;
+use super::run_progress::StepVisit;
 use super::run_slots::RunSlotsPolicy;
 use super::satisfaction;
-use super::tree_cache::{RequiredStepsGateOutcome, TreeSatisfactionOutcome};
+use super::skip_decision::StepHistory;
+use super::step_input_scope::StepInputScope;
+use super::tool_lookup::{StepTools, ToolLookup, ToolsOnDemand};
 
 /// Options passed from the workflow layer to control step execution.
 pub(super) struct StepExecutionOptions<'a> {
@@ -45,19 +54,18 @@ pub(super) struct StepExecutionOptions<'a> {
     pub workflow_name: Option<&'a str>,
     pub log_path: Option<&'a Path>,
     /// YAML-defined env (settings + workflow), pre-merged in priority order.
-    /// Step-level env layers and `process_env` are applied on top.
+    /// Step-level env layers and the process environment are applied on top.
     pub base_env: &'a HashMap<String, String>,
-    /// Parent process environment. Wins over `base_env` and step env.
-    pub process_env: &'a HashMap<String, String>,
     pub force_steps: &'a HashSet<String>,
     pub force_all: bool,
     pub provided_requirements: &'a HashSet<String>,
     pub after_always: bool,
     pub secret_patterns: &'a [String],
     pub run_slots: Option<&'a RunSlotsPolicy>,
-    pub tree_outcome: Option<&'a TreeSatisfactionOutcome>,
-    pub required_steps_gate: Option<&'a RequiredStepsGateOutcome>,
-    pub capture_tree_baseline_branch: Option<&'a str>,
+    pub results: &'a ResultSession<'a>,
+    pub installer: &'a InstallerContext,
+    /// Whether to show why each step runs.
+    pub show_run_reasons: bool,
 }
 
 impl StepExecutionOptions<'_> {
@@ -83,8 +91,8 @@ pub(super) enum SkipCategory {
     /// Unlike `UserDeclined`, this does NOT block dependents — the user
     /// explicitly chose to continue past the failure.
     RecoverySkipped,
-    /// A required tool or environment requirement was not met.
-    RequirementNotMet,
+    /// The step is not satisfied, but `prompt_on_rerun` kept it from running.
+    PolicySkipped,
     /// Other skip reason (generic fallback from engine).
     Other,
 }
@@ -108,6 +116,20 @@ pub(super) struct StepExecState<'a, 'g> {
     pub state: Option<&'a StateStore>,
     pub satisfaction_cache: &'a mut SatisfactionCache,
     pub named_check_results: &'a mut HashMap<String, CheckResult>,
+}
+
+impl<'g> StepExecState<'_, 'g> {
+    fn reborrow(&mut self) -> StepExecState<'_, 'g> {
+        StepExecState {
+            context: self.context,
+            step_overrides: self.step_overrides,
+            gap_checker: self.gap_checker,
+            snapshot_store: self.snapshot_store,
+            state: self.state,
+            satisfaction_cache: self.satisfaction_cache,
+            named_check_results: self.named_check_results,
+        }
+    }
 }
 
 /// Bundled UI channels for step execution.
@@ -138,14 +160,103 @@ pub(super) enum StepAction {
     Cancelled(StepResult),
 }
 
+impl StepAction {
+    /// Note in `session` what happened to the step called `step_name`.
+    pub(super) fn note_in(&self, session: &ResultSession<'_>, step_name: &str, dry_run: bool) {
+        let progress = session.progress();
+        let visit = match self {
+            Self::Completed(_) if dry_run => StepVisit::DryRun,
+            Self::Completed(_) => return progress.note_attempt_over(step_name, true),
+            Self::Failed(_) | Self::Aborted(_) | Self::Cancelled(_) => {
+                return progress.note_attempt_over(step_name, false)
+            }
+            Self::Skipped(_, category) => match category {
+                SkipCategory::Satisfied => StepVisit::Satisfied { again: false },
+                SkipCategory::PolicySkipped => StepVisit::PolicySkipped,
+                SkipCategory::UserDeclined => StepVisit::Declined,
+                SkipCategory::RecoverySkipped => {
+                    return progress.note_attempt_over(step_name, false)
+                }
+                SkipCategory::DependencySkipped | SkipCategory::Other => StepVisit::Blocked,
+            },
+            Self::Blocked { .. } | Self::RunLocked { .. } => StepVisit::Blocked,
+        };
+        progress.note(step_name, visit);
+    }
+}
+
+/// What a step's turn came to.
+pub(super) enum StepTurn {
+    /// These steps have to run before this one gets another turn.
+    RunFirst(Vec<String>),
+    /// The step is done.
+    Done(Box<StepAction>),
+}
+
+/// How a blocked step's header is shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeaderPlacement {
+    WithStatus,
+    BeforeStatus,
+    AlreadyShown,
+}
+
+impl HeaderPlacement {
+    fn for_new_block(emit_header_before_run: bool) -> Self {
+        if emit_header_before_run {
+            Self::BeforeStatus
+        } else {
+            Self::WithStatus
+        }
+    }
+
+    fn show_with(self, header: &str, status_line: &str, step_display: &mut dyn StepDisplay) {
+        match self {
+            Self::WithStatus => step_display.message(&format!("{header}\n{status_line}")),
+            Self::BeforeStatus => {
+                step_display.message(header);
+                step_display.message(status_line);
+            }
+            Self::AlreadyShown => step_display.message(status_line),
+        }
+    }
+}
+
+/// What a step has shown and asked so far.
+struct StepDialog {
+    header: HeaderPlacement,
+    agreed_to: Option<String>,
+}
+
+impl StepDialog {
+    fn show_header(&mut self, step_header: &str, step_display: &mut dyn StepDisplay) {
+        if self.header != HeaderPlacement::AlreadyShown {
+            step_display.message(step_header);
+            self.header = HeaderPlacement::AlreadyShown;
+        }
+    }
+}
+
 /// Outcome of the pre-execution evaluation phase for a step.
 pub(super) enum PreparedStep {
+    /// These steps have to run before this one gets another turn.
+    RunFirst(Vec<String>),
     /// Step requires an interactive prompt and was deferred while concurrent steps are running.
     DeferredForPrompt,
     /// Step completed without executing a command (blocked, auto-satisfied, or skipped).
     Finished(Box<StepAction>),
     /// Step is ready to run its command.
-    ReadyToRun { needs_force: bool },
+    ReadyToRun(Box<ReadyStep>),
+}
+
+/// What is needed to run a step that was decided to run.
+pub(super) struct ReadyStep {
+    pub needs_force: bool,
+    pub run_reason: Option<String>,
+    /// The line below the header that says why the step runs, when it is shown.
+    pub reason_line: Option<String>,
+    pub tools: StepTools,
+    pub start_check: Option<StartCheck>,
 }
 
 /// Manages the execution of a single step within a workflow.
@@ -214,20 +325,20 @@ impl<'a> StepManager<'a> {
         }
     }
 
-    /// Run pre-execution checks, decision engine evaluation, and prompts.
-    ///
-    /// When `defer_prompts` is true and an interactive prompt would be shown,
-    /// returns [`PreparedStep::DeferredForPrompt`] before emitting step events or output
-    /// so the caller can drain concurrent steps before prompting.
-    pub(super) fn prepare(
+    fn reason_line(&self, reason: &str) -> String {
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = format!("Reason: {reason}");
+        format!("{}{}", self.step_pad(), self.theme.dim.apply_to(line))
+    }
+
+    /// Collect the step's named check results and decide what to do with it.
+    fn evaluate(
         &self,
         opts: &StepExecutionOptions<'_>,
         exec_state: StepExecState<'_, '_>,
         snapshot: &WorkflowSnapshot<'_>,
-        channels: StepRunChannels<'_>,
-        defer_prompts: bool,
-        emit_header_before_run: bool,
-    ) -> Result<PreparedStep> {
+        required_steps_block: Option<&RequiredStepsBlock>,
+    ) -> EvaluationResult {
         let StepExecState {
             context,
             step_overrides,
@@ -237,124 +348,356 @@ impl<'a> StepManager<'a> {
             satisfaction_cache,
             named_check_results,
         } = exec_state;
+        if opts.dry_run && required_steps_block.is_none() {
+            return EvaluationResult {
+                decision: StepDecision::AutoRun,
+                reason: "dry run".to_string(),
+                satisfaction: None,
+                run_reason: None,
+            };
+        }
+        let tools = ToolsOnDemand::new(opts.results, gap_checker.as_deref_mut());
+        if !opts.dry_run {
+            named_check_results.extend(self.named_check_results(
+                opts,
+                context,
+                snapshot_store,
+                &tools,
+            ));
+        }
+        let mut engine_ctx = EngineContext {
+            steps: snapshot.steps,
+            project_root: opts.project_root,
+            interpolation: context,
+            snapshot_store,
+            state,
+            step_overrides,
+            force: opts.force_steps,
+            force_all: opts.force_all,
+            named_check_results,
+            satisfaction_cache,
+            evaluated: HashMap::new(),
+            failed_steps: snapshot.failed_steps,
+            blocked_steps: snapshot.blocked_steps,
+            user_skipped_steps: snapshot.user_skipped_steps,
+            satisfied_steps: snapshot.satisfied_steps,
+            workflow_name: opts.workflow_name,
+            history: Some(StepHistory {
+                session: opts.results,
+                tools: &tools,
+            }),
+            interactive: opts.interactive,
+            required_steps_block,
+        };
+        let result = engine::evaluate_step(self.step_name, &mut engine_ctx);
+        let masker = step_masker(
+            self.step,
+            opts.project_root,
+            context,
+            opts.base_env,
+            &opts.results.process_env(),
+            opts.secret_patterns,
+        );
+        result.masked_with(&masker)
+    }
+
+    fn named_check_results(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        context: &InterpolationContext,
+        snapshot_store: &mut SnapshotStore,
+        tools: &dyn ToolLookup,
+    ) -> HashMap<String, CheckResult> {
+        let Some(check) = self
+            .step
+            .execution
+            .effective_check()
+            .filter(Check::has_named_checks)
+        else {
+            return HashMap::new();
+        };
+        let scope = StepInputScope {
+            session: opts.results,
+            step: self.step,
+            interpolation: context,
+            interactive: opts.interactive,
+            tools,
+        };
+        let mut evaluator = CheckEvaluator::new(opts.project_root, context, snapshot_store)
+            .with_step(self.step_name)
+            .with_step_inputs(&self.step.inputs)
+            .with_input_scope(&scope)
+            .with_search_path(opts.results.check_search_path(self.step))
+            .with_command_observer(opts.results);
+        if let Some(workflow_name) = opts.workflow_name {
+            evaluator = evaluator.with_workflow(workflow_name);
+        }
+        satisfaction::collect_named_check_results(self.step_name, &check, &mut evaluator)
+    }
+
+    /// Return the tools the step is missing, if it needs them for what was decided.
+    fn needed_gaps(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        checker: Option<&mut GapChecker<'_>>,
+        evaluated: &EvaluationResult,
+    ) -> Vec<GapResult> {
+        let is_for_precondition = evaluated.is_blocked_by_precondition();
+        if opts.dry_run || !(is_for_precondition || evaluated.will_run()) {
+            return Vec::new();
+        }
+        let gaps = gaps_of(self.step, checker, opts.provided_requirements);
+        if is_for_precondition && !precondition_needs_tools(self.step, &gaps) {
+            return Vec::new();
+        }
+        gaps
+    }
+
+    /// Decide about the step without showing anything, or return `None` when the user
+    /// has to be asked something first.
+    fn evaluate_unless_asking(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        mut exec_state: StepExecState<'_, '_>,
+        snapshot: &WorkflowSnapshot<'_>,
+        required_steps_block: Option<&RequiredStepsBlock>,
+    ) -> Option<EvaluationResult> {
+        let mut scratch_cache = SatisfactionCache::empty(std::path::PathBuf::new());
+        let evaluated = self.evaluate(
+            opts,
+            StepExecState {
+                satisfaction_cache: &mut scratch_cache,
+                ..exec_state.reborrow()
+            },
+            snapshot,
+            required_steps_block,
+        );
+        let has_question = self
+            .step
+            .output
+            .prompts
+            .iter()
+            .any(|prompt| exec_state.context.resolve(&prompt.key).is_none());
+        let asks = match evaluated.decision {
+            StepDecision::Prompt { .. } => true,
+            StepDecision::AutoRun | StepDecision::Run => has_question,
+            StepDecision::Skip { .. } | StepDecision::Block { .. } => false,
+        };
+        let checker = exec_state.gap_checker.as_deref_mut();
+        if asks || !self.needed_gaps(opts, checker, &evaluated).is_empty() {
+            return None;
+        }
+        if let Some(computed) = evaluated.satisfaction.as_ref() {
+            if computed.satisfied {
+                exec_state.satisfaction_cache.store(
+                    self.step_name,
+                    SatisfactionRecord {
+                        satisfied: true,
+                        source: computed.source.clone(),
+                        recorded_at: chrono::Utc::now(),
+                        evidence: computed.evidence.clone(),
+                        config_hash: None,
+                        step_hash: None,
+                    },
+                );
+            }
+        }
+        Some(evaluated)
+    }
+
+    /// Provide `gaps`, and let the rest of the run find what was activated.
+    fn provide_tools(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        gaps: &[GapResult],
+        checker: Option<&mut GapChecker<'_>>,
+        ui: &mut dyn UserInterface,
+        event_bus: &mut EventBus,
+    ) -> Result<GapsOutcome> {
+        let Some(checker) = checker.filter(|_| !gaps.is_empty()) else {
+            return Ok(GapsOutcome::Ready { changed: false });
+        };
+        let outcome = provide(gaps, checker, ui, opts.interactive, opts.installer);
+        opts.results
+            .use_activated_folders(checker.activated_folders());
+        opts.results.files_may_have_changed();
+        let outcome = outcome?;
+        if matches!(outcome, GapsOutcome::Unmet(_)) {
+            for gap in gaps {
+                event_bus.emit(&BivvyEvent::RequirementGap {
+                    name: self.step_name.to_string(),
+                    requirement: gap.requirement.clone(),
+                    status: format!("{:?}", gap.status),
+                });
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Act on a decision. Returns what came of the step, or `None` when it has to run.
+    fn settle(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        evaluated: &EvaluationResult,
+        dialog: &mut StepDialog,
+        channels: StepRunChannels<'_>,
+    ) -> Result<Option<StepAction>> {
         let StepRunChannels {
             ui,
             step_display,
             event_bus,
         } = channels;
-        let WorkflowSnapshot {
-            steps,
-            failed_steps,
-            blocked_steps,
-            user_skipped_steps,
-            satisfied_steps,
-            ..
-        } = *snapshot;
+        let step_pad = self.step_pad();
+        let step_header = self.step_header_text();
+        let action = match &evaluated.decision {
+            StepDecision::Block { reason } => self.handle_block(
+                reason,
+                &step_header,
+                &step_pad,
+                event_bus,
+                step_display,
+                dialog.header,
+            ),
+            StepDecision::Skip {
+                reason: SkipReason::AutoSatisfied,
+            } => self.handle_auto_satisfied(
+                evaluated,
+                &step_header,
+                &step_pad,
+                self.needs_force(opts),
+                event_bus,
+                step_display,
+                dialog.header,
+            )?,
+            StepDecision::Skip { reason } => {
+                self.handle_skip(reason, &step_header, event_bus, step_display, dialog.header)
+            }
+            StepDecision::Prompt { prompt_key } => {
+                if dialog.header == HeaderPlacement::BeforeStatus || opts.interactive {
+                    dialog.show_header(&step_header, step_display);
+                }
+                if !opts.interactive || dialog.agreed_to.as_ref() == Some(prompt_key) {
+                    return Ok(None);
+                }
+                let outcome = self.handle_prompt(
+                    prompt_key,
+                    evaluated,
+                    &step_pad,
+                    event_bus,
+                    ui,
+                    step_display,
+                )?;
+                opts.results.files_may_have_changed();
+                dialog.agreed_to = outcome.is_none().then(|| prompt_key.clone());
+                return Ok(outcome);
+            }
+            StepDecision::AutoRun | StepDecision::Run => {
+                if dialog.header == HeaderPlacement::BeforeStatus {
+                    dialog.show_header(&step_header, step_display);
+                }
+                return Ok(None);
+            }
+        };
+        Ok(Some(action))
+    }
+
+    fn needs_force(&self, opts: &StepExecutionOptions<'_>) -> bool {
+        opts.should_force(self.step_name) || self.step.behavior.force
+    }
+
+    /// Handle a step that is not run for another reason than being satisfied.
+    fn handle_skip(
+        &self,
+        reason: &SkipReason,
+        step_header: &str,
+        event_bus: &mut EventBus,
+        step_display: &mut dyn StepDisplay,
+        header: HeaderPlacement,
+    ) -> StepAction {
+        let status_line = format!(
+            "{}{}",
+            self.step_pad(),
+            StatusKind::Skipped.format(self.theme, reason.message())
+        );
+        header.show_with(step_header, &status_line, step_display);
+        event_bus.emit(&BivvyEvent::StepSkipped {
+            name: self.step_name.to_string(),
+            reason: reason.message().to_string(),
+        });
+        event_bus.emit(&BivvyEvent::StepOutcome {
+            name: self.step_name.to_string(),
+            outcome: skip_reason_to_outcome(reason),
+            detail: Some(reason.message().to_string()),
+            duration_ms: None,
+        });
+        let category = match reason {
+            SkipReason::PromptPolicy => SkipCategory::PolicySkipped,
+            _ => SkipCategory::Other,
+        };
+        StepAction::Skipped(
+            StepResult::skipped(&self.step.name, CheckResult::passed(reason.message())),
+            category,
+        )
+    }
+
+    /// Run pre-execution checks, decision engine evaluation, and prompts.
+    ///
+    /// Bivvy looks for a step's tools when it compares recorded results, when the step is
+    /// going to run, and when its precondition can't pass without them. Missing tools are
+    /// only offered, activated or reported in the last two cases. After an install or an
+    /// activation the step is evaluated again, because it may not have to run anymore.
+    ///
+    /// When `defer_prompts` is true and an interactive prompt would be shown,
+    /// returns [`PreparedStep::DeferredForPrompt`] before emitting step events or output
+    /// so the caller can drain concurrent steps before prompting.
+    pub(super) fn prepare(
+        &self,
+        opts: &StepExecutionOptions<'_>,
+        mut exec_state: StepExecState<'_, '_>,
+        snapshot: &WorkflowSnapshot<'_>,
+        channels: StepRunChannels<'_>,
+        defer_prompts: bool,
+        emit_header_before_run: bool,
+    ) -> Result<PreparedStep> {
+        let StepRunChannels {
+            ui,
+            step_display,
+            event_bus,
+        } = channels;
+
+        let checker = exec_state.gap_checker.as_deref_mut();
+        let tools_of_required_steps = ToolsOnDemand::new(opts.results, checker);
+        let required_steps_block = match (RequiredStepsCheck {
+            session: opts.results,
+            interpolation: exec_state.context,
+            snapshot_store: exec_state.snapshot_store,
+            state: exec_state.state,
+            interactive: opts.interactive,
+            tools: &tools_of_required_steps,
+        })
+        .check(self.step)
+        {
+            RequiredStepsVerdict::RunFirst(steps) => return Ok(PreparedStep::RunFirst(steps)),
+            RequiredStepsVerdict::Blocked(block) => Some(block),
+            RequiredStepsVerdict::Met => None,
+        };
+        let required_steps_block = required_steps_block.as_ref();
 
         let step_pad = self.step_pad();
         let step_header = self.step_header_text();
+        let needs_force = self.needs_force(opts);
 
-        let mut prechecked_gaps = None;
+        let mut early = None;
         if defer_prompts && opts.interactive {
-            if let Some(ref mut checker) = gap_checker {
-                let provided = if opts.provided_requirements.is_empty() {
-                    None
-                } else {
-                    Some(opts.provided_requirements)
-                };
-                let gaps = checker.check_step(self.step, provided);
-                if !gaps.is_empty() {
-                    return Ok(PreparedStep::DeferredForPrompt);
-                }
-                prechecked_gaps = Some(gaps);
-            }
-        }
-
-        let needs_force = opts.should_force(self.step_name) || self.step.behavior.force;
-
-        if !opts.dry_run {
-            if let Some(check) = self.step.execution.effective_check() {
-                if check.has_named_checks() {
-                    let mut evaluator =
-                        CheckEvaluator::new(opts.project_root, context, snapshot_store)
-                            .with_step(self.step_name);
-                    if let Some(wf) = opts.workflow_name {
-                        evaluator = evaluator.with_workflow(wf);
-                    }
-                    let step_named = satisfaction::collect_named_check_results(
-                        self.step_name,
-                        &check,
-                        &mut evaluator,
-                    );
-                    named_check_results.extend(step_named);
-                }
-            }
-        }
-
-        let mut pre_evaluated: Option<EvaluationResult> = None;
-        if defer_prompts && opts.interactive {
-            let empty_gaps = HashSet::new();
-            let mut scratch_cache = SatisfactionCache::empty(std::path::PathBuf::new());
-            let preview_eval = if opts.dry_run {
-                EvaluationResult {
-                    decision: StepDecision::AutoRun,
-                    reason: "dry run".to_string(),
-                    satisfaction: None,
-                }
-            } else {
-                let mut engine_ctx = EngineContext {
-                    steps,
-                    project_root: opts.project_root,
-                    interpolation: context,
-                    snapshot_store,
-                    state,
-                    step_overrides,
-                    force: opts.force_steps,
-                    force_all: opts.force_all,
-                    named_check_results,
-                    satisfaction_cache: &mut scratch_cache,
-                    evaluated: HashMap::new(),
-                    failed_steps,
-                    blocked_steps,
-                    user_skipped_steps,
-                    satisfied_steps,
-                    workflow_name: opts.workflow_name,
-                    unresolved_gaps: &empty_gaps,
-                    tree_outcome: opts.tree_outcome,
-                    required_steps_gate: opts.required_steps_gate,
-                };
-                engine::evaluate_step(self.step_name, &mut engine_ctx)
-            };
-            let has_unresolved_step_prompt = self
-                .step
-                .output
-                .prompts
-                .iter()
-                .any(|p| context.resolve(&p.key).is_none());
-            let would_prompt = matches!(preview_eval.decision, StepDecision::Prompt { .. })
-                || (matches!(
-                    preview_eval.decision,
-                    StepDecision::AutoRun | StepDecision::Run
-                ) && has_unresolved_step_prompt);
-            if would_prompt {
+            early = self.evaluate_unless_asking(
+                opts,
+                exec_state.reborrow(),
+                snapshot,
+                required_steps_block,
+            );
+            if early.is_none() {
                 return Ok(PreparedStep::DeferredForPrompt);
             }
-            if let Some(ref computed) = preview_eval.satisfaction {
-                if computed.satisfied {
-                    satisfaction_cache.store(
-                        self.step_name,
-                        crate::state::satisfaction::SatisfactionRecord {
-                            satisfied: true,
-                            source: computed.source.clone(),
-                            recorded_at: chrono::Utc::now(),
-                            evidence: computed.evidence.clone(),
-                            config_hash: None,
-                            step_hash: None,
-                        },
-                    );
-                }
-            }
-            pre_evaluated = Some(preview_eval);
         }
 
         event_bus.emit(&BivvyEvent::StepPlanned {
@@ -367,177 +710,68 @@ impl<'a> StepManager<'a> {
             ui.message("");
         }
 
-        let mut unresolved_gaps: HashSet<String> = HashSet::new();
-        if let Some(ref mut checker) = gap_checker {
-            let gaps = match prechecked_gaps {
-                Some(g) => g,
-                None => {
-                    let provided = if opts.provided_requirements.is_empty() {
-                        None
-                    } else {
-                        Some(opts.provided_requirements)
-                    };
-                    checker.check_step(self.step, provided)
-                }
-            };
-            if !gaps.is_empty() {
-                let installer_ctx = installer::default_context();
-                let resolved =
-                    installer::handle_gaps(&gaps, checker, ui, opts.interactive, &installer_ctx);
-                match resolved {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => {
-                        for gap in &gaps {
-                            event_bus.emit(&BivvyEvent::RequirementGap {
-                                name: self.step_name.to_string(),
-                                requirement: gap.requirement.clone(),
-                                status: format!("{:?}", gap.status),
-                            });
-                        }
-                        unresolved_gaps.insert(self.step_name.to_string());
-                    }
-                }
-            }
-        }
+        let mut evaluated = early.unwrap_or_else(|| {
+            self.evaluate(opts, exec_state.reborrow(), snapshot, required_steps_block)
+        });
+        emit_baseline_events(exec_state.snapshot_store, event_bus);
 
-        let eval_result = if let Some(cached_eval) = pre_evaluated {
-            cached_eval
-        } else if opts.dry_run {
-            EvaluationResult {
-                decision: StepDecision::AutoRun,
-                reason: "dry run".to_string(),
-                satisfaction: None,
-            }
-        } else {
-            let mut engine_ctx = EngineContext {
-                steps,
-                project_root: opts.project_root,
-                interpolation: context,
-                snapshot_store,
-                state,
-                step_overrides,
-                force: opts.force_steps,
-                force_all: opts.force_all,
-                named_check_results,
-                satisfaction_cache,
-                evaluated: HashMap::new(),
-                failed_steps,
-                blocked_steps,
-                user_skipped_steps,
-                satisfied_steps,
-                workflow_name: opts.workflow_name,
-                unresolved_gaps: &unresolved_gaps,
-                tree_outcome: opts.tree_outcome,
-                required_steps_gate: opts.required_steps_gate,
-            };
-            engine::evaluate_step(self.step_name, &mut engine_ctx)
+        let mut dialog = StepDialog {
+            header: HeaderPlacement::for_new_block(emit_header_before_run),
+            agreed_to: None,
         };
-
-        emit_baseline_events(snapshot_store, event_bus);
-
-        match &eval_result.decision {
-            StepDecision::Block { reason } => {
-                let action = self.handle_block(
-                    reason,
-                    &step_header,
-                    &step_pad,
-                    failed_steps,
-                    event_bus,
+        let mut has_looked_for_tools = false;
+        loop {
+            let is_for_precondition = evaluated.is_blocked_by_precondition();
+            if has_looked_for_tools || !is_for_precondition {
+                let channels = StepRunChannels {
+                    ui,
                     step_display,
-                    !emit_header_before_run,
-                )?;
-                return Ok(PreparedStep::Finished(Box::new(action)));
-            }
-
-            StepDecision::Skip {
-                reason: SkipReason::AutoSatisfied,
-            } => {
-                let action = self.handle_auto_satisfied(
-                    &eval_result,
-                    &step_header,
-                    &step_pad,
-                    needs_force,
                     event_bus,
-                    step_display,
-                    !emit_header_before_run,
-                )?;
-                return Ok(PreparedStep::Finished(Box::new(action)));
-            }
-
-            StepDecision::Prompt { prompt_key } => {
-                if !opts.interactive && prompt_key.starts_with("rerun_") {
-                    let action = self.handle_auto_satisfied(
-                        &eval_result,
-                        &step_header,
-                        &step_pad,
-                        needs_force,
-                        event_bus,
-                        step_display,
-                        !emit_header_before_run,
-                    )?;
+                };
+                if let Some(action) = self.settle(opts, &evaluated, &mut dialog, channels)? {
                     return Ok(PreparedStep::Finished(Box::new(action)));
                 }
+            }
+            if has_looked_for_tools {
+                break;
+            }
+            has_looked_for_tools = true;
 
-                if emit_header_before_run || opts.interactive {
-                    step_display.message(&step_header);
+            let checker = exec_state.gap_checker.as_deref_mut();
+            let gaps = self.needed_gaps(opts, checker, &evaluated);
+            let checker = exec_state.gap_checker.as_deref_mut();
+            match self.provide_tools(opts, &gaps, checker, ui, event_bus)? {
+                GapsOutcome::Ready { changed: true } => {
+                    evaluated =
+                        self.evaluate(opts, exec_state.reborrow(), snapshot, required_steps_block);
+                    emit_baseline_events(exec_state.snapshot_store, event_bus);
                 }
-
-                if opts.interactive {
-                    let outcome = self.handle_prompt(
-                        prompt_key,
-                        &eval_result,
+                GapsOutcome::Ready { changed: false } if is_for_precondition => {}
+                GapsOutcome::Ready { changed: false } => break,
+                GapsOutcome::Unmet(unmet) => {
+                    let Some(reason) = block_reason(unmet) else {
+                        break;
+                    };
+                    let action = self.handle_block(
+                        &reason,
+                        &step_header,
                         &step_pad,
                         event_bus,
-                        ui,
                         step_display,
-                    )?;
-                    if let Some(outcome) = outcome {
-                        return Ok(PreparedStep::Finished(Box::new(outcome)));
-                    }
+                        dialog.header,
+                    );
+                    return Ok(PreparedStep::Finished(Box::new(action)));
                 }
-            }
-
-            StepDecision::AutoRun | StepDecision::Run => {
-                if emit_header_before_run {
-                    step_display.message(&step_header);
-                }
-            }
-
-            StepDecision::Skip { reason } => {
-                let status_line = format!(
-                    "{}{}",
-                    step_pad,
-                    StatusKind::Skipped.format(self.theme, reason.message())
-                );
-                if emit_header_before_run {
-                    step_display.message(&step_header);
-                    step_display.message(&status_line);
-                } else {
-                    step_display.message(&format!("{}\n{}", step_header, status_line));
-                }
-                event_bus.emit(&BivvyEvent::StepSkipped {
-                    name: self.step_name.to_string(),
-                    reason: reason.message().to_string(),
-                });
-                event_bus.emit(&BivvyEvent::StepOutcome {
-                    name: self.step_name.to_string(),
-                    outcome: skip_reason_to_outcome(reason),
-                    detail: Some(reason.message().to_string()),
-                    duration_ms: None,
-                });
-                let category = match reason {
-                    SkipReason::RequirementNotMet => SkipCategory::RequirementNotMet,
-                    _ => SkipCategory::Other,
-                };
-                return Ok(PreparedStep::Finished(Box::new(StepAction::Skipped(
-                    StepResult::skipped(&self.step.name, CheckResult::passed(reason.message())),
-                    category,
-                ))));
             }
         }
+        let StepExecState {
+            context,
+            state,
+            gap_checker,
+            ..
+        } = exec_state;
 
-        let mut header_emitted = emit_header_before_run
-            || (matches!(eval_result.decision, StepDecision::Prompt { .. }) && opts.interactive);
+        let mut header_emitted = dialog.header == HeaderPlacement::AlreadyShown;
         if !self.step.output.prompts.is_empty() {
             for prompt_config in &self.step.output.prompts {
                 if context.resolve(&prompt_config.key).is_some() {
@@ -545,23 +779,16 @@ impl<'a> StepManager<'a> {
                 }
 
                 if !opts.interactive {
-                    if let Some(default) = &prompt_config.default {
-                        let default_str = match default {
-                            serde_yaml::Value::String(s) => s.clone(),
-                            serde_yaml::Value::Bool(b) => b.to_string(),
-                            serde_yaml::Value::Number(n) => n.to_string(),
-                            _ => format!("{:?}", default),
-                        };
-                        context
-                            .prompts
-                            .insert(prompt_config.key.clone(), default_str);
+                    if let Some(answer) = default_answer(prompt_config) {
+                        context.prompts.insert(prompt_config.key.clone(), answer);
                     } else {
                         return Err(BivvyError::StepExecutionError {
                             step: self.step_name.to_string(),
                             message: format!(
-                                "Prompt '{}' requires a value in non-interactive mode. \
-                                 Set via env var, template input, or provide a default.",
-                                prompt_config.key
+                                "Prompt '{key}' requires a value in non-interactive mode. \
+                                 Give the prompt a default, or set {key} under vars. If a \
+                                 template asks for it, set {key} under the step's inputs.",
+                                key = prompt_config.key
                             ),
                         });
                     }
@@ -574,6 +801,7 @@ impl<'a> StepManager<'a> {
                 }
                 let ui_prompt = config_prompt_to_ui_prompt(prompt_config);
                 let result = ui.prompt(&ui_prompt)?;
+                opts.results.files_may_have_changed();
                 context
                     .prompts
                     .insert(prompt_config.key.clone(), result.as_string());
@@ -583,7 +811,7 @@ impl<'a> StepManager<'a> {
         event_bus.emit(&BivvyEvent::StepDecided {
             name: self.step_name.to_string(),
             decision: "run".to_string(),
-            reason: None,
+            reason: evaluated.run_reason.clone(),
             trace: Some(DecisionTrace {
                 behavior_flags: make_behavior_flags(self.step, needs_force),
                 ..Default::default()
@@ -593,7 +821,23 @@ impl<'a> StepManager<'a> {
             name: self.step_name.to_string(),
         });
 
-        Ok(PreparedStep::ReadyToRun { needs_force })
+        let tools = if opts.dry_run {
+            StepTools::new()
+        } else {
+            opts.results
+                .tools_to_start(self.step, gap_checker.as_deref_mut())
+        };
+        Ok(PreparedStep::ReadyToRun(Box::new(ReadyStep {
+            needs_force,
+            reason_line: evaluated
+                .run_reason
+                .as_deref()
+                .filter(|_| opts.show_run_reasons)
+                .map(|reason| self.reason_line(reason)),
+            run_reason: evaluated.run_reason,
+            tools,
+            start_check: opts.results.start_check(self.step, state, opts.interactive),
+        })))
     }
 
     /// Emit terminal step events and map an execution result into a [`StepAction`].
@@ -702,14 +946,14 @@ impl<'a> StepManager<'a> {
     /// - Step execution with retry and recovery
     /// - Event emission for all step-level events
     ///
-    /// Returns a `StepAction` describing what happened.
+    /// Returns what happened, or the steps that have to run before this one.
     pub fn execute(
         &self,
         opts: &StepExecutionOptions<'_>,
         exec_state: StepExecState<'_, '_>,
         snapshot: &WorkflowSnapshot<'_>,
         channels: StepRunChannels<'_>,
-    ) -> Result<StepAction> {
+    ) -> Result<StepTurn> {
         let StepExecState {
             context,
             step_overrides,
@@ -754,13 +998,18 @@ impl<'a> StepManager<'a> {
             true,
         )?;
 
-        let needs_force = match prepared {
-            PreparedStep::Finished(action) => return Ok(*action),
+        let ready = match prepared {
+            PreparedStep::Finished(action) => return Ok(StepTurn::Done(action)),
+            PreparedStep::RunFirst(steps) => return Ok(StepTurn::RunFirst(steps)),
             PreparedStep::DeferredForPrompt => {
                 unreachable!("prepare with defer_prompts = false never defers")
             }
-            PreparedStep::ReadyToRun { needs_force } => needs_force,
+            PreparedStep::ReadyToRun(ready) => *ready,
         };
+
+        if let Some(line) = &ready.reason_line {
+            step_display.message(line);
+        }
 
         let step_ctx = StepContext {
             name: self.step_name,
@@ -802,18 +1051,20 @@ impl<'a> StepManager<'a> {
             number: &step_number,
             indent: step_indent,
         };
+        let process_env = opts.results.process_env();
         let run_env = StepRunEnv {
             project_root: opts.project_root,
             workflow_name: opts.workflow_name,
             log_path: opts.log_path,
             context,
             base_env: opts.base_env,
-            process_env: opts.process_env,
+            process_env: &process_env,
+            results: opts.results,
         };
         let exec_overrides =
             super::decision::resolve_step_exec_overrides(step_overrides.get(self.step_name));
         let run_flags = StepRunFlags {
-            needs_force,
+            needs_force: ready.needs_force,
             dry_run: opts.dry_run,
             interactive: opts.interactive,
             diagnostic_funnel: opts.diagnostic_funnel,
@@ -824,7 +1075,12 @@ impl<'a> StepManager<'a> {
             secret_patterns: opts.secret_patterns.to_vec(),
             run_slots: opts.run_slots.cloned(),
             slot_weight_override: exec_overrides.slot_weight,
-            capture_tree_baseline_branch: opts.capture_tree_baseline_branch.map(str::to_string),
+            recorder: (!opts.dry_run)
+                .then(|| {
+                    opts.results
+                        .recorder(self.step, context, ready.tools, ready.start_check)
+                })
+                .flatten(),
         };
         let run_diagnostics = StepRunDiagnostics {
             step_ctx: &step_ctx,
@@ -842,17 +1098,31 @@ impl<'a> StepManager<'a> {
             },
         );
         let exec_result = match exec_result {
-            Ok(res) => res,
+            Ok(mut res) => {
+                res.result.run_reason = ready.run_reason;
+                res
+            }
+            Err(BivvyError::RequiredStepsUnmet(StartRefusal::RunFirst(steps))) => {
+                return Ok(StepTurn::RunFirst(steps));
+            }
+            Err(BivvyError::RequiredStepsUnmet(StartRefusal::Blocked(block))) => {
+                let shown = HeaderPlacement::AlreadyShown;
+                let action = self.handle_refused_start(block, event_bus, step_display, shown);
+                return Ok(StepTurn::Done(Box::new(action)));
+            }
             Err(e @ BivvyError::RunLocked { .. }) => {
-                return Ok(self.handle_run_locked(e.to_string(), ui, event_bus));
+                let action = self.handle_run_locked(e.to_string(), ui, event_bus);
+                return Ok(StepTurn::Done(Box::new(action)));
             }
             Err(e @ BivvyError::SlotUnavailable { .. }) => {
-                return Ok(self.handle_slot_unavailable(e.to_string(), ui, event_bus));
+                let action = self.handle_slot_unavailable(e.to_string(), ui, event_bus);
+                return Ok(StepTurn::Done(Box::new(action)));
             }
             Err(e) => return Err(e),
         };
 
-        Ok(self.finalize_execution(exec_result, event_bus))
+        let action = self.finalize_execution(exec_result, event_bus);
+        Ok(StepTurn::Done(Box::new(action)))
     }
 
     /// Record a worktree run-lock conflict as a blocked step action.
@@ -904,6 +1174,24 @@ impl<'a> StepManager<'a> {
         }
     }
 
+    /// Block a step whose attempt did not start because of a step it needs.
+    pub(super) fn handle_refused_start(
+        &self,
+        block: RequiredStepsBlock,
+        event_bus: &mut EventBus,
+        step_display: &mut dyn StepDisplay,
+        header: HeaderPlacement,
+    ) -> StepAction {
+        self.handle_block(
+            &BlockReason::RequiredStepsNotPassed(block),
+            &self.step_header_text(),
+            &self.step_pad(),
+            event_bus,
+            step_display,
+            header,
+        )
+    }
+
     /// Handle a blocked step (dependency failed, precondition failed, etc.).
     #[allow(clippy::too_many_arguments)]
     fn handle_block(
@@ -911,11 +1199,10 @@ impl<'a> StepManager<'a> {
         reason: &BlockReason,
         step_header_text: &str,
         step_pad: &str,
-        _failed_steps: &HashSet<String>,
         event_bus: &mut EventBus,
         step_display: &mut dyn StepDisplay,
-        atomic_block: bool,
-    ) -> Result<StepAction> {
+        header: HeaderPlacement,
+    ) -> StepAction {
         let (reason_str, reason_kind) = match reason {
             BlockReason::DependencyFailed { dependency } => {
                 event_bus.emit(&BivvyEvent::DependencyBlocked {
@@ -935,10 +1222,13 @@ impl<'a> StepManager<'a> {
                 "dependency_unsatisfied",
                 BlockReasonKind::DependencyUnsatisfied,
             ),
-            BlockReason::RequiredStepsNotPassed { .. } => (
+            BlockReason::RequiredStepsNotPassed(_) => (
                 "required_steps_not_passed",
                 BlockReasonKind::RequiredStepsNotPassed,
             ),
+            BlockReason::RequirementNotMet { .. } => {
+                ("requirement_not_met", BlockReasonKind::RequirementNotMet)
+            }
         };
         let message = reason.message();
         event_bus.emit(&BivvyEvent::StepDecided {
@@ -952,12 +1242,7 @@ impl<'a> StepManager<'a> {
             step_pad,
             StatusKind::Blocked.format(self.theme, &message)
         );
-        if atomic_block {
-            step_display.message(&format!("{}\n{}", step_header_text, status_line));
-        } else {
-            step_display.message(step_header_text);
-            step_display.message(&status_line);
-        }
+        header.show_with(step_header_text, &status_line, step_display);
 
         event_bus.emit(&BivvyEvent::StepOutcome {
             name: self.step_name.to_string(),
@@ -967,15 +1252,15 @@ impl<'a> StepManager<'a> {
         });
 
         if matches!(reason, BlockReason::DependencySkipped { .. }) {
-            Ok(StepAction::Skipped(
+            StepAction::Skipped(
                 StepResult::skipped(&self.step.name, CheckResult::passed("Dependency skipped")),
                 SkipCategory::DependencySkipped,
-            ))
+            )
         } else {
-            Ok(StepAction::Blocked {
+            StepAction::Blocked {
                 reason_kind,
                 message,
-            })
+            }
         }
     }
 
@@ -989,7 +1274,7 @@ impl<'a> StepManager<'a> {
         needs_force: bool,
         event_bus: &mut EventBus,
         step_display: &mut dyn StepDisplay,
-        atomic_block: bool,
+        header: HeaderPlacement,
     ) -> Result<StepAction> {
         event_bus.emit(&BivvyEvent::StepDecided {
             name: self.step_name.to_string(),
@@ -1016,23 +1301,20 @@ impl<'a> StepManager<'a> {
             step_pad,
             StatusKind::Success.format(self.theme, &skip_label)
         );
-        if atomic_block {
-            step_display.message(&format!("{}\n{}", step_header_text, status_line));
-        } else {
-            step_display.message(step_header_text);
-            step_display.message(&status_line);
-        }
-        let from_history = eval_result.satisfaction.as_ref().is_some_and(|s| {
-            s.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory
-        });
-        Ok(StepAction::Skipped(
-            StepResult::check_passed(
-                &self.step.name,
-                CheckResult::passed(eval_result.reason.clone()),
-            )
-            .with_satisfied_from_history(from_history),
-            SkipCategory::Satisfied,
-        ))
+        header.show_with(step_header_text, &status_line, step_display);
+        Ok(self.satisfied_action(eval_result))
+    }
+
+    fn satisfied_action(&self, eval_result: &EvaluationResult) -> StepAction {
+        let result = StepResult::check_passed(
+            &self.step.name,
+            CheckResult::passed(eval_result.reason.clone()),
+        );
+        let result = match &eval_result.satisfaction {
+            Some(satisfaction) => result.with_satisfied_by(satisfaction.basis.into()),
+            None => result,
+        };
+        StepAction::Skipped(result, SkipCategory::Satisfied)
     }
 
     /// Handle a prompt decision. Returns `Some(StepAction)` if the step should
@@ -1066,7 +1348,7 @@ impl<'a> StepManager<'a> {
                 default: Some("no".to_string()),
             };
             let answer = ui.prompt(&prompt)?;
-            if answer.as_string() != "yes" {
+            if !answer.yes_or_no(prompt_key)? {
                 event_bus.emit(&BivvyEvent::StepSkipped {
                     name: self.step_name.to_string(),
                     reason: eval_result.reason.clone(),
@@ -1083,17 +1365,7 @@ impl<'a> StepManager<'a> {
                     step_pad,
                     StatusKind::Success.format(self.theme, &skip_label)
                 ));
-                let from_history = eval_result.satisfaction.as_ref().is_some_and(|s| {
-                    s.source == crate::state::satisfaction::SatisfactionSource::ExecutionHistory
-                });
-                return Ok(Some(StepAction::Skipped(
-                    StepResult::check_passed(
-                        &self.step.name,
-                        CheckResult::passed(eval_result.reason.clone()),
-                    )
-                    .with_satisfied_from_history(from_history),
-                    SkipCategory::Satisfied,
-                )));
+                return Ok(Some(self.satisfied_action(eval_result)));
             }
         } else if prompt_key.starts_with("autorun_") {
             let prompt_text = format!("Run {}?", self.step.title);
@@ -1120,14 +1392,13 @@ impl<'a> StepManager<'a> {
                 options: vec!["Yes (y)".to_string(), "No  (n)".to_string()],
             });
             let answer = ui.prompt(&prompt)?;
-            let answer_str = answer.as_string();
+            let is_yes = answer.yes_or_no(prompt_key)?;
             event_bus.emit(&BivvyEvent::UserResponded {
                 step: Some(self.step_name.to_string()),
-                input: answer_str.clone(),
+                input: if is_yes { "yes" } else { "no" }.to_string(),
                 method: crate::logging::InputMethod::ArrowSelect,
             });
-            if answer_str != "yes" {
-                // clear_lines removed — surface tracks regions
+            if !is_yes {
                 event_bus.emit(&BivvyEvent::StepDecided {
                     name: self.step_name.to_string(),
                     decision: "skip".to_string(),
@@ -1157,7 +1428,6 @@ impl<'a> StepManager<'a> {
                     SkipCategory::UserDeclined,
                 )));
             }
-            // clear_lines removed — surface tracks regions
         } else if prompt_key.starts_with("confirm_") {
             let prompt_text = format!("{}?", self.step.title);
             let prompt = Prompt {
@@ -1183,14 +1453,13 @@ impl<'a> StepManager<'a> {
                 options: vec!["Yes (y)".to_string(), "No  (n)".to_string()],
             });
             let answer = ui.prompt(&prompt)?;
-            let answer_str = answer.as_string();
+            let is_yes = answer.yes_or_no(prompt_key)?;
             event_bus.emit(&BivvyEvent::UserResponded {
                 step: Some(self.step_name.to_string()),
-                input: answer_str.clone(),
+                input: if is_yes { "yes" } else { "no" }.to_string(),
                 method: crate::logging::InputMethod::ArrowSelect,
             });
-            if answer_str != "yes" {
-                // clear_lines removed — surface tracks regions
+            if !is_yes {
                 event_bus.emit(&BivvyEvent::StepDecided {
                     name: self.step_name.to_string(),
                     decision: "skip".to_string(),
@@ -1217,7 +1486,6 @@ impl<'a> StepManager<'a> {
                     SkipCategory::UserDeclined,
                 )));
             }
-            // clear_lines removed — surface tracks regions
         } else if prompt_key.starts_with("sensitive_") {
             let prompt_text = "Handles sensitive data. Continue?";
             let prompt = Prompt {
@@ -1243,13 +1511,13 @@ impl<'a> StepManager<'a> {
                 options: vec!["Yes (y)".to_string(), "No (n)".to_string()],
             });
             let answer = ui.prompt(&prompt)?;
-            let answer_str = answer.as_string();
+            let is_yes = answer.yes_or_no(prompt_key)?;
             event_bus.emit(&BivvyEvent::UserResponded {
                 step: Some(self.step_name.to_string()),
-                input: answer_str.clone(),
+                input: if is_yes { "yes" } else { "no" }.to_string(),
                 method: crate::logging::InputMethod::ArrowSelect,
             });
-            if answer_str != "yes" {
+            if !is_yes {
                 if self.step.behavior.skippable {
                     event_bus.emit(&BivvyEvent::StepSkipped {
                         name: self.step_name.to_string(),
@@ -1284,10 +1552,9 @@ impl<'a> StepManager<'a> {
                     });
                 }
             }
-            // User chose yes — fall through to execution
         }
 
-        Ok(None) // Fall through to execution
+        Ok(None)
     }
 }
 
@@ -1302,8 +1569,9 @@ fn skip_reason_to_outcome(reason: &SkipReason) -> StepOutcomeKind {
         SkipReason::CheckPassed | SkipReason::Satisfied | SkipReason::AutoSatisfied => {
             StepOutcomeKind::Satisfied
         }
-        SkipReason::UserDeclined | SkipReason::SensitiveDeclined => StepOutcomeKind::Declined,
-        SkipReason::RequirementNotMet => StepOutcomeKind::Blocked,
+        SkipReason::UserDeclined | SkipReason::SensitiveDeclined | SkipReason::PromptPolicy => {
+            StepOutcomeKind::Declined
+        }
     }
 }
 
@@ -1377,25 +1645,17 @@ mod tests {
     fn step_indent_matches_step_number_width() {
         let step = dummy_step("setup");
         let theme = BivvyTheme::new();
-
-        // [1/3] = 5 chars + space = 6
         let mgr = StepManager::new(&step, "setup", 0, 3, &theme);
         assert_eq!(mgr.step_number(), "[1/3]");
         assert_eq!(mgr.step_indent(), 6);
         assert_eq!(mgr.step_pad(), "      ");
-
-        // [10/15] = 7 chars + space = 8
         let mgr = StepManager::new(&step, "setup", 9, 15, &theme);
         assert_eq!(mgr.step_number(), "[10/15]");
         assert_eq!(mgr.step_indent(), 8);
         assert_eq!(mgr.step_pad(), "        ");
-
-        // [1/1] = 5 chars + space = 6
         let mgr = StepManager::new(&step, "setup", 0, 1, &theme);
         assert_eq!(mgr.step_number(), "[1/1]");
         assert_eq!(mgr.step_indent(), 6);
-
-        // [100/100] = 9 chars + space = 10
         let mgr = StepManager::new(&step, "setup", 99, 100, &theme);
         assert_eq!(mgr.step_number(), "[100/100]");
         assert_eq!(mgr.step_indent(), 10);

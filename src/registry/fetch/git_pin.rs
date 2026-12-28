@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 
 use super::git_proxy::{PinnedGitProxy, ProxyMode};
 use crate::config::connect_guard::{parse_git_url, PinnedGitAddress, PinnedGitTransport};
+use crate::shell::quote::shell_quote;
 
 const HTTPS_PROXY_VARIABLES: &[&str] = &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
 const NO_PROXY_VARIABLES: &[&str] = &["NO_PROXY", "no_proxy"];
@@ -497,22 +498,6 @@ fn parse_ssh_config_details(ssh_g_output: &str) -> SshConfigDetails {
         }
     }
     details
-}
-
-fn shell_quote(value: &str) -> String {
-    let is_safe_bare = !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'_' | b'@' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
-                )
-        });
-    if is_safe_bare {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
 }
 
 #[cfg(test)]

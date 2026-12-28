@@ -90,9 +90,7 @@ bivvy init --from=../other-project
 ## Detection
 
 Bivvy automatically detects technologies and maps them to built-in templates.
-The table below mirrors the project-type detection in
-`src/detection/project.rs` and reflects every marker file the detector
-inspects:
+This table shows which files it looks for:
 
 | Category | Detected via | Template |
 |----------|-------------|----------|
@@ -138,7 +136,7 @@ detector and resolves system-wide to one of: `mise-tools`, `asdf-tools`,
 
 ## Enriched Output
 
-The generated config includes commented-out template details so you can see what Bivvy will do and how to customize it. The first line is a `yaml-language-server` directive pointing at the schema Bivvy installs locally, so editors with the YAML language server (VS Code, Neovim) get completion and validation out of the box:
+The generated config shows each template's command as a comment, so you can see what Bivvy will do. A command with several lines is shown as its first line, followed by how many more lines there are. If a template needs a value that Bivvy can't know, the comment shows the line to add, and `bivvy init` tells you before you run Bivvy. The first line is a `yaml-language-server` directive pointing at the schema Bivvy installs locally, so editors with the YAML language server (VS Code, Neovim) get completion and validation out of the box:
 
 ```yaml
 # yaml-language-server: $schema=/Users/you/.bivvy/schema.json
@@ -180,18 +178,10 @@ steps:
   bundle-install:
     template: bundle-install
     # command: bundle install
-    # check:
-    #   type: execution
-    #   command: "bundle check"
-    #   validation: success
 
   yarn-install:
     template: yarn-install
     # command: yarn install
-    # check:
-    #   type: execution
-    #   command: "yarn check --verify-tree"
-    #   validation: success
 
 workflows:
   default:

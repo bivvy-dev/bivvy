@@ -24,25 +24,32 @@ step:
   title: "Bump version"
   description: "Update MARKETING_VERSION in Xcode project using agvtool"
   command: |
-    case "${bump}" in
-      patch|minor|major)
-        current=$(agvtool what-marketing-version -terse1)
-        major=$(echo "$current" | cut -d. -f1)
-        minor=$(echo "$current" | cut -d. -f2)
-        patch_v=$(echo "$current" | cut -d. -f3)
-        case "${bump}" in
-          patch) patch_v=$((patch_v + 1)) ;;
-          minor) minor=$((minor + 1)); patch_v=0 ;;
-          major) major=$((major + 1)); minor=0; patch_v=0 ;;
-        esac
-        agvtool new-marketing-version "${major}.${minor}.${patch_v}"
-        ;;
-      *)
-        agvtool new-marketing-version "${bump}"
-        ;;
+    bump="${bump}"
+    fail() { echo "$1. Nothing was changed." >&2; exit 1; }
+    current=''
+    case "$bump" in
+      patch|minor|major) current=$(agvtool what-marketing-version -terse1) || fail "Can't read the marketing version" ;;
     esac
-
+    case "$bump" in
+      patch|minor|major)
+        lines=$(printf '%s\n' "$current" | wc -l | tr -d ' ')
+        if [ "$lines" -ne 1 ] || ! printf '%s\n' "$current" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+          fail "Can't read a version such as 1.2.3 from the Xcode project (found '$current'). Set bump to the full new version instead"
+        fi
+        new_version=$(printf '%s\n' "$current" | awk -F. -v part="$bump" '{
+          if (part == "major") print ($1 + 1) ".0.0"
+          else if (part == "minor") print $1 "." ($2 + 1) ".0"
+          else print $1 "." ($2 + 0) "." ($3 + 1)
+        }')
+        ;;
+      *) new_version="$bump" ;;
+    esac
+    if ! printf '%s\n' "$new_version" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.+-]+)?$'; then
+      fail "'$new_version' is not a version such as 1.2.3"
+    fi
+    agvtool new-marketing-version "$new_version"
   precondition:
     type: execution
     command: "agvtool what-marketing-version"
     validation: success
+  force: true

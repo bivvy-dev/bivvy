@@ -31,7 +31,9 @@ bivvy snapshot delete <slug>
 
 ## What It Does
 
-When you configure a step with a `change` check, Bivvy compares the current hash of a target (file, directory, or glob) against a stored baseline to decide whether the step needs to re-run. The first successful run of the step establishes that baseline automatically, and by default it is re-recorded after each subsequent successful run - so you do not have to capture anything by hand for ordinary change detection.
+When you configure a step with a `change` check, Bivvy compares a file, a group of files, or a command's output with what it was when the step last succeeded. Bivvy records this for you, so you don't have to capture anything by hand for ordinary change detection.
+
+A change check with the target `.` compares all of the step's inputs with its last run. It has no snapshot, so this command leaves it out.
 
 The `snapshot` command lets you capture a **named** baseline at a specific point in time. You can then reference that snapshot in your config so a step re-runs only when its target has changed relative to that fixed point -- not relative to the last run.
 

@@ -7,12 +7,12 @@ platforms: [macos, linux]
 step:
   title: "Install Python"
   description: "Install the project's Python version using mise"
-  command: "mise install python"
+  command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=python mise install python"
   requires:
     - mise
   check:
     type: execution
-    command: "mise where python"
+    command: "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=python mise where python"
     validation: success
 
 environment_impact:

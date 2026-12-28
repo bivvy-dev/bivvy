@@ -34,8 +34,11 @@ bivvy --verbose
 bivvy --quiet
 ```
 
+The `--verbose` flag also shows why each step runs. The `output: verbose` setting does
+not.
+
 The CLI exposes `--verbose` and `--quiet`. There is no `--silent`
-flag — the `silent` output mode can only be set in YAML.
+flag - the `silent` output mode can only be set in YAML.
 
 ## Global Environment Variables
 
@@ -56,7 +59,7 @@ settings:
 ```
 
 Both forms can be combined; values in `env:` win over `env_file`. These
-project-wide values are the lowest layer in the env stack — workflow
+project-wide values are the lowest layer in the env stack - workflow
 and step values override them, and shell-exported variables override
 everything. See
 [Environment Variable Precedence](steps.md#environment-variable-precedence).
@@ -143,15 +146,14 @@ Bivvy checks slots, disk space, and load just before each step runs. Skipped ste
 
 All projects on the machine share the same slots. Set `run_slots` once in `~/.bivvy/config.yml` so every project uses the same budget.
 
-## Tree-Keyed State and Shared Baselines
+## State and Recorded Results
 
-Opt in to share step baselines and passing results across every git worktree of a repository. A worktree is an extra checkout of the same repository in another folder.
+Choose where Bivvy keeps step results, and what makes an earlier result stop counting for every step. See [Recorded Results](state.md#recorded-results) for how Bivvy uses them.
 
 ```yaml
 settings:
   state:
     mode: tree
-    baseline_branch: main
     max_entries: 500
     key:
       platform: true
@@ -166,19 +168,19 @@ settings:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mode` | `folder` \| `tree` | `folder` | `folder` stores state per directory under `~/.bivvy/projects/`; `tree` (alias `shared`) shares baselines and recorded results per repository under `~/.bivvy/repos/`. |
-| `baseline_branch` | string | `"main"` | Branch whose clean passing runs set each step's shared baseline. |
-| `max_entries` | int | `500` | Most recorded results kept for each step. The oldest are removed first, and the current baseline is always kept. Minimum `1`. |
-| `key.platform` | bool | `true` | Include `{os}-{arch}` in the result key. |
-| `key.settings` | bool | `true` | Include the step's command, hooks, YAML environment variables, `env_file` path, `requires_sudo`, and `input_files` in the result key. |
-| `key.environment` | bool | `false` | Include the active Bivvy environment name in the result key. |
-| `key.workflow` | bool | `false` | Include the workflow name in the result key. |
-| `key.env` | list of strings | `[]` | Extra environment variable names whose effective values are hashed into the key. |
-| `key.commands` | list of strings | `[]` | Commands whose output is included in the key (for example `rustc --version`). They run in the project folder. If one fails, Bivvy runs the step and does not save its result, so steps that list it in `requires_passed` stay blocked. |
+| `mode` | `folder` \| `tree` | `folder` | `folder` keeps results for each project folder. `tree` (alias `shared`) shares them between all [worktrees](state.md#share-results-between-worktrees) of a git repository. |
+| `max_entries` | int | `500` | Most recorded results kept for each step. The least recently used are removed first. Minimum `1`. |
+| `key.platform` | bool | `true` | Count the operating system and processor type. |
+| `key.settings` | bool | `true` | Count the step's command, hooks, environment variables set in YAML or an `env_file`, `requires_sudo`, and `input_files` patterns. |
+| `key.environment` | bool | `false` | Count the active Bivvy environment name. |
+| `key.workflow` | bool | `false` | Count the workflow name. |
+| `key.env` | list of strings | `[]` | Environment variables whose values count. Bivvy never saves the values themselves. |
+| `key.commands` | list of strings | `[]` | Commands whose output counts (for example `rustc --version`). They run in the project folder. If one fails, every step without a passing `check` runs, and its result does not count for `requires_passed`. |
+| `baseline_branch` | string | `"main"` | No longer has any effect. You can remove it. |
 
-Set `settings.defaults.reuse_recorded_result: false` to make every step run each time while still recording results for `requires_passed`.
+The `key` settings and `max_entries` work in both modes. To add inputs for one step only, use [`result_key`](steps.md#result-key-inputs-result_key).
 
-See [State Management](state.md#shared-baselines-and-worktree-diffs-mode-tree) for how baselines, worktree diffs, and result reuse work together.
+Set `settings.defaults.reuse_recorded_result: false` to make every step without a passing `check` run each time, while still recording results for `requires_passed`.
 
 ## History Retention
 
@@ -189,27 +191,25 @@ settings:
 
 ## Default Rerun Window
 
-`default_rerun_window` is the project-wide default for how long a
-successful run keeps a step satisfied. Steps and workflow overrides
-can opt in to a different window.
+By default, a recorded pass does not expire. Set `default_rerun_window` to run
+every step again when its last pass is older than this:
 
 ```yaml
 settings:
-  default_rerun_window: "4h"   # default — accepts duration strings
+  default_rerun_window: "7d"
 ```
 
-Accepted values:
+Steps and workflow overrides can set their own [`rerun_window`](../guides/auto-run.md#rerun_window).
 
 | Value | Meaning |
 |---|---|
-| `"4h"`, `"30m"`, `"7d"` | Duration string |
-| `"0"` or `"never"` | A previous successful run never counts toward satisfaction |
-| `"forever"` | A previous successful run counts toward satisfaction with no expiry |
+| Not set | A pass does not expire |
+| `"30m"`, `"4h"`, `"7d"` | Run again when the last pass is older than this |
+| `"0"` or `"never"` | An earlier pass is never enough. Steps run each time unless their own checks pass. |
+| `"forever"` | A pass does not expire |
 
-This window only controls the execution-history signal. A step's own
-`satisfied_when` conditions and `check`/`checks` are evaluated first, and
-whenever they reach a verdict that verdict wins - so neither value can make
-a step skip work that its own check says is outstanding.
+- A step always runs when its inputs changed, even inside the window. The one exception is a step with [`prompt_on_rerun`](../guides/auto-run.md#prompt_on_rerun) in a run where nobody can be asked. This does not apply with `settings.state.mode: tree`.
+- A step whose `check` or `satisfied_when` passes is skipped, even after the window.
 
 ## Diagnostic Funnel
 
@@ -279,8 +279,8 @@ Set default behavior for all steps:
 settings:
   defaults:
     auto_run: true          # Auto-run unsatisfied steps (default: true)
-    prompt_on_rerun: false  # Skip recently-run steps silently (default: false)
-    rerun_window: "4h"      # How long a successful run counts as satisfied (default: "4h")
+    prompt_on_rerun: false  # Ask before skipping a step that passed recently (default: false)
+    rerun_window: "7d"      # Run steps again after this long (default: a pass does not expire)
     timeout: "30m"          # Default wall-clock step timeout (optional)
     no_output_timeout: "5m" # Default no-output watchdog limit (optional)
     after_always: false     # Run after hooks on failure, before-hook failure, and cancellation (default: false)

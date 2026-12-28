@@ -1091,7 +1091,8 @@ fn init_creates_config() {
     let mut s = spawn_bivvy(&["init", "--minimal"], temp.path());
 
     s.expect("Created .bivvy/config.yml").unwrap();
-    wait_and_answer(&s, "Run setup now?", KEY_ENTER, "init: dismiss run prompt");
+    s.expect("Run setup now?").unwrap();
+    send_key(&s, KEY_ENTER);
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 
@@ -1123,12 +1124,8 @@ fn init_force_overwrites() {
     let mut s = spawn_bivvy(&["init", "--minimal", "--force"], temp.path());
 
     s.expect("Created .bivvy/config.yml").unwrap();
-    wait_and_answer(
-        &s,
-        "Run setup now?",
-        KEY_ENTER,
-        "init --force: dismiss run prompt",
-    );
+    s.expect("Run setup now?").unwrap();
+    send_key(&s, KEY_ENTER);
     s.expect(expectrl::Eof).unwrap();
     assert_exit_code(&s, 0);
 

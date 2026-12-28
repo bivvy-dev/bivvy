@@ -1,5 +1,5 @@
 name: choco-install
-description: "Install Windows packages using Chocolatey"
+description: "Install Windows packages using Chocolatey. Runs whenever the list of installed packages changes. After an install that changed the list, the next run installs once more"
 category: windows
 version: "1.0.0"
 platforms: [windows]
@@ -10,7 +10,10 @@ step:
   title: "Install Chocolatey packages"
   description: "Install packages using the Chocolatey package manager"
   command: "choco install -y"
-
+  result_key:
+    files: false
+    commands:
+      - choco list --local-only --limit-output || choco list --limit-output
 
 environment_impact:
   modifies_path: true

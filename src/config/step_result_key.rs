@@ -84,6 +84,7 @@ struct ResultKeyDeclaration<'a> {
     step: &'a str,
     workflow: Option<&'a str>,
     result_key: &'a StepResultKeyConfig,
+    has_input_files: bool,
 }
 
 fn result_key_declarations(config: &BivvyConfig) -> Vec<ResultKeyDeclaration<'_>> {
@@ -95,6 +96,7 @@ fn result_key_declarations(config: &BivvyConfig) -> Vec<ResultKeyDeclaration<'_>
                 step: step_name,
                 workflow: None,
                 result_key,
+                has_input_files: lists_files(&step.execution.input_files),
             });
         }
         for (env_name, env_override) in &step.scoping.environments {
@@ -104,6 +106,7 @@ fn result_key_declarations(config: &BivvyConfig) -> Vec<ResultKeyDeclaration<'_>
                     step: step_name,
                     workflow: None,
                     result_key,
+                    has_input_files: lists_files(&env_override.input_files),
                 });
             }
         }
@@ -116,6 +119,7 @@ fn result_key_declarations(config: &BivvyConfig) -> Vec<ResultKeyDeclaration<'_>
                     step: step_name,
                     workflow: Some(workflow_name),
                     result_key,
+                    has_input_files: lists_files(&step_override.input_files),
                 });
             }
         }
@@ -142,9 +146,25 @@ pub fn collect_result_key_validation_errors(config: &BivvyConfig) -> Vec<StateVa
         .collect()
 }
 
-/// Return whether any step, environment override, or workflow override declares `result_key`.
-pub fn has_configured_result_key(config: &BivvyConfig) -> bool {
-    !result_key_declarations(config).is_empty()
+/// Return a message for each `result_key` with `files: false` whose step or override
+/// also lists `input_files`, which then has no effect.
+pub fn collect_ignored_input_files_warnings(config: &BivvyConfig) -> Vec<String> {
+    result_key_declarations(config)
+        .into_iter()
+        .filter(|declaration| !declaration.result_key.files && declaration.has_input_files)
+        .map(|declaration| {
+            format!(
+                "{} sets result_key files: false, so its input_files have no effect; remove one of the two",
+                declaration.owner
+            )
+        })
+        .collect()
+}
+
+fn lists_files(input_files: &Option<Vec<String>>) -> bool {
+    input_files
+        .as_ref()
+        .is_some_and(|patterns| !patterns.is_empty())
 }
 
 fn files_by_default() -> bool {
@@ -202,7 +222,6 @@ workflows:
             .unwrap();
         assert_eq!(gate_key.commands, vec!["git rev-parse HEAD"]);
 
-        assert!(has_configured_result_key(&config));
         assert!(collect_result_key_validation_errors(&config).is_empty());
         assert!(config.unknown_field_warnings().is_empty());
     }
@@ -212,7 +231,6 @@ workflows:
         let config: BivvyConfig =
             serde_yaml::from_str("steps:\n  lint:\n    command: cargo clippy\n").unwrap();
 
-        assert!(!has_configured_result_key(&config));
         assert!(!serde_yaml::to_string(&config)
             .unwrap()
             .contains("result_key"));
